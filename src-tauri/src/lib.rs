@@ -1,0 +1,1005 @@
+mod audio;
+mod classfile;
+mod config;
+mod crypto;
+mod everything;
+mod ir_tester;
+mod java_helpers;
+mod launcher;
+mod models;
+mod runtime;
+mod scanner;
+mod skins;
+mod songdb;
+mod songreq;
+mod storage;
+mod tables;
+mod toolbox;
+
+use launcher::{RunningProcessState, SharedProcessState};
+use models::{
+    EverythingStatus, GameInstance, GameScanResult, GameStateEvent, IrAccountEntry,
+    IrLoginTestResult, JavaRuntimeInfo, LaunchRequest, LauncherData, ModAgentConfig,
+    PlayerConfigPayload, SkinDetailPayload, SkinListItem, SkinPropertyValues, SkinSlotConfig,
+    SongDbStats, SongScanSummary, SysConfigPayload, TableEntryInfo, TableUpdateBatchResult,
+    TableUpdateCheckResult, ToolboxActionResult,
+};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, RunEvent, State};
+
+struct AppState {
+    data: Mutex<LauncherData>,
+    proc_state: SharedProcessState,
+}
+
+#[tauri::command]
+fn get_system_locale() -> String {
+    sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string())
+}
+
+#[tauri::command]
+fn get_launcher_data(state: State<AppState>) -> Result<LauncherData, String> {
+    let guard = state.data.lock().map_err(|_| "State lock error")?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn save_launcher_data_cmd(
+    state: State<AppState>,
+    data: LauncherData,
+) -> Result<LauncherData, String> {
+    storage::save_launcher_data(&data)?;
+    let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+    *guard = data.clone();
+    Ok(data)
+}
+
+#[tauri::command]
+fn add_game_instance(
+    state: State<AppState>,
+    game_dir: String,
+    name: Option<String>,
+) -> Result<LauncherData, String> {
+    let p = Path::new(&game_dir);
+    if !p.is_dir() {
+        return Err(format!("Directory does not exist: {}", game_dir));
+    }
+    let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+    if let Some(existing) = guard
+        .instances
+        .iter()
+        .find(|i| i.game_dir.eq_ignore_ascii_case(&game_dir))
+    {
+        guard.active_instance_id = Some(existing.id.clone());
+        storage::save_launcher_data(&guard)?;
+        return Ok(guard.clone());
+    }
+    let inst = storage::build_instance_from_dir(p, name);
+    guard.active_instance_id = Some(inst.id.clone());
+    guard.instances.push(inst);
+    storage::save_launcher_data(&guard)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn remove_game_instance(
+    state: State<AppState>,
+    instance_id: String,
+) -> Result<LauncherData, String> {
+    let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+    guard.instances.retain(|i| i.id != instance_id);
+    if guard.active_instance_id.as_deref() == Some(instance_id.as_str()) {
+        guard.active_instance_id = guard.instances.first().map(|i| i.id.clone());
+    }
+    storage::save_launcher_data(&guard)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn update_game_instance(
+    state: State<AppState>,
+    instance: GameInstance,
+) -> Result<LauncherData, String> {
+    let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+    if let Some(slot) = guard.instances.iter_mut().find(|i| i.id == instance.id) {
+        *slot = instance;
+    } else {
+        guard.instances.push(instance);
+    }
+    storage::save_launcher_data(&guard)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn scan_instance(state: State<AppState>, instance_id: String) -> Result<GameScanResult, String> {
+    let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+    let global_custom = guard.global_custom_java_path.clone();
+    let inst = guard
+        .instances
+        .iter_mut()
+        .find(|i| i.id == instance_id)
+        .ok_or("Instance not found")?;
+
+    storage::merge_discovered_mods(inst);
+    let custom_java = inst
+        .custom_java_path
+        .as_deref()
+        .or(global_custom.as_deref());
+    let scan = scanner::scan_game_directory(
+        Path::new(&inst.game_dir),
+        &inst.extra_ir_dirs,
+        custom_java,
+    );
+    let _ = storage::save_launcher_data(&guard);
+    Ok(scan)
+}
+
+#[tauri::command]
+fn inspect_mod_jar(jar_path: String, game_dir: String) -> Result<ModAgentConfig, String> {
+    let p = Path::new(&jar_path);
+    if !p.is_file() {
+        return Err(format!("JAR file not found: {}", jar_path));
+    }
+    let manifest = scanner::read_jar_manifest(p).unwrap_or_default();
+    let premain = manifest.get("Premain-Class").cloned();
+    let name = manifest
+        .get("Implementation-Title")
+        .cloned()
+        .unwrap_or_else(|| {
+            p.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Custom Mod".to_string())
+        });
+    let version = manifest.get("Implementation-Version").cloned();
+
+    let gd = Path::new(&game_dir);
+    let stored_path = p
+        .strip_prefix(gd)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| jar_path.replace('\\', "/"));
+
+    Ok(ModAgentConfig {
+        id: format!("custom:{}", uuid::Uuid::new_v4()),
+        name,
+        jar_path: stored_path,
+        enabled: true,
+        agent_args: String::new(),
+        extra_classpath: Vec::new(),
+        extra_jvm_args: Vec::new(),
+        pre_launch_cmd: String::new(),
+        kill_companion_on_exit: true,
+        premain_class: premain.clone(),
+        version,
+        description: premain
+            .map(|c| format!("Premain: {}", c))
+            .unwrap_or_else(|| "Custom JavaAgent JAR".to_string()),
+        auto_discovered: false,
+    })
+}
+
+#[tauri::command]
+fn inspect_java_path(path: String) -> JavaRuntimeInfo {
+    runtime::inspect_custom_java(&path)
+}
+
+#[tauri::command]
+fn read_sys_config_cmd(game_dir: String) -> Result<SysConfigPayload, String> {
+    config::read_sys_config(Path::new(&game_dir))
+}
+
+#[tauri::command]
+fn save_sys_config_cmd(game_dir: String, patch: Value) -> Result<SysConfigPayload, String> {
+    config::save_sys_config(Path::new(&game_dir), patch)
+}
+
+#[tauri::command]
+fn restore_sys_config_bak(game_dir: String) -> Result<usize, String> {
+    config::restore_from_bak(Path::new(&game_dir))
+}
+
+#[tauri::command]
+fn read_player_config_cmd(
+    game_dir: String,
+    player_id: String,
+) -> Result<PlayerConfigPayload, String> {
+    config::read_player_config(Path::new(&game_dir), &player_id)
+}
+
+#[tauri::command]
+fn save_player_config_cmd(
+    game_dir: String,
+    player_id: String,
+    patch: Value,
+) -> Result<PlayerConfigPayload, String> {
+    config::save_player_config_patch(Path::new(&game_dir), &player_id, patch)
+}
+
+#[tauri::command]
+fn save_ir_accounts_cmd(
+    game_dir: String,
+    player_id: String,
+    accounts: Vec<IrAccountEntry>,
+) -> Result<PlayerConfigPayload, String> {
+    config::save_ir_accounts(Path::new(&game_dir), &player_id, accounts)
+}
+
+#[tauri::command]
+fn list_audio_devices_cmd() -> Vec<String> {
+    audio::list_audio_output_devices()
+}
+
+#[tauri::command]
+fn get_command_preview(
+    state: State<AppState>,
+    instance_id: String,
+    mode: String,
+    bms_file: Option<String>,
+) -> Result<String, String> {
+    let guard = state.data.lock().map_err(|_| "State lock error")?;
+    let inst = guard
+        .instances
+        .iter()
+        .find(|i| i.id == instance_id)
+        .ok_or("Instance not found")?;
+    launcher::build_command_preview(inst, &mode, bms_file.as_deref())
+}
+
+#[tauri::command]
+fn launch_game_cmd(
+    app: AppHandle,
+    state: State<AppState>,
+    req: LaunchRequest,
+) -> Result<u32, String> {
+    let inst = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        guard
+            .instances
+            .iter()
+            .find(|i| i.id == req.instance_id)
+            .cloned()
+            .ok_or("Instance not found")?
+    };
+    if inst
+        .mods
+        .iter()
+        .any(|m| m.enabled && songreq::is_songreq_jar_path(&m.jar_path))
+    {
+        let gd = Path::new(&inst.game_dir);
+        songreq::sync_enabled_agent_copies(gd, &inst.mods);
+        let _ = songreq::read_or_init_config(gd);
+    }
+    launcher::launch_game(app, state.proc_state.clone(), inst, req)
+}
+
+#[tauri::command]
+fn stop_game_cmd(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    launcher::stop_game(&app, &state.proc_state)
+}
+
+#[tauri::command]
+fn get_game_state(state: State<AppState>) -> Result<GameStateEvent, String> {
+    let guard = state
+        .proc_state
+        .lock()
+        .map_err(|_| "Process state lock error")?;
+    Ok(GameStateEvent {
+        running: guard.pid.is_some(),
+        pid: guard.pid,
+        core_jar: guard.core_jar.clone(),
+        mode: guard.mode.clone(),
+        message: None,
+    })
+}
+
+#[tauri::command]
+async fn test_ir_login_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    ir_jar_rel: Option<String>,
+    ir_name: String,
+    ir_class: Option<String>,
+    userid: String,
+    password: String,
+    player_name: String,
+) -> Result<IrLoginTestResult, String> {
+    let (game_dir, core_jar, rt_mode, custom_java) = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        let inst = guard
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or("Instance not found")?;
+        (
+            inst.game_dir.clone(),
+            inst.selected_core_jar
+                .clone()
+                .ok_or("No core JAR selected")?,
+            inst.runtime_mode.clone(),
+            inst.custom_java_path
+                .clone()
+                .or_else(|| guard.global_custom_java_path.clone()),
+        )
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let gd = Path::new(&game_dir);
+        let rt = runtime::resolve_java_exe(gd, &rt_mode, custom_java.as_deref())?;
+        ir_tester::test_ir_login(
+            &rt.java_exe,
+            gd,
+            &core_jar,
+            ir_jar_rel.as_deref(),
+            &ir_name,
+            ir_class.as_deref(),
+            &userid,
+            &password,
+            &player_name,
+        )
+    })
+    .await
+    .map_err(|e| format!("IR login test task failed: {}", e))?
+}
+
+// === Difficulty Table Commands ===
+
+#[tauri::command]
+fn inspect_tables_cmd(
+    game_dir: String,
+    table_dir: Option<String>,
+    table_urls: Vec<String>,
+) -> Vec<TableEntryInfo> {
+    let td = table_dir.unwrap_or_else(|| "table".to_string());
+    tables::inspect_tables(Path::new(&game_dir), &td, &table_urls)
+}
+
+#[tauri::command]
+async fn check_table_updates_cmd(
+    game_dir: String,
+    table_dir: Option<String>,
+    urls: Vec<String>,
+) -> Result<Vec<TableUpdateCheckResult>, String> {
+    let td = table_dir.unwrap_or_else(|| "table".to_string());
+    tables::check_table_updates(Path::new(&game_dir), &td, urls).await
+}
+
+#[tauri::command]
+async fn update_tables_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    instance_id: String,
+    table_dir: Option<String>,
+    urls: Vec<String>,
+    new_only: bool,
+) -> Result<TableUpdateBatchResult, String> {
+    let (game_dir, core_jar, rt_mode, custom_java) = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        let inst = guard
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or("Instance not found")?;
+        (
+            inst.game_dir.clone(),
+            inst.selected_core_jar.clone(),
+            inst.runtime_mode.clone(),
+            inst.custom_java_path
+                .clone()
+                .or_else(|| guard.global_custom_java_path.clone()),
+        )
+    };
+    let td = table_dir.unwrap_or_else(|| "table".to_string());
+    let gd = std::path::PathBuf::from(&game_dir);
+    let java_fallback = core_jar.and_then(|cj| {
+        runtime::resolve_java_exe(&gd, &rt_mode, custom_java.as_deref())
+            .ok()
+            .map(|rt| (rt.java_exe, cj))
+    });
+    tables::update_tables(&app, &gd, &td, urls, new_only, java_fallback).await
+}
+
+// === Everything & Turbo SongDB Commands ===
+
+#[tauri::command]
+fn get_everything_status_cmd() -> EverythingStatus {
+    everything::get_everything_status()
+}
+
+#[tauri::command]
+async fn start_bundled_everything_cmd(bms_roots: Vec<String>) -> Result<EverythingStatus, String> {
+    tokio::task::spawn_blocking(move || everything::ensure_bundled_everything(&bms_roots))
+        .await
+        .map_err(|e| format!("Everything task error: {}", e))?
+}
+
+#[tauri::command]
+fn stop_bundled_everything_cmd() -> EverythingStatus {
+    everything::stop_bundled_everything();
+    everything::get_everything_status()
+}
+
+#[tauri::command]
+fn get_songdb_stats_cmd(game_dir: String, bms_roots: Vec<String>) -> SongDbStats {
+    songdb::get_songdb_stats(Path::new(&game_dir), &bms_roots)
+}
+
+#[tauri::command]
+async fn scan_song_library_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    instance_id: String,
+    bms_roots: Vec<String>,
+    target_root: Option<String>,
+    mode: String,
+) -> Result<SongScanSummary, String> {
+    let (game_dir, core_jar, rt_mode, custom_java) = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        let inst = guard
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or("Instance not found")?;
+        (
+            inst.game_dir.clone(),
+            inst.selected_core_jar
+                .clone()
+                .ok_or("No core JAR selected")?,
+            inst.runtime_mode.clone(),
+            inst.custom_java_path
+                .clone()
+                .or_else(|| guard.global_custom_java_path.clone()),
+        )
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let gd = Path::new(&game_dir);
+        let rt = runtime::resolve_java_exe(gd, &rt_mode, custom_java.as_deref())?;
+        songdb::scan_song_library(
+            &app,
+            &rt.java_exe,
+            gd,
+            &core_jar,
+            &bms_roots,
+            target_root.as_deref(),
+            &mode,
+        )
+    })
+    .await
+    .map_err(|e| format!("Song library scan task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn import_song_pack_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    instance_id: String,
+    bms_roots: Vec<String>,
+    zip_path: String,
+    target_root: String,
+) -> Result<SongScanSummary, String> {
+    let (game_dir, core_jar, rt_mode, custom_java) = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        let inst = guard
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or("Instance not found")?;
+        (
+            inst.game_dir.clone(),
+            inst.selected_core_jar
+                .clone()
+                .ok_or("No core JAR selected")?,
+            inst.runtime_mode.clone(),
+            inst.custom_java_path
+                .clone()
+                .or_else(|| guard.global_custom_java_path.clone()),
+        )
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let gd = Path::new(&game_dir);
+        let rt = runtime::resolve_java_exe(gd, &rt_mode, custom_java.as_deref())?;
+        songdb::import_song_pack_zip(
+            &app,
+            &rt.java_exe,
+            gd,
+            &core_jar,
+            &bms_roots,
+            Path::new(&zip_path),
+            Path::new(&target_root),
+        )
+    })
+    .await
+    .map_err(|e| format!("Song pack import task failed: {}", e))?
+}
+
+// === Skin Configurator & Live Preview Commands ===
+
+#[tauri::command]
+async fn scan_all_skins_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    skin_dir: Option<String>,
+) -> Result<Vec<SkinListItem>, String> {
+    let (game_dir, core_jar, rt_mode, custom_java) = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        let inst = guard
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or("Instance not found")?;
+        (
+            inst.game_dir.clone(),
+            inst.selected_core_jar
+                .clone()
+                .ok_or("No core JAR selected")?,
+            inst.runtime_mode.clone(),
+            inst.custom_java_path
+                .clone()
+                .or_else(|| guard.global_custom_java_path.clone()),
+        )
+    };
+    let sd = skin_dir.unwrap_or_else(|| "skin".to_string());
+    tokio::task::spawn_blocking(move || {
+        let gd = Path::new(&game_dir);
+        let rt = runtime::resolve_java_exe(gd, &rt_mode, custom_java.as_deref())?;
+        skins::scan_all_skins(&rt.java_exe, gd, &core_jar, &sd)
+    })
+    .await
+    .map_err(|e| format!("Skin scan task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn inspect_skin_detail_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    skin_rel_path: String,
+    properties: Option<SkinPropertyValues>,
+) -> Result<SkinDetailPayload, String> {
+    let (game_dir, core_jar, rt_mode, custom_java) = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        let inst = guard
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or("Instance not found")?;
+        (
+            inst.game_dir.clone(),
+            inst.selected_core_jar
+                .clone()
+                .ok_or("No core JAR selected")?,
+            inst.runtime_mode.clone(),
+            inst.custom_java_path
+                .clone()
+                .or_else(|| guard.global_custom_java_path.clone()),
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        let gd = Path::new(&game_dir);
+        let rt = runtime::resolve_java_exe(gd, &rt_mode, custom_java.as_deref())?;
+        skins::inspect_skin_detail(
+            &rt.java_exe,
+            gd,
+            &core_jar,
+            &skin_rel_path,
+            properties.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Skin inspect task failed: {}", e))?
+}
+
+#[tauri::command]
+fn read_skin_asset_cmd(game_dir: String, asset_path: String) -> Result<String, String> {
+    skins::read_skin_asset_data_url(Path::new(&game_dir), &asset_path)
+}
+
+#[tauri::command]
+fn resolve_skin_source_override_cmd(
+    game_dir: String,
+    skin_rel_path: String,
+    source_pattern: String,
+    custom_file_pattern: String,
+    selected_file_name: String,
+) -> Option<String> {
+    skins::resolve_overridden_source_path(
+        Path::new(&game_dir),
+        &skin_rel_path,
+        &source_pattern,
+        &custom_file_pattern,
+        &selected_file_name,
+    )
+}
+
+#[tauri::command]
+fn read_player_skins_cmd(game_dir: String, player_id: String) -> Result<Vec<SkinSlotConfig>, String> {
+    skins::read_player_skins(Path::new(&game_dir), &player_id)
+}
+
+#[tauri::command]
+fn save_player_skin_slot_cmd(
+    game_dir: String,
+    player_id: String,
+    slot_config: SkinSlotConfig,
+) -> Result<Vec<SkinSlotConfig>, String> {
+    skins::save_player_skin_slot(Path::new(&game_dir), &player_id, slot_config)
+}
+
+#[tauri::command]
+fn lookup_skin_history_cmd(
+    game_dir: String,
+    player_id: String,
+    skin_path: String,
+) -> Result<Option<SkinPropertyValues>, String> {
+    skins::lookup_skin_history(Path::new(&game_dir), &player_id, &skin_path)
+}
+
+// === Toolbox Commands ===
+
+#[tauri::command]
+fn backup_score_db_cmd(game_dir: String, player_id: String) -> Result<ToolboxActionResult, String> {
+    toolbox::backup_score_db(Path::new(&game_dir), &player_id)
+}
+
+#[tauri::command]
+fn clean_lock_files_cmd(game_dir: String) -> Result<ToolboxActionResult, String> {
+    toolbox::clean_lock_files(Path::new(&game_dir))
+}
+
+#[tauri::command]
+fn list_log_files_cmd(game_dir: String) -> Vec<String> {
+    toolbox::list_log_files(Path::new(&game_dir))
+}
+
+#[tauri::command]
+fn read_game_log_file_cmd(game_dir: String, file_name: String) -> Result<String, String> {
+    toolbox::read_game_log_file(Path::new(&game_dir), &file_name)
+}
+
+#[tauri::command]
+fn path_exists(path: String) -> bool {
+    Path::new(&path).exists()
+}
+
+// === Remote Song Request Commands ===
+
+fn instance_context_for_songreq(
+    state: &State<'_, AppState>,
+    instance_id: &str,
+) -> Result<(String, bool, bool), String> {
+    let guard = state.data.lock().map_err(|_| "State lock error")?;
+    let inst = guard
+        .instances
+        .iter()
+        .find(|i| i.id == instance_id)
+        .ok_or("Instance not found")?;
+    let enabled = inst
+        .mods
+        .iter()
+        .any(|m| m.enabled && songreq::is_songreq_jar_path(&m.jar_path));
+    let running = state
+        .proc_state
+        .lock()
+        .map(|p| p.pid.is_some())
+        .unwrap_or(false);
+    Ok((inst.game_dir.clone(), enabled, running))
+}
+
+#[tauri::command]
+async fn get_songreq_overview_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<songreq::SongReqOverview, String> {
+    let (game_dir, enabled, running) = instance_context_for_songreq(&state, &instance_id)?;
+    Ok(songreq::build_overview(Path::new(&game_dir), enabled, running).await)
+}
+
+#[tauri::command]
+async fn save_songreq_config_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    config: Value,
+) -> Result<songreq::SongReqOverview, String> {
+    let (game_dir, enabled, running) = instance_context_for_songreq(&state, &instance_id)?;
+    songreq::save_and_sync_config(Path::new(&game_dir), config).await?;
+    Ok(songreq::build_overview(Path::new(&game_dir), enabled, running).await)
+}
+
+#[tauri::command]
+async fn toggle_songreq_mod_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    enabled: bool,
+) -> Result<(LauncherData, songreq::SongReqOverview), String> {
+    let (game_dir, running) = {
+        let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+        let inst = guard
+            .instances
+            .iter_mut()
+            .find(|i| i.id == instance_id)
+            .ok_or("Instance not found")?;
+        let gd = Path::new(&inst.game_dir).to_path_buf();
+        songreq::sync_enabled_agent_copies(&gd, &inst.mods);
+        storage::merge_discovered_mods(inst);
+
+        // Clean up any duplicate legacy raja-songreq-agent.jar entry
+        inst.mods
+            .retain(|m| !songreq::is_legacy_songreq_jar_path(&m.jar_path));
+
+        let mut matched_any = false;
+        for m in inst.mods.iter_mut() {
+            if songreq::is_songreq_jar_path(&m.jar_path) {
+                m.enabled = enabled;
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            inst.mods.push(ModAgentConfig {
+                id: format!("auto:{}", songreq::SONGREQ_REL_JAR_PATH),
+                name: "songrequest".to_string(),
+                jar_path: songreq::SONGREQ_REL_JAR_PATH.to_string(),
+                enabled,
+                agent_args: String::new(),
+                extra_classpath: Vec::new(),
+                extra_jvm_args: Vec::new(),
+                pre_launch_cmd: String::new(),
+                kill_companion_on_exit: true,
+                premain_class: Some("raja.songreq.AgentMain".to_string()),
+                version: Some("1.0.0".to_string()),
+                description: "Built-in OBS overlay, LAN mobile console & public remote song request JavaAgent"
+                    .to_string(),
+                auto_discovered: true,
+            });
+        }
+        storage::save_launcher_data(&guard)?;
+        let running = state
+            .proc_state
+            .lock()
+            .map(|p| p.pid.is_some())
+            .unwrap_or(false);
+        (gd, running)
+    };
+
+    let data = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        guard.clone()
+    };
+    let overview = songreq::build_overview(&game_dir, enabled, running).await;
+    Ok((data, overview))
+}
+
+#[tauri::command]
+async fn songreq_action_cmd(
+    state: State<'_, AppState>,
+    instance_id: String,
+    action: String,
+    payload: Value,
+) -> Result<Value, String> {
+    let (game_dir, _, _) = instance_context_for_songreq(&state, &instance_id)?;
+    songreq::dispatch_action(Path::new(&game_dir), &action, payload).await
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let initial_data = storage::load_launcher_data();
+    let app_state = AppState {
+        data: Mutex::new(initial_data),
+        proc_state: Arc::new(Mutex::new(RunningProcessState::default())),
+    };
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            get_system_locale,
+            get_launcher_data,
+            save_launcher_data_cmd,
+            add_game_instance,
+            remove_game_instance,
+            update_game_instance,
+            scan_instance,
+            inspect_mod_jar,
+            inspect_java_path,
+            read_sys_config_cmd,
+            save_sys_config_cmd,
+            restore_sys_config_bak,
+            read_player_config_cmd,
+            save_player_config_cmd,
+            save_ir_accounts_cmd,
+            list_audio_devices_cmd,
+            get_command_preview,
+            launch_game_cmd,
+            stop_game_cmd,
+            get_game_state,
+            test_ir_login_cmd,
+            inspect_tables_cmd,
+            check_table_updates_cmd,
+            update_tables_cmd,
+            get_everything_status_cmd,
+            start_bundled_everything_cmd,
+            stop_bundled_everything_cmd,
+            get_songdb_stats_cmd,
+            scan_song_library_cmd,
+            import_song_pack_cmd,
+            scan_all_skins_cmd,
+            inspect_skin_detail_cmd,
+            read_skin_asset_cmd,
+            resolve_skin_source_override_cmd,
+            read_player_skins_cmd,
+            save_player_skin_slot_cmd,
+            lookup_skin_history_cmd,
+            backup_score_db_cmd,
+            clean_lock_files_cmd,
+            list_log_files_cmd,
+            read_game_log_file_cmd,
+            path_exists,
+            get_songreq_overview_cmd,
+            save_songreq_config_cmd,
+            toggle_songreq_mod_cmd,
+            songreq_action_cmd,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building RajaLauncher");
+
+    app.run(|_app_handle, event| {
+        if let RunEvent::Exit = event {
+            everything::stop_bundled_everything();
+        }
+    });
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn scans_real_beatoraja_directory_if_present() {
+        let Ok(raw_dir) = std::env::var("BEATORAJA_GAME_DIR") else {
+            return;
+        };
+        let dir = Path::new(&raw_dir);
+        if !dir.is_dir() {
+            return;
+        }
+        let scan = scanner::scan_game_directory(dir, &[], None);
+        assert!(scan.valid);
+        assert!(!scan.core_jars.is_empty(), "Expected core jars");
+        assert!(!scan.players.is_empty());
+
+        let sys = config::read_sys_config(dir).expect("config_sys.json should parse");
+        assert!(sys.raw.is_object());
+
+        // Inspect real difficulty tables from table/*.bmt
+        let urls: Vec<String> = sys
+            .raw
+            .get("tableURL")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let inspected = tables::inspect_tables(dir, "table", &urls);
+        let loaded_cnt = inspected.iter().filter(|t| t.loaded).count();
+        println!(
+            "Inspected {} tableURLs: {} loaded from .bmt (sample: {:?})",
+            inspected.len(),
+            loaded_cnt,
+            inspected.iter().find(|t| t.loaded).map(|t| (&t.name, &t.symbol, t.song_count))
+        );
+        assert_eq!(inspected.len(), urls.len());
+
+        // Inspect real songdata.db stats
+        let roots: Vec<String> = sys
+            .raw
+            .get("bmsroot")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let db_stats = songdb::get_songdb_stats(dir, &roots);
+        println!(
+            "songdata.db: {} songs, {} folders, {:.1} MB",
+            db_stats.total_songs,
+            db_stats.total_folders,
+            db_stats.db_size_bytes as f64 / 1024.0 / 1024.0
+        );
+        if db_stats.exists {
+            assert!(db_stats.total_songs > 0);
+        }
+
+        // Inspect real ModernChic 7K Lua skin headlessly!
+        let java_exe = dir.join("jre").join("bin").join("java.exe");
+        let mc_skin = "skin/ModernChic/play7_hw.luaskin";
+        if java_exe.is_file() && dir.join(mc_skin).is_file() {
+            let detail = skins::inspect_skin_detail(
+                &java_exe.to_string_lossy(),
+                dir,
+                "beatoraja.jar",
+                mc_skin,
+                None,
+            )
+            .expect("ModernChic play7_hw.luaskin headless inspect should succeed");
+            println!(
+                "ModernChic 7K: {}x{} | opts={} files={} offsets={} sources={} sprites={} dests={} lanes={} judges={}",
+                detail.canvas_w,
+                detail.canvas_h,
+                detail.options.len(),
+                detail.files.len(),
+                detail.offsets.len(),
+                detail.sources.len(),
+                detail.sprites.len(),
+                detail.destinations.len(),
+                detail.lanes.len(),
+                detail.judges.len(),
+            );
+            assert!(detail.files.len() > 5, "Expected custom files");
+            assert!(detail.sprites.len() > 10, "Expected evaluated sprites");
+            assert!(!detail.lanes.is_empty(), "Expected playfield lanes");
+            assert!(!detail.judges.is_empty(), "Expected judges");
+        }
+
+        // Inspect real LR2 CSV skin (Askin + LR2 default with .tga textures!)
+        let lr2_askin = "skin/Askin/Play/play_AC1PWIDE.lr2skin";
+        if java_exe.is_file() && dir.join(lr2_askin).is_file() {
+            let detail = skins::inspect_skin_detail(
+                &java_exe.to_string_lossy(),
+                dir,
+                "beatoraja.jar",
+                lr2_askin,
+                None,
+            )
+            .expect("Askin LR2 CSV skin inspect should succeed");
+            let total_choices: usize = detail.files.iter().map(|f| f.choices.len()).sum();
+            println!(
+                "Askin LR2 CSV: {}x{} | files={} (choices={}) sources={} sprites={} lanes={} judges={}",
+                detail.canvas_w,
+                detail.canvas_h,
+                detail.files.len(),
+                total_choices,
+                detail.sources.len(),
+                detail.sprites.len(),
+                detail.lanes.len(),
+                detail.judges.len(),
+            );
+            assert!(total_choices > 10, "Expected LR2files\\Theme custom file choices to resolve");
+            assert!(!detail.sources.is_empty(), "Expected LR2 CSV #IMAGE sources");
+            assert!(!detail.sprites.is_empty(), "Expected LR2 CSV sprites");
+            assert!(!detail.lanes.is_empty(), "Expected LR2 CSV playfield lanes");
+            assert!(!detail.judges.is_empty(), "Expected LR2 CSV judges");
+        }
+
+        let lr2_tga = "skin/LR2/Play/play_7.lr2skin";
+        if java_exe.is_file() && dir.join(lr2_tga).is_file() {
+            let detail = skins::inspect_skin_detail(
+                &java_exe.to_string_lossy(),
+                dir,
+                "beatoraja.jar",
+                lr2_tga,
+                None,
+            )
+            .expect("LR2 default play_7.lr2skin inspect should succeed");
+            let first_tga = detail
+                .files
+                .iter()
+                .flat_map(|f| f.choices.iter())
+                .find(|c| c.file_name.to_ascii_lowercase().ends_with(".tga"));
+            assert!(first_tga.is_some(), "Expected .tga choices in LR2 default skin");
+            let data_url = skins::read_skin_asset_data_url(dir, &first_tga.unwrap().abs_path)
+                .expect("TGA -> PNG data URL decode should succeed");
+            assert!(data_url.starts_with("data:image/png;base64,"));
+            println!(
+                "LR2 .tga decode OK: {} ({} bytes base64)",
+                first_tga.unwrap().file_name,
+                data_url.len()
+            );
+        }
+    }
+}

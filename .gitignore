@@ -1,0 +1,42 @@
+# Dependencies & frontend build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Rust / Tauri build outputs
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Portable release & packaging outputs
+release-dist/
+
+# Standalone MOD / Worker repos (maintained separately at brkDOTstl/Beatoraja-Song-Request)
+song-request-agent/
+song-request-worker/
+
+# Local launcher state, runtime data, and logs
+launcher_data.json
+portable.flag
+*.log
+hs_err_pid*
+replay_pid*
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+Desktop.ini
+.vscode/
+.idea/
+*.iml
+*.swp
+*~
+
+# Keep bundled runtime helper & Song Request MOD JARs in src-tauri/resources/
+!src-tauri/resources/songrequest.jar
+!src-tauri/resources/raja-helpers.jar
