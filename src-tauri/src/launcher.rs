@@ -1,14 +1,18 @@
-use crate::config::{parse_tolerant_json, restore_extended_keys};
+use crate::classfile::{parse_download_source_meta_name, parse_http_download_source_classes};
+use crate::config::{parse_tolerant_json, restore_extended_keys, write_json_atomic};
 use crate::models::{GameInstance, GameStateEvent, LaunchRequest, LogLineEvent};
 use crate::runtime::resolve_java_exe;
 use chrono::Local;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use tauri::{AppHandle, Emitter};
+use zip::ZipArchive;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -97,6 +101,303 @@ fn kill_pid_tree(pid: u32) {
 #[cfg(not(target_os = "windows"))]
 fn kill_pid_tree(pid: u32) {
     let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+}
+
+const HTTP_DOWNLOAD_PROCESSOR_CLASS: &str = "bms/tool/mdprocessor/HttpDownloadProcessor.class";
+const DOWNLOAD_SOURCE_RESTORE_FILE: &str = ".raja-download-source-restore.json";
+const DOWNLOAD_SOURCE_FALLBACK_PRIORITY: &[&str] = &["konmai", "ginger", "wriggle", "custom"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadSourceRestoreGuard {
+    pub original_source: String,
+    pub temp_fallback: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadSourceRestoreOutcome {
+    Restored { original: String },
+    KeptUserChoice { current: String, original: String },
+    AlreadyOriginal { original: String },
+    SkippedMissingConfig,
+}
+
+fn known_download_source_name_from_class(internal_class: &str) -> Option<&'static str> {
+    let trimmed = internal_class.trim_end_matches(".class");
+    match trimmed {
+        "bms/tool/mdprocessor/WriggleDownloadSource" => Some("wriggle"),
+        "bms/tool/mdprocessor/KonmaiDownloadSource" => Some("konmai"),
+        "bms/tool/mdprocessor/GingerDownloadSource" => Some("ginger"),
+        "bms/tool/mdprocessor/CustomDownloadSource" => Some("Custom"),
+        _ => None,
+    }
+}
+
+/// Inspects a core JAR for Endless Dream's `HttpDownloadProcessor` and returns
+/// the exact `META.getName()` strings supported by its `*DownloadSource` classes.
+///
+/// Returns `Ok(None)` when the JAR does not contain `HttpDownloadProcessor.class`
+/// (e.g. stock `beatoraja.jar` or classic `LR2oraja`).
+pub fn detect_jar_download_sources(jar_path: &Path) -> Result<Option<Vec<String>>, String> {
+    let file = File::open(jar_path)
+        .map_err(|e| format!("Failed to open core JAR {}: {}", jar_path.display(), e))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Failed to read core JAR {}: {}", jar_path.display(), e))?;
+
+    let proc_bytes = match archive.by_name(HTTP_DOWNLOAD_PROCESSOR_CLASS) {
+        Ok(mut entry) => {
+            let mut buf = Vec::new();
+            let _ = entry.read_to_end(&mut buf);
+            buf
+        }
+        Err(_) => return Ok(None),
+    };
+
+    // 1. Prefer the exact classes referenced by `HttpDownloadProcessor.class` bytecode.
+    let mut candidate_classes = parse_http_download_source_classes(&proc_bytes).unwrap_or_default();
+
+    // 2. Fallback for stub/synthetic JARs or refactored loaders: scan top-level
+    // `bms/tool/mdprocessor/*DownloadSource.class` entries directly from the archive.
+    if candidate_classes.is_empty() {
+        for idx in 0..archive.len() {
+            let Ok(entry) = archive.by_index(idx) else {
+                continue;
+            };
+            let name = entry.name();
+            if name.starts_with("bms/tool/mdprocessor/")
+                && name.ends_with("DownloadSource.class")
+                && !name.contains('$')
+                && name != "bms/tool/mdprocessor/HttpDownloadSource.class"
+            {
+                let internal = name.trim_end_matches(".class").to_string();
+                if !candidate_classes.iter().any(|c| c == &internal) {
+                    candidate_classes.push(internal);
+                }
+            }
+        }
+        candidate_classes.sort();
+    }
+
+    let mut supported = Vec::new();
+    for cls in candidate_classes {
+        let entry_name = format!("{}.class", cls);
+        let parsed_name = archive.by_name(&entry_name).ok().and_then(|mut entry| {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).ok()?;
+            parse_download_source_meta_name(&buf)
+        });
+        let source_name = parsed_name
+            .or_else(|| known_download_source_name_from_class(&cls).map(|s| s.to_string()));
+        if let Some(name) = source_name {
+            if !name.is_empty() && !supported.iter().any(|existing| existing == &name) {
+                supported.push(name);
+            }
+        }
+    }
+
+    Ok(Some(supported))
+}
+
+fn choose_fallback_download_source(supported: &[String]) -> Option<String> {
+    for &preferred in DOWNLOAD_SOURCE_FALLBACK_PRIORITY {
+        if let Some(exact) = supported.iter().find(|s| s.eq_ignore_ascii_case(preferred)) {
+            return Some(exact.clone());
+        }
+    }
+    supported.first().cloned()
+}
+
+fn save_download_source_restore_file(
+    game_dir: &Path,
+    guard: &DownloadSourceRestoreGuard,
+) -> Result<(), String> {
+    let path = game_dir.join(DOWNLOAD_SOURCE_RESTORE_FILE);
+    let val = serde_json::to_value(guard)
+        .map_err(|e| format!("Failed to serialize restore guard: {}", e))?;
+    write_json_atomic(&path, &val)
+}
+
+fn remove_download_source_restore_file(game_dir: &Path) {
+    let path = game_dir.join(DOWNLOAD_SOURCE_RESTORE_FILE);
+    let _ = fs::remove_file(path);
+}
+
+#[cfg(target_os = "windows")]
+fn is_java_pid_running(pid: u32) -> bool {
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", &format!("PID eq {}", pid), "/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let pid_needle = format!(",\"{}\",", pid);
+    text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        line.contains(&pid_needle) && (lower.contains("java.exe") || lower.contains("javaw.exe"))
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_java_pid_running(pid: u32) -> bool {
+    let Ok(out) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    out.status.success() && text.contains("java")
+}
+
+/// Checks whether `config_sys.json`'s `downloadSource` is supported by the target core JAR.
+/// If `enableHttp` is `true` and `downloadSource` is a non-empty value missing from the JAR's
+/// `HttpDownloadProcessor.DOWNLOAD_SOURCES`, atomically patches ONLY `downloadSource` to a
+/// supported fallback and returns a guard that restores the original value on exit.
+pub fn prepare_download_source_compat(
+    game_dir: &Path,
+    core_jar_path: &Path,
+) -> Result<Option<DownloadSourceRestoreGuard>, String> {
+    let Some(supported) = detect_jar_download_sources(core_jar_path)? else {
+        return Ok(None);
+    };
+    if supported.is_empty() {
+        return Ok(None);
+    }
+
+    let sys_path = game_dir.join("config_sys.json");
+    if !sys_path.is_file() {
+        return Ok(None);
+    }
+    let mut config_val = parse_tolerant_json(&sys_path)?;
+    let Some(obj) = config_val.as_object_mut() else {
+        return Ok(None);
+    };
+
+    let enable_http = obj
+        .get("enableHttp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !enable_http {
+        return Ok(None);
+    }
+
+    let Some(current_source) = obj
+        .get("downloadSource")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+    else {
+        return Ok(None);
+    };
+    if current_source.is_empty() || supported.iter().any(|s| s == &current_source) {
+        return Ok(None);
+    }
+
+    let Some(fallback) = choose_fallback_download_source(&supported) else {
+        return Ok(None);
+    };
+
+    obj.insert(
+        "downloadSource".to_string(),
+        Value::String(fallback.clone()),
+    );
+    write_json_atomic(&sys_path, &config_val)?;
+
+    let guard = DownloadSourceRestoreGuard {
+        original_source: current_source,
+        temp_fallback: fallback,
+        pid: None,
+    };
+    let _ = save_download_source_restore_file(game_dir, &guard);
+    Ok(Some(guard))
+}
+
+/// Restores `downloadSource` back to `guard.original_source` after the game exits,
+/// provided `config_sys.json` still contains `guard.temp_fallback` (respecting any explicit
+/// user change made in-game). Always removes the pending restore guard file on completion.
+pub fn restore_download_source_on_exit(
+    game_dir: &Path,
+    guard: &DownloadSourceRestoreGuard,
+) -> Result<DownloadSourceRestoreOutcome, String> {
+    let sys_path = game_dir.join("config_sys.json");
+    if !sys_path.is_file() {
+        remove_download_source_restore_file(game_dir);
+        return Ok(DownloadSourceRestoreOutcome::SkippedMissingConfig);
+    }
+
+    let mut config_val = parse_tolerant_json(&sys_path)?;
+    let Some(obj) = config_val.as_object_mut() else {
+        remove_download_source_restore_file(game_dir);
+        return Ok(DownloadSourceRestoreOutcome::SkippedMissingConfig);
+    };
+
+    let current = obj
+        .get("downloadSource")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let outcome = match current {
+        Some(ref cur) if cur == &guard.temp_fallback => {
+            obj.insert(
+                "downloadSource".to_string(),
+                Value::String(guard.original_source.clone()),
+            );
+            write_json_atomic(&sys_path, &config_val)?;
+            DownloadSourceRestoreOutcome::Restored {
+                original: guard.original_source.clone(),
+            }
+        }
+        Some(ref cur) if cur == &guard.original_source => {
+            DownloadSourceRestoreOutcome::AlreadyOriginal {
+                original: guard.original_source.clone(),
+            }
+        }
+        Some(cur) => DownloadSourceRestoreOutcome::KeptUserChoice {
+            current: cur,
+            original: guard.original_source.clone(),
+        },
+        None => DownloadSourceRestoreOutcome::KeptUserChoice {
+            current: String::new(),
+            original: guard.original_source.clone(),
+        },
+    };
+
+    remove_download_source_restore_file(game_dir);
+    Ok(outcome)
+}
+
+/// Recovers any pending `downloadSource` restore left behind if RajaLauncher exited
+/// unexpectedly while a guarded game session was active.
+pub fn recover_stale_download_source_restore(
+    game_dir: &Path,
+) -> Result<Option<DownloadSourceRestoreOutcome>, String> {
+    let guard_path = game_dir.join(DOWNLOAD_SOURCE_RESTORE_FILE);
+    if !guard_path.is_file() {
+        return Ok(None);
+    }
+
+    let raw = match fs::read_to_string(&guard_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let guard: DownloadSourceRestoreGuard = match serde_json::from_str(&raw) {
+        Ok(g) => g,
+        Err(_) => {
+            remove_download_source_restore_file(game_dir);
+            return Ok(None);
+        }
+    };
+
+    if let Some(pid) = guard.pid {
+        if is_java_pid_running(pid) {
+            return Ok(None);
+        }
+    }
+
+    restore_download_source_on_exit(game_dir, &guard).map(Some)
 }
 
 /// Builds a preview of the launch command (for UI inspection / debugging).
@@ -343,7 +644,8 @@ pub fn launch_game(
         .selected_core_jar
         .clone()
         .ok_or("No core JAR selected for this instance")?;
-    if !resolve_path(&game_dir, &core_jar).is_file() {
+    let core_jar_full = resolve_path(&game_dir, &core_jar);
+    if !core_jar_full.is_file() {
         return Err(format!("Core JAR not found: {}", core_jar));
     }
 
@@ -371,7 +673,22 @@ pub fn launch_game(
         );
     }
 
-    // Config Guard: snapshot `config_sys.json` before launch so stock beatoraja can't strip ED keys
+    // Recover any stale downloadSource restore left behind by a previously killed launcher
+    if let Ok(Some(DownloadSourceRestoreOutcome::Restored { original })) =
+        recover_stale_download_source_restore(&game_dir)
+    {
+        emit_log(
+            &app,
+            "info",
+            format!(
+                "[RajaLauncher] Recovered previous session's downloadSource=\"{}\" in config_sys.json.",
+                original
+            ),
+        );
+    }
+
+    // Config Guard: snapshot `config_sys.json` BEFORE any temporary compatibility patch
+    // so stock beatoraja can't strip ED keys and the snapshot retains the original `downloadSource`.
     let config_snapshot: Option<Value> = if instance.protect_config {
         let sys_path = game_dir.join("config_sys.json");
         if sys_path.is_file() {
@@ -391,6 +708,34 @@ pub fn launch_game(
     } else {
         None
     };
+
+    // Endless Dream downloadSource compatibility guard (JAR-driven, bidirectional)
+    let mut download_source_guard: Option<DownloadSourceRestoreGuard> =
+        match prepare_download_source_compat(&game_dir, &core_jar_full) {
+            Ok(Some(guard)) => {
+                emit_log(
+                    &app,
+                    "warn",
+                    format!(
+                        "[RajaLauncher] Core JAR does not support downloadSource=\"{}\"; temporarily switching to \"{}\" for this session (will restore on exit).",
+                        guard.original_source, guard.temp_fallback
+                    ),
+                );
+                Some(guard)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                emit_log(
+                    &app,
+                    "warn",
+                    format!(
+                        "[RajaLauncher] downloadSource compatibility check skipped: {}",
+                        e
+                    ),
+                );
+                None
+            }
+        };
 
     // Start companion pre-launch commands for enabled mods
     let mut companion_pids: Vec<u32> = Vec::new();
@@ -456,10 +801,17 @@ pub fn launch_game(
         for cpid in &companion_pids {
             kill_pid_tree(*cpid);
         }
+        if let Some(ref ds_guard) = download_source_guard {
+            let _ = restore_download_source_on_exit(&game_dir, ds_guard);
+        }
         format!("Failed to start Java process: {}", e)
     })?;
 
     let pid = child.id();
+    if let Some(ref mut ds_guard) = download_source_guard {
+        ds_guard.pid = Some(pid);
+        let _ = save_download_source_restore_file(&game_dir, ds_guard);
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -553,6 +905,48 @@ pub fn launch_game(
                         &app_wait,
                         "warn",
                         format!("Config Guard restore warning: {}", e),
+                    );
+                }
+            }
+        }
+
+        // Endless Dream downloadSource post-exit restore (runs after Config Guard)
+        if let Some(ds_guard) = download_source_guard {
+            match restore_download_source_on_exit(&game_dir, &ds_guard) {
+                Ok(DownloadSourceRestoreOutcome::Restored { original }) => {
+                    emit_log(
+                        &app_wait,
+                        "info",
+                        format!(
+                            "[RajaLauncher] Restored downloadSource=\"{}\" in config_sys.json.",
+                            original
+                        ),
+                    );
+                }
+                Ok(DownloadSourceRestoreOutcome::KeptUserChoice { current, original }) => {
+                    if !current.is_empty() {
+                        emit_log(
+                            &app_wait,
+                            "info",
+                            format!(
+                                "[RajaLauncher] Kept updated downloadSource=\"{}\" in config_sys.json (skipped automatic restore of \"{}\").",
+                                current, original
+                            ),
+                        );
+                    }
+                }
+                Ok(
+                    DownloadSourceRestoreOutcome::AlreadyOriginal { .. }
+                    | DownloadSourceRestoreOutcome::SkippedMissingConfig,
+                ) => {}
+                Err(e) => {
+                    emit_log(
+                        &app_wait,
+                        "warn",
+                        format!(
+                            "[RajaLauncher] Failed to restore downloadSource=\"{}\": {}",
+                            ds_guard.original_source, e
+                        ),
                     );
                 }
             }
@@ -677,5 +1071,507 @@ mod tests {
         assert!(!args.contains(&"-Dsun.java2d.opengl=false".to_string()));
         assert!(args.contains(&"-Dcustom.a=1".to_string()));
         assert!(args.contains(&"-Dcustom.b=2".to_string()));
+    }
+
+    fn write_synthetic_jar(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::ZipWriter;
+
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn push_cp_utf8(cp: &mut Vec<u8>, s: &str) {
+        cp.push(1);
+        cp.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        cp.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_cp_class(cp: &mut Vec<u8>, utf8_idx: u16) {
+        cp.push(7);
+        cp.extend_from_slice(&utf8_idx.to_be_bytes());
+    }
+
+    fn push_cp_string(cp: &mut Vec<u8>, utf8_idx: u16) {
+        cp.push(8);
+        cp.extend_from_slice(&utf8_idx.to_be_bytes());
+    }
+
+    fn push_cp_fieldref(cp: &mut Vec<u8>, class_idx: u16, nat_idx: u16) {
+        cp.push(9);
+        cp.extend_from_slice(&class_idx.to_be_bytes());
+        cp.extend_from_slice(&nat_idx.to_be_bytes());
+    }
+
+    fn push_cp_nat(cp: &mut Vec<u8>, name_idx: u16, desc_idx: u16) {
+        cp.push(12);
+        cp.extend_from_slice(&name_idx.to_be_bytes());
+        cp.extend_from_slice(&desc_idx.to_be_bytes());
+    }
+
+    /// Builds a valid minimal JVM `.class` for `HttpDownloadProcessor` referencing
+    /// `<cls>.META:Lbms/tool/mdprocessor/HttpDownloadSourceMeta;` for each class in `source_classes`.
+    fn build_minimal_http_processor_class(source_classes: &[&str]) -> Vec<u8> {
+        let mut cp_bytes = Vec::new();
+        // #1: this class utf8, #2: this class
+        push_cp_utf8(&mut cp_bytes, "bms/tool/mdprocessor/HttpDownloadProcessor");
+        push_cp_class(&mut cp_bytes, 1);
+        // #3: java/lang/Object utf8, #4: super class
+        push_cp_utf8(&mut cp_bytes, "java/lang/Object");
+        push_cp_class(&mut cp_bytes, 3);
+        // #5: "META", #6: META desc, #7: NameAndType(#5, #6)
+        push_cp_utf8(&mut cp_bytes, "META");
+        push_cp_utf8(&mut cp_bytes, "Lbms/tool/mdprocessor/HttpDownloadSourceMeta;");
+        push_cp_nat(&mut cp_bytes, 5, 6);
+
+        let mut next_idx: u16 = 8;
+        for cls in source_classes {
+            let u = next_idx;
+            push_cp_utf8(&mut cp_bytes, cls);
+            let c = next_idx + 1;
+            push_cp_class(&mut cp_bytes, u);
+            push_cp_fieldref(&mut cp_bytes, c, 7);
+            next_idx += 3;
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // minor
+        out.extend_from_slice(&61u16.to_be_bytes()); // major (Java 17)
+        out.extend_from_slice(&next_idx.to_be_bytes()); // cp_count
+        out.extend_from_slice(&cp_bytes);
+        out.extend_from_slice(&0x0021u16.to_be_bytes()); // access_flags
+        out.extend_from_slice(&2u16.to_be_bytes()); // this_class
+        out.extend_from_slice(&4u16.to_be_bytes()); // super_class
+        out.extend_from_slice(&0u16.to_be_bytes()); // interfaces_count
+        out.extend_from_slice(&0u16.to_be_bytes()); // fields_count
+        out.extend_from_slice(&0u16.to_be_bytes()); // methods_count
+        out.extend_from_slice(&0u16.to_be_bytes()); // attrs_count
+        out
+    }
+
+    /// Builds a valid minimal JVM `.class` for a `*DownloadSource` whose `<clinit>` runs
+    /// `new HttpDownloadSourceMeta; dup; ldc "<meta_name>"; return`.
+    fn build_minimal_download_source_class(class_internal: &str, meta_name: &str) -> Vec<u8> {
+        let mut cp_bytes = Vec::new();
+        // #1: this utf8, #2: this class
+        push_cp_utf8(&mut cp_bytes, class_internal);
+        push_cp_class(&mut cp_bytes, 1);
+        // #3: Object utf8, #4: Object class
+        push_cp_utf8(&mut cp_bytes, "java/lang/Object");
+        push_cp_class(&mut cp_bytes, 3);
+        // #5: HttpDownloadSourceMeta utf8, #6: HttpDownloadSourceMeta class
+        push_cp_utf8(&mut cp_bytes, "bms/tool/mdprocessor/HttpDownloadSourceMeta");
+        push_cp_class(&mut cp_bytes, 5);
+        // #7: meta_name utf8, #8: String(#7)
+        push_cp_utf8(&mut cp_bytes, meta_name);
+        push_cp_string(&mut cp_bytes, 7);
+        // #9: "<clinit>", #10: "()V", #11: "Code"
+        push_cp_utf8(&mut cp_bytes, "<clinit>");
+        push_cp_utf8(&mut cp_bytes, "()V");
+        push_cp_utf8(&mut cp_bytes, "Code");
+
+        // Bytecode: new #6; dup; ldc #8; return
+        let code: [u8; 7] = [0xBB, 0x00, 0x06, 0x59, 0x12, 0x08, 0xB1];
+        let mut code_attr = Vec::new();
+        code_attr.extend_from_slice(&4u16.to_be_bytes()); // max_stack
+        code_attr.extend_from_slice(&0u16.to_be_bytes()); // max_locals
+        code_attr.extend_from_slice(&(code.len() as u32).to_be_bytes());
+        code_attr.extend_from_slice(&code);
+        code_attr.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
+        code_attr.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&61u16.to_be_bytes());
+        out.extend_from_slice(&12u16.to_be_bytes()); // cp_count (1..=11)
+        out.extend_from_slice(&cp_bytes);
+        out.extend_from_slice(&0x0021u16.to_be_bytes()); // access_flags
+        out.extend_from_slice(&2u16.to_be_bytes()); // this_class
+        out.extend_from_slice(&4u16.to_be_bytes()); // super_class
+        out.extend_from_slice(&0u16.to_be_bytes()); // interfaces_count
+        out.extend_from_slice(&0u16.to_be_bytes()); // fields_count
+        out.extend_from_slice(&1u16.to_be_bytes()); // methods_count
+        // Method: static <clinit>()V
+        out.extend_from_slice(&0x0008u16.to_be_bytes()); // ACC_STATIC
+        out.extend_from_slice(&9u16.to_be_bytes()); // "<clinit>"
+        out.extend_from_slice(&10u16.to_be_bytes()); // "()V"
+        out.extend_from_slice(&1u16.to_be_bytes()); // attrs_count
+        out.extend_from_slice(&11u16.to_be_bytes()); // "Code"
+        out.extend_from_slice(&(code_attr.len() as u32).to_be_bytes());
+        out.extend_from_slice(&code_attr);
+        out.extend_from_slice(&0u16.to_be_bytes()); // class attrs_count
+        out
+    }
+
+    #[test]
+    fn compat_040_ginger_switches_to_konmai_and_restores_on_exit() {
+        let tmp = std::env::temp_dir().join(format!("raja-ds-040-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let jar_path = tmp.join("core-a.jar");
+        write_synthetic_jar(
+            &jar_path,
+            &[
+                ("bms/tool/mdprocessor/HttpDownloadProcessor.class", b"stub"),
+                ("bms/tool/mdprocessor/WriggleDownloadSource.class", b"stub"),
+                ("bms/tool/mdprocessor/KonmaiDownloadSource.class", b"stub"),
+            ],
+        );
+
+        let sys_path = tmp.join("config_sys.json");
+        fs::write(
+            &sys_path,
+            r#"{
+                "windowWidth": 1920,
+                "enableHttp": true,
+                "downloadSource": "ginger",
+                "defaultDownloadURL": "https://example.invalid/download/%s",
+                "obsScenes": { "play": "Scene1", },
+            }"#,
+        )
+        .unwrap();
+
+        let guard = prepare_download_source_compat(&tmp, &jar_path)
+            .unwrap()
+            .expect("Expected incompatibility guard for ginger on 0.4.0 JAR");
+        assert_eq!(guard.original_source, "ginger");
+        assert_eq!(guard.temp_fallback, "konmai");
+        assert!(tmp.join(DOWNLOAD_SOURCE_RESTORE_FILE).is_file());
+
+        let patched = parse_tolerant_json(&sys_path).unwrap();
+        assert_eq!(patched["downloadSource"], "konmai");
+        assert_eq!(patched["windowWidth"], 1920);
+        assert_eq!(patched["defaultDownloadURL"], "https://example.invalid/download/%s");
+        assert_eq!(patched["obsScenes"]["play"], "Scene1");
+
+        let outcome = restore_download_source_on_exit(&tmp, &guard).unwrap();
+        assert_eq!(
+            outcome,
+            DownloadSourceRestoreOutcome::Restored {
+                original: "ginger".to_string()
+            }
+        );
+        let restored = parse_tolerant_json(&sys_path).unwrap();
+        assert_eq!(restored["downloadSource"], "ginger");
+        assert_eq!(restored["windowWidth"], 1920);
+        assert!(!tmp.join(DOWNLOAD_SOURCE_RESTORE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compat_050_wriggle_switches_to_konmai_and_restores_on_exit() {
+        let tmp = std::env::temp_dir().join(format!("raja-ds-050-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let jar_path = tmp.join("core-b.jar");
+        write_synthetic_jar(
+            &jar_path,
+            &[
+                ("bms/tool/mdprocessor/HttpDownloadProcessor.class", b"stub"),
+                ("bms/tool/mdprocessor/GingerDownloadSource.class", b"stub"),
+                ("bms/tool/mdprocessor/CustomDownloadSource.class", b"stub"),
+                ("bms/tool/mdprocessor/KonmaiDownloadSource.class", b"stub"),
+            ],
+        );
+
+        let sys_path = tmp.join("config_sys.json");
+        fs::write(
+            &sys_path,
+            r#"{"enableHttp": true, "downloadSource": "wriggle"}"#,
+        )
+        .unwrap();
+
+        let guard = prepare_download_source_compat(&tmp, &jar_path)
+            .unwrap()
+            .expect("Expected incompatibility guard for wriggle on 0.5.0 JAR");
+        assert_eq!(guard.original_source, "wriggle");
+        assert_eq!(guard.temp_fallback, "konmai");
+
+        let patched = parse_tolerant_json(&sys_path).unwrap();
+        assert_eq!(patched["downloadSource"], "konmai");
+
+        let outcome = restore_download_source_on_exit(&tmp, &guard).unwrap();
+        assert_eq!(
+            outcome,
+            DownloadSourceRestoreOutcome::Restored {
+                original: "wriggle".to_string()
+            }
+        );
+        let restored = parse_tolerant_json(&sys_path).unwrap();
+        assert_eq!(restored["downloadSource"], "wriggle");
+        assert!(!tmp.join(DOWNLOAD_SOURCE_RESTORE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compat_respects_user_in_game_change_on_exit() {
+        let tmp = std::env::temp_dir().join(format!("raja-ds-user-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let jar_path = tmp.join("core-040.jar");
+        write_synthetic_jar(
+            &jar_path,
+            &[
+                ("bms/tool/mdprocessor/HttpDownloadProcessor.class", b"stub"),
+                ("bms/tool/mdprocessor/WriggleDownloadSource.class", b"stub"),
+                ("bms/tool/mdprocessor/KonmaiDownloadSource.class", b"stub"),
+            ],
+        );
+
+        let sys_path = tmp.join("config_sys.json");
+        fs::write(
+            &sys_path,
+            r#"{"enableHttp": true, "downloadSource": "ginger"}"#,
+        )
+        .unwrap();
+
+        let guard = prepare_download_source_compat(&tmp, &jar_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(guard.temp_fallback, "konmai");
+
+        // User explicitly switches to "wriggle" while the game is running
+        fs::write(
+            &sys_path,
+            r#"{"enableHttp": true, "downloadSource": "wriggle"}"#,
+        )
+        .unwrap();
+
+        let outcome = restore_download_source_on_exit(&tmp, &guard).unwrap();
+        assert_eq!(
+            outcome,
+            DownloadSourceRestoreOutcome::KeptUserChoice {
+                current: "wriggle".to_string(),
+                original: "ginger".to_string(),
+            }
+        );
+        let after = parse_tolerant_json(&sys_path).unwrap();
+        assert_eq!(after["downloadSource"], "wriggle");
+        assert!(!tmp.join(DOWNLOAD_SOURCE_RESTORE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compat_stock_jar_and_disabled_http_are_noops() {
+        let tmp = std::env::temp_dir().join(format!("raja-ds-noop-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let stock_jar = tmp.join("beatoraja.jar");
+        write_synthetic_jar(
+            &stock_jar,
+            &[("bms/player/beatoraja/MainLoader.class", b"stub")],
+        );
+
+        let ed_jar = tmp.join("ed-040.jar");
+        write_synthetic_jar(
+            &ed_jar,
+            &[
+                ("bms/tool/mdprocessor/HttpDownloadProcessor.class", b"stub"),
+                ("bms/tool/mdprocessor/WriggleDownloadSource.class", b"stub"),
+                ("bms/tool/mdprocessor/KonmaiDownloadSource.class", b"stub"),
+            ],
+        );
+
+        // 1. Stock JAR without HttpDownloadProcessor -> no-op
+        let sys_path = tmp.join("config_sys.json");
+        let original_enabled = r#"{"enableHttp": true, "downloadSource": "ginger"}"#;
+        fs::write(&sys_path, original_enabled).unwrap();
+        assert_eq!(prepare_download_source_compat(&tmp, &stock_jar).unwrap(), None);
+        assert_eq!(fs::read_to_string(&sys_path).unwrap(), original_enabled);
+
+        // 2. enableHttp: false -> no-op
+        let original_disabled = r#"{"enableHttp": false, "downloadSource": "ginger"}"#;
+        fs::write(&sys_path, original_disabled).unwrap();
+        assert_eq!(prepare_download_source_compat(&tmp, &ed_jar).unwrap(), None);
+        assert_eq!(fs::read_to_string(&sys_path).unwrap(), original_disabled);
+
+        // 3. Empty downloadSource -> no-op
+        let original_empty = r#"{"enableHttp": true, "downloadSource": ""}"#;
+        fs::write(&sys_path, original_empty).unwrap();
+        assert_eq!(prepare_download_source_compat(&tmp, &ed_jar).unwrap(), None);
+        assert_eq!(fs::read_to_string(&sys_path).unwrap(), original_empty);
+
+        // 4. Already supported source -> no-op
+        let original_ok = r#"{"enableHttp": true, "downloadSource": "wriggle"}"#;
+        fs::write(&sys_path, original_ok).unwrap();
+        assert_eq!(prepare_download_source_compat(&tmp, &ed_jar).unwrap(), None);
+        assert_eq!(fs::read_to_string(&sys_path).unwrap(), original_ok);
+        assert!(!tmp.join(DOWNLOAD_SOURCE_RESTORE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compat_fallback_priority_and_custom_exact_casing() {
+        assert_eq!(
+            choose_fallback_download_source(&[
+                "Custom".to_string(),
+                "ginger".to_string(),
+                "konmai".to_string(),
+            ]),
+            Some("konmai".to_string())
+        );
+        assert_eq!(
+            choose_fallback_download_source(&["Custom".to_string(), "ginger".to_string()]),
+            Some("ginger".to_string())
+        );
+        assert_eq!(
+            choose_fallback_download_source(&["Custom".to_string(), "wriggle".to_string()]),
+            Some("wriggle".to_string())
+        );
+        assert_eq!(
+            choose_fallback_download_source(&["Custom".to_string()]),
+            Some("Custom".to_string())
+        );
+
+        let tmp = std::env::temp_dir().join(format!("raja-ds-custom-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let jar_path = tmp.join("custom-only.jar");
+        write_synthetic_jar(
+            &jar_path,
+            &[
+                ("bms/tool/mdprocessor/HttpDownloadProcessor.class", b"stub"),
+                ("bms/tool/mdprocessor/CustomDownloadSource.class", b"stub"),
+            ],
+        );
+        let sys_path = tmp.join("config_sys.json");
+        fs::write(
+            &sys_path,
+            r#"{"enableHttp": true, "downloadSource": "ginger"}"#,
+        )
+        .unwrap();
+
+        let guard = prepare_download_source_compat(&tmp, &jar_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(guard.temp_fallback, "Custom");
+        assert_eq!(parse_tolerant_json(&sys_path).unwrap()["downloadSource"], "Custom");
+
+        let _ = restore_download_source_on_exit(&tmp, &guard).unwrap();
+        assert_eq!(parse_tolerant_json(&sys_path).unwrap()["downloadSource"], "ginger");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compat_interoperates_with_config_guard_and_crash_recovery() {
+        let tmp = std::env::temp_dir().join(format!("raja-ds-guard-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let jar_path = tmp.join("ed-040.jar");
+        write_synthetic_jar(
+            &jar_path,
+            &[
+                ("bms/tool/mdprocessor/HttpDownloadProcessor.class", b"stub"),
+                ("bms/tool/mdprocessor/WriggleDownloadSource.class", b"stub"),
+                ("bms/tool/mdprocessor/KonmaiDownloadSource.class", b"stub"),
+            ],
+        );
+        let sys_path = tmp.join("config_sys.json");
+        fs::write(
+            &sys_path,
+            r#"{"enableHttp": true, "downloadSource": "ginger", "obsScenes": {"play": "Main"}}"#,
+        )
+        .unwrap();
+
+        // Capture Config Guard snapshot BEFORE temporary patch (matches launch_game order)
+        let config_snapshot = parse_tolerant_json(&sys_path).unwrap();
+        let mut guard = prepare_download_source_compat(&tmp, &jar_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_tolerant_json(&sys_path).unwrap()["downloadSource"], "konmai");
+
+        // Simulate older JAR stripping `obsScenes` while writing back `downloadSource: "konmai"`
+        fs::write(
+            &sys_path,
+            r#"{"enableHttp": true, "downloadSource": "konmai"}"#,
+        )
+        .unwrap();
+
+        // Post-exit step 1: Config Guard restores stripped keys without overwriting downloadSource
+        let restored_keys = restore_extended_keys(&tmp, &config_snapshot).unwrap();
+        assert_eq!(restored_keys, 1);
+        let mid = parse_tolerant_json(&sys_path).unwrap();
+        assert_eq!(mid["obsScenes"]["play"], "Main");
+        assert_eq!(mid["downloadSource"], "konmai");
+
+        // Post-exit step 2: crash recovery path (simulating launcher restart with dead PID)
+        guard.pid = Some(999_999_999);
+        save_download_source_restore_file(&tmp, &guard).unwrap();
+        let recovered = recover_stale_download_source_restore(&tmp).unwrap();
+        assert_eq!(
+            recovered,
+            Some(DownloadSourceRestoreOutcome::Restored {
+                original: "ginger".to_string()
+            })
+        );
+        let final_cfg = parse_tolerant_json(&sys_path).unwrap();
+        assert_eq!(final_cfg["downloadSource"], "ginger");
+        assert_eq!(final_cfg["obsScenes"]["play"], "Main");
+        assert!(!tmp.join(DOWNLOAD_SOURCE_RESTORE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compat_extracts_dynamic_source_name_from_jvm_bytecode() {
+        let tmp = std::env::temp_dir().join(format!("raja-ds-bc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let jar_path = tmp.join("future-ed.jar");
+
+        let proc_class =
+            build_minimal_http_processor_class(&["bms/tool/mdprocessor/NovaDownloadSource"]);
+        let src_class = build_minimal_download_source_class(
+            "bms/tool/mdprocessor/NovaDownloadSource",
+            "nova-mirror",
+        );
+
+        write_synthetic_jar(
+            &jar_path,
+            &[
+                ("bms/tool/mdprocessor/HttpDownloadProcessor.class", &proc_class),
+                ("bms/tool/mdprocessor/NovaDownloadSource.class", &src_class),
+            ],
+        );
+
+        let detected = detect_jar_download_sources(&jar_path).unwrap();
+        assert_eq!(detected, Some(vec!["nova-mirror".to_string()]));
+
+        let sys_path = tmp.join("config_sys.json");
+        fs::write(
+            &sys_path,
+            r#"{"enableHttp": true, "downloadSource": "ginger"}"#,
+        )
+        .unwrap();
+
+        let guard = prepare_download_source_compat(&tmp, &jar_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(guard.temp_fallback, "nova-mirror");
+        assert_eq!(
+            parse_tolerant_json(&sys_path).unwrap()["downloadSource"],
+            "nova-mirror"
+        );
+
+        let outcome = restore_download_source_on_exit(&tmp, &guard).unwrap();
+        assert_eq!(
+            outcome,
+            DownloadSourceRestoreOutcome::Restored {
+                original: "ginger".to_string()
+            }
+        );
+        assert_eq!(
+            parse_tolerant_json(&sys_path).unwrap()["downloadSource"],
+            "ginger"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

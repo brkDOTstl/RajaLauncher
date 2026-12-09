@@ -783,6 +783,9 @@ async fn songreq_action_cmd(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_data = storage::load_launcher_data();
+    for inst in &initial_data.instances {
+        let _ = launcher::recover_stale_download_source_restore(Path::new(&inst.game_dir));
+    }
     let app_state = AppState {
         data: Mutex::new(initial_data),
         proc_state: Arc::new(Mutex::new(RunningProcessState::default())),
@@ -868,6 +871,13 @@ mod integration_tests {
         assert!(scan.valid);
         assert!(!scan.core_jars.is_empty(), "Expected core jars");
         assert!(!scan.players.is_empty());
+
+        for cj in &scan.core_jars {
+            let jar_path = dir.join(&cj.file_name);
+            let sources = launcher::detect_jar_download_sources(&jar_path)
+                .expect("JAR download source inspection should succeed");
+            println!("Core JAR {} -> download sources: {:?}", cj.file_name, sources);
+        }
 
         let sys = config::read_sys_config(dir).expect("config_sys.json should parse");
         assert!(sys.raw.is_object());
