@@ -428,133 +428,66 @@ export interface SkinSlotConfig {
   properties: SkinPropertyValues;
 }
 
-export interface SongReqTableFolder {
+export interface PluginUiDescriptor {
+  modId: string;
+  pluginId: string;
+  version: string;
+  name: Record<string, string>;
+  subtitle: Record<string, string>;
+  icon: string | null;
+  iconSvg: string | null;
+  entry: string;
+  jarPath: string;
+  pluginDir: string;
+  permissions: string[];
+  enabled: boolean;
+}
+
+export interface PluginContextPayload {
+  schemaVersion: number;
+  instanceId: string;
+  instanceName: string;
+  gameDir: string;
+  pluginDir: string;
+  jarPath: string;
+  modId: string;
+  modEnabled: boolean;
+  gameRunning: boolean;
+  lanIp: string;
+}
+
+export interface PluginBridgeContext extends PluginContextPayload {
+  theme: "light" | "dark";
+  language: Language;
+  cssVars: Record<string, string>;
+}
+
+export interface LocalTableFolder {
   name: string;
   order: number;
   songCount: number;
 }
 
-export interface SongReqTableInfo {
+export interface LocalTableInfo {
   key: string;
   tag: string;
   name: string;
   url: string;
-  folders: SongReqTableFolder[];
+  folders: LocalTableFolder[];
 }
 
-export interface SongReqTableRangeConfig {
-  enabled: boolean;
-  minOrder: number;
-  maxOrder: number;
+export interface PluginHttpRequest {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  timeoutMs?: number;
 }
 
-export interface SongReqConfig {
-  enabled: boolean;
-  roomOpen?: boolean;
-  roomName?: string;
-  folderName?: string;
-  language?: "auto" | "ja" | "en" | "zh";
-  allowOutsideTables?: boolean;
-  port: number;
-  workerPublicUrl: string;
-  workerWsUrl: string;
-  lanPin: string;
-  inGameMenuKey?: string;
-  maxQueueSize: number;
-  maxPerUser: number;
-  cooldownSec: number;
-  allowDuplicates: boolean;
-  duplicateCooldownMin: number;
-  minLevel: number;
-  maxLevel: number;
-  notesMin: number;
-  notesMax: number;
-  bpmMax: number;
-  lengthMaxSec: number;
-  lnPolicy: "allow" | "ban" | "only";
-  minePolicy: "allow" | "ban";
-  soflanPolicy: "allow" | "ban";
-  keyModes: number[];
-  defaultOverlayStyle: "v1" | "v2" | "v3";
-  obsOverlayMode: "all" | "queue" | "qr";
-  obsResolution?: "compact" | "720p" | "1080p";
-  obsQrSize?: number;
-  obsScale?: number;
-  obsOpacity?: number;
-  obsMaxQueueItems?: number;
-  obsShowTimer?: boolean;
-  obsShowLastResult?: boolean;
-  sessionRequestLimit?: number;
-  autoRemoveOnFinish: boolean;
-  removeOnlyOnClear: boolean;
-  clearReqText: string;
-  tableRanges: Record<string, SongReqTableRangeConfig>;
-  songBlacklist?: string[];
-}
-
-export interface SongReqQueueItem {
-  id: string;
-  sha256: string;
-  md5: string;
-  title: string;
-  artist: string;
-  tableTag: string;
-  tableLevel: string;
-  bpm: number;
-  notes: number;
-  lengthSec: number;
-  requesterName: string;
-  fingerprintHash?: string;
-  ipHash?: string;
-  createdAt: number;
-  pinned: boolean;
-  prevClear: number;
-  prevBp: number;
-}
-
-export interface SongReqFinishedResult {
-  id: string;
-  sha256: string;
-  title: string;
-  artist: string;
-  tableTag: string;
-  tableLevel: string;
-  requesterName: string;
-  clear: number;
-  prevClear: number;
-  minbp: number;
-  prevBp: number;
-  exscore: number;
-  notes: number;
-  finishedAt: number;
-  passed: boolean;
-}
-
-export interface SongReqBlacklistEntry {
-  fingerprintHash: string;
-  ipHash: string;
-  nickname: string;
-  reason: string;
-  bannedAt: number;
-}
-
-export interface SongReqOverview {
-  agentInstalled: boolean;
-  agentEnabled: boolean;
-  running: boolean;
-  port: number;
-  lanIp: string;
-  lanAdminUrl: string;
-  obsOverlayUrl: string;
-  roomSlug: string;
-  publicViewerUrl: string;
-  workerConnected: boolean;
-  workerStatusText: string;
-  totalSongs: number;
-  config: SongReqConfig;
-  queue: SongReqQueueItem[];
-  blacklist: SongReqBlacklistEntry[];
-  history: SongReqFinishedResult[];
-  lastResult: SongReqFinishedResult | null;
-  tables: SongReqTableInfo[];
+export interface PluginHttpResponse {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  body: string;
+  json: unknown | null;
 }

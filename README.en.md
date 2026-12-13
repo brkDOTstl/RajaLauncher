@@ -2,7 +2,7 @@
 
 [日本語](./README.md) | **English**
 
-A modern cross-variant Windows desktop launcher and management suite for **beatoraja / LR2oraja / Endless Dream**, built with **Rust + Tauri v2 + React + TypeScript + Tailwind CSS v4**. It brings multi-core version switching, fast difficulty table & song library updates, live-preview skin customization, decoupled JavaAgent MOD & IR management, and integrated stream song request controls into a single lightweight desktop app.
+A modern cross-variant Windows desktop launcher and management suite for **beatoraja / LR2oraja / Endless Dream**, built with **Rust + Tauri v2 + React + TypeScript + Tailwind CSS v4**. It brings multi-core version switching, fast difficulty table & song library updates, live-preview skin customization, decoupled JavaAgent MOD & IR management, and a dynamic JAR-based Plugin UI Extension Host into a single lightweight desktop app.
 
 Full **日本語 / English / 简体中文** UI localization is built in (automatic OS locale detection with instant manual switching), along with **Light / Dark** theme support.
 
@@ -16,7 +16,7 @@ Full **日本語 / English / 简体中文** UI localization is built in (automat
 
 | Package | Contents | Best For |
 | --- | --- | --- |
-| **`RajaLauncher-v1.0.0-win64-with-runtime.zip`** *(Recommended)* | `RajaLauncher.exe` + bundled **Java Full JRE with JavaFX** (`runtime/`) + **headless Everything engine** (`runtime/everything/`) | **Zero separate Java setup** — extract next to your beatoraja folder or anywhere on disk and launch immediately |
+| **`RajaLauncher-v1.1.0-win64-with-runtime.zip`** *(Recommended)* | `RajaLauncher.exe` + bundled **Java Full JRE with JavaFX** (`runtime/`) + **headless Everything engine** (`runtime/everything/`) | **Zero separate Java setup** — extract next to your beatoraja folder or anywhere on disk and launch immediately |
 | **`RajaLauncher.exe`** *(Standalone)* | Launcher executable only | Users who already have a JavaFX-capable JRE in `<game>/jre` or on their system, or for updating an existing setup |
 
 ```text
@@ -31,7 +31,7 @@ RajaLauncher/
 
 ### 2. Launch & Portable Mode
 
-1. Extract `RajaLauncher-v1.0.0-win64-with-runtime.zip` and run `RajaLauncher.exe`.
+1. Extract `RajaLauncher-v1.1.0-win64-with-runtime.zip` and run `RajaLauncher.exe`.
 2. Click **Add Instance** in the sidebar and select your beatoraja / LR2oraja / Endless Dream directory (if you place `RajaLauncher.exe` directly inside a beatoraja folder, that directory is auto-registered on first launch).
 3. Core JARs, Java runtimes, IR plugins, and JavaAgent mods are detected automatically — click **Play** to launch.
 
@@ -76,10 +76,10 @@ RajaLauncher/
 - **Non-Invasive IR Plugin Toggling**: Toggles both `.jar` and disabled `.jarr` / `.disabled` plugins in `ir/` (and optional extra IR directories) via explicit `-cp` selection without renaming files on disk.
 - **IR Credential Editor & Login Tester**: Edits AES-encrypted `cuserid` / `cpassword` fields compatible with beatoraja's `CipherUtils`, cleans up duplicate entries, provides direct IR site shortcuts, and runs live `IRConnection.login()` connectivity tests.
 
-### Built-in Song Request MOD Integration (Song Request)
-- One-click enable, configure, and monitor for [**Beatoraja-Song-Request**](https://github.com/brkDOTstl/Beatoraja-Song-Request) (`mod/songreq/songrequest.jar`).
-  - *Note: The Song Request JavaAgent MOD and Cloudflare Worker relay are maintained as a separate standalone repository at [brkDOTstl/Beatoraja-Song-Request](https://github.com/brkDOTstl/Beatoraja-Song-Request).*
-- Configure the in-game menu hotkey (`HOME` by default), difficulty table filters, chart/cooldown rules, and OBS overlay settings directly inside RajaLauncher, and copy viewer QR/URL, local & LAN `/admin` console links, and OBS `/overlay` URLs in one click.
+### Dynamic Plugin UI Extension Host
+- **Decoupled Plugin UI Architecture**: RajaLauncher avoids hardcoding mod-specific UIs in the launcher core. When any enabled JavaAgent mod JAR bundles `META-INF/rajalauncher-plugin.json`, RajaLauncher automatically discovers it, serves its assets inside a sandboxed `iframe` via the custom `rajaplugin://` protocol + permission-guarded `window.RajaLauncher` bridge, and mounts its localized tab in the sidebar—then cleanly unmounts it when the mod is disabled or removed.
+- Plugin developers can ship custom launcher panels inside their own `.jar` following [`PLUGIN_UI_SPEC.md`](./PLUGIN_UI_SPEC.md).
+- [**Beatoraja-Song-Request**](https://github.com/brkDOTstl/Beatoraja-Song-Request) (`v1.1.0+` / `songrequest.jar`) serves as the reference plugin shipping its full Song Request management UI (QR codes, queue, difficulty tables, rules, and OBS overlay settings) directly inside the mod JAR.
 
 ### Runtime, Settings & Config Guard (Settings / Runtime / Logs)
 - **Java Runtime Manager**: Auto-discovers and checks JavaFX availability across Bundled (`./runtime`), Game JRE (`<game>/jre`), Custom `java.exe`, and System (`JAVA_HOME` / `PATH`) runtimes. Configure JVM max heap (`-Xmx`), extra JVM flags, and Windows process priority (`normal` / `above_normal` / `high`).
@@ -96,7 +96,7 @@ RajaLauncher/
 - **Node.js 20+**
 - **Rust (stable)** + **Visual Studio C++ Build Tools (MSVC)**
 
-> **Bundled JAR Resources**: `src-tauri/resources/songrequest.jar` and `src-tauri/resources/raja-helpers.jar` are bundled in the repository so `cargo build` works out of the box without building Java agents separately. The Song Request MOD source code lives at [https://github.com/brkDOTstl/Beatoraja-Song-Request](https://github.com/brkDOTstl/Beatoraja-Song-Request).
+> **Bundled Helper Resource**: `src-tauri/resources/raja-helpers.jar` is bundled in the repository so `cargo build` works out of the box without building Java helpers separately. See [**Beatoraja-Song-Request**](https://github.com/brkDOTstl/Beatoraja-Song-Request) (`v1.1.0+`) for a live example of a mod bundling its own RajaLauncher Plugin UI.
 
 ### Development, Testing & Standalone Build
 
@@ -142,14 +142,15 @@ Available flags:
 ```text
 RajaLauncher/
 ├── src/                         # React + TypeScript + Tailwind CSS v4 frontend
-│   ├── views/                   # Play / Mods / IR / Skins / Settings / Library / SongRequest / Runtime / Logs
-│   ├── components/              # Shared UI, SkinPartPreview (Canvas), QR code renderer
+│   ├── views/                   # Play / Mods / IR / Skins / Settings / Library / PluginHost / Runtime / Logs
+│   ├── components/              # Shared UI, SkinPartPreview (Canvas)
 │   ├── data/                    # Popular difficulty table & resolution presets
 │   └── i18n/                    # 日本語 / English / 简体中文 translations
 ├── src-tauri/                   # Rust + Tauri v2 backend
-│   ├── src/                     # Launcher, table updater, songdata.db / Everything, skin inspector, config guard
+│   ├── src/                     # Launcher, Plugin UI Host (plugins.rs), table updater, songdata.db / Everything, skin inspector, config guard
 │   ├── java-helpers/            # Java helper sources (SkinInspector, IrLoginProbe, etc.)
-│   └── resources/               # Bundled raja-helpers.jar & songrequest.jar
+│   └── resources/               # Bundled raja-helpers.jar
+├── PLUGIN_UI_SPEC.md            # JAR-bundled Plugin UI extension specification
 └── scripts/
     └── build-portable.ps1       # Portable release packager with bundled runtime/
 ```

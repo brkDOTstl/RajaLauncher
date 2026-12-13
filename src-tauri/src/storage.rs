@@ -123,31 +123,12 @@ pub fn save_launcher_data(data: &LauncherData) -> Result<(), String> {
 
 /// Syncs discovered mods into an existing instance:
 /// - Prunes `auto_discovered` entries whose JAR file no longer exists on disk
-/// - Migrates legacy `raja-songreq-agent.jar` enabled state onto newly discovered `mod/songreq/songrequest.jar`
 /// - Refreshes manifest metadata (`version` / `premain_class`) for surviving auto-discovered entries
 /// - Appends newly discovered JARs without losing existing user settings
 pub fn merge_discovered_mods(instance: &mut GameInstance) {
     let game_dir = Path::new(&instance.game_dir);
     let discovered = crate::scanner::discover_mod_agents(game_dir);
 
-    let has_new_songreq = discovered.iter().any(|d| {
-        crate::songreq::is_songreq_jar_path(&d.jar_path)
-            && !crate::songreq::is_legacy_songreq_jar_path(&d.jar_path)
-    }) || instance.mods.iter().any(|m| {
-        crate::songreq::is_songreq_jar_path(&m.jar_path)
-            && !crate::songreq::is_legacy_songreq_jar_path(&m.jar_path)
-            && {
-                let p = Path::new(&m.jar_path);
-                let abs = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    game_dir.join(p)
-                };
-                !m.auto_discovered || abs.is_file()
-            }
-    });
-
-    let mut legacy_songreq_was_enabled = false;
     instance.mods.retain(|m| {
         if !m.auto_discovered {
             return true;
@@ -158,18 +139,10 @@ pub fn merge_discovered_mods(instance: &mut GameInstance) {
         } else {
             game_dir.join(p)
         };
-        let is_legacy = crate::songreq::is_legacy_songreq_jar_path(&m.jar_path);
-        let keep = abs.is_file() && !(is_legacy && has_new_songreq);
-        if !keep && is_legacy && m.enabled {
-            legacy_songreq_was_enabled = true;
-        }
-        keep
+        abs.is_file()
     });
 
-    for mut d in discovered {
-        if has_new_songreq && crate::songreq::is_legacy_songreq_jar_path(&d.jar_path) {
-            continue;
-        }
+    for d in discovered {
         let d_norm = d.jar_path.replace('\\', "/");
         if let Some(existing) = instance
             .mods
@@ -179,20 +152,8 @@ pub fn merge_discovered_mods(instance: &mut GameInstance) {
             if existing.auto_discovered {
                 existing.version = d.version;
                 existing.premain_class = d.premain_class;
-                if legacy_songreq_was_enabled
-                    && crate::songreq::is_songreq_jar_path(&existing.jar_path)
-                    && !crate::songreq::is_legacy_songreq_jar_path(&existing.jar_path)
-                {
-                    existing.enabled = true;
-                }
             }
         } else {
-            if legacy_songreq_was_enabled
-                && crate::songreq::is_songreq_jar_path(&d.jar_path)
-                && !crate::songreq::is_legacy_songreq_jar_path(&d.jar_path)
-            {
-                d.enabled = true;
-            }
             instance.mods.push(d);
         }
     }
@@ -206,8 +167,8 @@ mod tests {
     #[test]
     fn merge_discovered_mods_prunes_deleted_auto_mod_and_preserves_existing() {
         let tmp = std::env::temp_dir().join(format!("raja-mod-prune-{}", Uuid::new_v4()));
-        fs::create_dir_all(tmp.join("songreq")).unwrap();
-        let kept_jar = tmp.join("songreq").join("keep-agent.jar");
+        fs::create_dir_all(tmp.join("mod").join("keep")).unwrap();
+        let kept_jar = tmp.join("mod").join("keep").join("keep-agent.jar");
         fs::write(&kept_jar, b"dummy").unwrap();
 
         let mut inst = GameInstance {
@@ -238,9 +199,9 @@ mod tests {
                     auto_discovered: true,
                 },
                 ModAgentConfig {
-                    id: "auto:songreq/keep-agent.jar".to_string(),
+                    id: "auto:mod/keep/keep-agent.jar".to_string(),
                     name: "keep".to_string(),
-                    jar_path: "songreq/keep-agent.jar".to_string(),
+                    jar_path: "mod/keep/keep-agent.jar".to_string(),
                     enabled: true,
                     agent_args: "foo=bar".to_string(),
                     extra_classpath: vec![],
@@ -263,12 +224,12 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
 
         assert_eq!(inst.mods.len(), 1);
-        assert_eq!(inst.mods[0].jar_path, "songreq/keep-agent.jar");
+        assert_eq!(inst.mods[0].jar_path, "mod/keep/keep-agent.jar");
         assert!(inst.mods[0].enabled);
         assert_eq!(inst.mods[0].agent_args, "foo=bar");
     }
 
-    fn write_test_agent_jar(path: &Path, premain: &str) {
+    fn write_test_agent_jar(path: &Path, premain: &str, version: &str) {
         use std::io::Write;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
@@ -278,18 +239,20 @@ mod tests {
         let opts = zip::write::SimpleFileOptions::default();
         zip.start_file("META-INF/MANIFEST.MF", opts).unwrap();
         let mf = format!(
-            "Manifest-Version: 1.0\r\nPremain-Class: {}\r\nImplementation-Version: 1.0.0\r\n\r\n",
-            premain
+            "Manifest-Version: 1.0\r\nPremain-Class: {}\r\nImplementation-Version: {}\r\n\r\n",
+            premain, version
         );
         zip.write_all(mf.as_bytes()).unwrap();
         zip.finish().unwrap();
     }
 
     #[test]
-    fn merge_discovered_mods_migrates_legacy_songreq_enabled_state() {
-        let tmp = std::env::temp_dir().join(format!("raja-mod-mig-{}", Uuid::new_v4()));
-        let new_jar = tmp.join("mod").join("songreq").join("songrequest.jar");
-        write_test_agent_jar(&new_jar, "raja.songreq.AgentMain");
+    fn merge_discovered_mods_discovers_nested_mod_and_mods_dirs_and_refreshes_metadata() {
+        let tmp = std::env::temp_dir().join(format!("raja-mod-disc-{}", Uuid::new_v4()));
+        let mod_jar = tmp.join("mod").join("alpha").join("alpha-agent.jar");
+        let mods_jar = tmp.join("mods").join("beta-agent.jar");
+        write_test_agent_jar(&mod_jar, "demo.alpha.AgentMain", "2.1.0");
+        write_test_agent_jar(&mods_jar, "demo.beta.AgentMain", "1.0.0");
 
         let mut inst = GameInstance {
             id: "t2".to_string(),
@@ -303,16 +266,16 @@ mod tests {
             process_priority: "normal".to_string(),
             protect_config: true,
             mods: vec![ModAgentConfig {
-                id: "auto:songreq/raja-songreq-agent.jar".to_string(),
-                name: "Raja Song Request".to_string(),
-                jar_path: "songreq/raja-songreq-agent.jar".to_string(),
+                id: "auto:mod/alpha/alpha-agent.jar".to_string(),
+                name: "alpha-agent".to_string(),
+                jar_path: "mod/alpha/alpha-agent.jar".to_string(),
                 enabled: true,
-                agent_args: String::new(),
+                agent_args: "x=1".to_string(),
                 extra_classpath: vec![],
                 extra_jvm_args: vec![],
                 pre_launch_cmd: String::new(),
                 kill_companion_on_exit: true,
-                premain_class: Some("raja.songreq.AgentMain".to_string()),
+                premain_class: Some("demo.alpha.OldMain".to_string()),
                 version: Some("1.0.0".to_string()),
                 description: String::new(),
                 auto_discovered: true,
@@ -326,64 +289,23 @@ mod tests {
         merge_discovered_mods(&mut inst);
         let _ = fs::remove_dir_all(&tmp);
 
-        assert_eq!(inst.mods.len(), 1);
-        assert_eq!(inst.mods[0].jar_path, "mod/songreq/songrequest.jar");
-        assert_eq!(inst.mods[0].name, "songrequest");
-        assert!(
-            inst.mods[0].enabled,
-            "Expected enabled=true to migrate from pruned legacy raja-songreq-agent.jar"
-        );
-    }
+        assert_eq!(inst.mods.len(), 2);
+        let alpha = inst
+            .mods
+            .iter()
+            .find(|m| m.jar_path == "mod/alpha/alpha-agent.jar")
+            .unwrap();
+        assert!(alpha.enabled);
+        assert_eq!(alpha.agent_args, "x=1");
+        assert_eq!(alpha.version.as_deref(), Some("2.1.0"));
+        assert_eq!(alpha.premain_class.as_deref(), Some("demo.alpha.AgentMain"));
 
-    #[test]
-    fn merge_discovered_mods_deduplicates_legacy_songreq_when_both_jars_exist() {
-        let tmp = std::env::temp_dir().join(format!("raja-mod-dedup-{}", Uuid::new_v4()));
-        write_test_agent_jar(
-            &tmp.join("songreq").join("raja-songreq-agent.jar"),
-            "raja.songreq.AgentMain",
-        );
-        write_test_agent_jar(
-            &tmp.join("mod").join("songreq").join("songrequest.jar"),
-            "raja.songreq.AgentMain",
-        );
-
-        let mut inst = GameInstance {
-            id: "t3".to_string(),
-            name: "Test".to_string(),
-            game_dir: tmp.to_string_lossy().to_string(),
-            selected_core_jar: None,
-            runtime_mode: "bundled".to_string(),
-            custom_java_path: None,
-            jvm_max_mem_mb: 2048,
-            jvm_extra_args: String::new(),
-            process_priority: "normal".to_string(),
-            protect_config: true,
-            mods: vec![ModAgentConfig {
-                id: "auto:songreq/raja-songreq-agent.jar".to_string(),
-                name: "raja-songreq-agent".to_string(),
-                jar_path: "songreq/raja-songreq-agent.jar".to_string(),
-                enabled: true,
-                agent_args: String::new(),
-                extra_classpath: vec![],
-                extra_jvm_args: vec![],
-                pre_launch_cmd: String::new(),
-                kill_companion_on_exit: true,
-                premain_class: Some("raja.songreq.AgentMain".to_string()),
-                version: Some("1.0.0".to_string()),
-                description: String::new(),
-                auto_discovered: true,
-            }],
-            enabled_ir_paths: vec![],
-            extra_ir_dirs: vec![],
-            presets: vec![],
-            active_preset_id: None,
-        };
-
-        merge_discovered_mods(&mut inst);
-        let _ = fs::remove_dir_all(&tmp);
-
-        assert_eq!(inst.mods.len(), 1);
-        assert_eq!(inst.mods[0].jar_path, "mod/songreq/songrequest.jar");
-        assert!(inst.mods[0].enabled);
+        let beta = inst
+            .mods
+            .iter()
+            .find(|m| m.jar_path == "mods/beta-agent.jar")
+            .unwrap();
+        assert!(!beta.enabled);
+        assert_eq!(beta.premain_class.as_deref(), Some("demo.beta.AgentMain"));
     }
 }

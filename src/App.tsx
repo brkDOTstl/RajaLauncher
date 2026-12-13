@@ -1,23 +1,43 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
-  Play,
-  Puzzle,
-  Globe,
-  Palette,
-  Sliders,
-  FolderKanban,
-  Cpu,
-  Terminal,
-  Radio,
-  FolderPlus,
-  RefreshCw,
-  Languages,
-  CheckCircle2,
+  Activity,
   AlertCircle,
-  Sun,
+  BarChart3,
+  Bell,
+  CheckCircle2,
+  Cpu,
+  Database,
+  Flame,
+  FolderKanban,
+  FolderPlus,
+  Gamepad2,
+  Globe,
+  Headphones,
+  Languages,
+  Layers,
+  LayoutGrid,
   Moon,
+  Music,
+  Palette,
+  Play,
+  Plug,
+  Puzzle,
+  QrCode,
+  Radio,
+  RefreshCw,
+  Settings,
+  Shield,
+  Sliders,
+  Sparkles,
+  Star,
+  Sun,
+  Terminal,
+  Tv,
+  Wifi,
+  Wrench,
+  Zap,
 } from "lucide-react";
 import { api, isTauriEnv } from "./api";
 import { BrandMark } from "./components/ui";
@@ -29,6 +49,7 @@ import type {
   Language,
   LauncherData,
   LogLineEvent,
+  PluginUiDescriptor,
 } from "./types";
 import { PlayView } from "./views/PlayView";
 import { ModsView } from "./views/ModsView";
@@ -36,12 +57,67 @@ import { IrView } from "./views/IrView";
 import { SkinsView } from "./views/SkinsView";
 import { SettingsView } from "./views/SettingsView";
 import { LibraryView } from "./views/LibraryView";
-import { SongRequestView } from "./views/SongRequestView";
+import { PluginHostView } from "./views/PluginHostView";
 import { RuntimeView } from "./views/RuntimeView";
 import { LogsView } from "./views/LogsView";
 
-type TabId = "play" | "mods" | "ir" | "skins" | "settings" | "library" | "songreq" | "runtime" | "logs";
+type TabId =
+  | "play"
+  | "mods"
+  | "ir"
+  | "skins"
+  | "settings"
+  | "library"
+  | "runtime"
+  | "logs"
+  | `plugin:${string}`;
 type ThemeMode = "light" | "dark";
+
+const PLUGIN_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
+  radio: Radio,
+  puzzle: Puzzle,
+  sparkles: Sparkles,
+  music: Music,
+  sliders: Sliders,
+  globe: Globe,
+  terminal: Terminal,
+  wrench: Wrench,
+  shield: Shield,
+  activity: Activity,
+  "bar-chart": BarChart3,
+  layout: LayoutGrid,
+  layers: Layers,
+  zap: Zap,
+  bell: Bell,
+  tv: Tv,
+  headphones: Headphones,
+  "gamepad-2": Gamepad2,
+  folder: FolderKanban,
+  settings: Settings,
+  star: Star,
+  flame: Flame,
+  cpu: Cpu,
+  database: Database,
+  wifi: Wifi,
+  "qr-code": QrCode,
+  plug: Plug,
+};
+
+function renderPluginTabIcon(plugin: PluginUiDescriptor, active: boolean) {
+  if (plugin.iconSvg && plugin.iconSvg.trim().startsWith("<svg")) {
+    const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(plugin.iconSvg.trim())}`;
+    return <img src={src} alt="" className="w-4 h-4 shrink-0 object-contain" />;
+  }
+  const key = (plugin.icon || "").trim().toLowerCase();
+  const Icon = PLUGIN_ICON_MAP[key] || Puzzle;
+  return (
+    <Icon
+      className={`w-4 h-4 shrink-0 ${
+        active ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"
+      }`}
+    />
+  );
+}
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
@@ -63,8 +139,9 @@ export default function App() {
   const [logs, setLogs] = useState<LogLineEvent[]>([]);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [pluginUis, setPluginUis] = useState<PluginUiDescriptor[]>([]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = document.documentElement;
     if (theme === "dark") {
       root.classList.add("dark");
@@ -170,8 +247,68 @@ export default function App() {
     } else {
       setScan(null);
       setActivePlayerId("");
+      setPluginUis([]);
     }
   }, [activeInstance?.id, runScan]);
+
+  // Dynamically discover plugin UIs shipped inside installed mod JARs
+  useEffect(() => {
+    if (!activeInstance?.id) {
+      setPluginUis([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listPluginUis(activeInstance.id)
+      .then((list) => {
+        if (!cancelled) setPluginUis(list);
+      })
+      .catch(() => {
+        if (!cancelled) setPluginUis([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeInstance, scan, data]);
+
+  const enabledPluginUis = useMemo(() => {
+    if (!activeInstance) return [];
+    const enabledModIds = new Set(
+      activeInstance.mods.filter((m) => m.enabled).map((m) => m.id)
+    );
+    return pluginUis
+      .filter((p) => enabledModIds.has(p.modId))
+      .map((p) => ({ ...p, enabled: true }));
+  }, [pluginUis, activeInstance]);
+
+  // If the currently open plugin tab is disabled or removed, cleanly switch back
+  useEffect(() => {
+    if (!tab.startsWith("plugin:")) return;
+    const modId = tab.slice("plugin:".length);
+    if (!enabledPluginUis.some((p) => p.modId === modId)) {
+      setTab(activeInstance ? "mods" : "play");
+    }
+  }, [tab, enabledPluginUis, activeInstance]);
+
+  const activePluginUi = useMemo(() => {
+    if (!tab.startsWith("plugin:")) return null;
+    const modId = tab.slice("plugin:".length);
+    return enabledPluginUis.find((p) => p.modId === modId) ?? null;
+  }, [tab, enabledPluginUis]);
+
+  const resolvePluginLabel = useCallback(
+    (plugin: PluginUiDescriptor): string => {
+      const mod = activeInstance?.mods.find((m) => m.id === plugin.modId);
+      return (
+        plugin.name[effectiveLang] ||
+        plugin.name.en ||
+        Object.values(plugin.name)[0] ||
+        mod?.name ||
+        plugin.pluginId
+      );
+    },
+    [activeInstance, effectiveLang]
+  );
 
   const handleAddInstance = async () => {
     try {
@@ -261,7 +398,6 @@ export default function App() {
     { id: "skins", label: t.nav.skins, icon: Palette },
     { id: "settings", label: t.nav.settings, icon: Sliders },
     { id: "library", label: t.nav.library, icon: FolderKanban },
-    { id: "songreq", label: t.nav.songreq, icon: Radio },
     { id: "runtime", label: t.nav.runtime, icon: Cpu },
     { id: "logs", label: t.nav.logs, icon: Terminal },
   ];
@@ -363,6 +499,41 @@ export default function App() {
               </button>
             );
           })}
+
+          {activeInstance && enabledPluginUis.length > 0 && (
+            <div className="pt-2.5 mt-2 border-t border-[var(--border-subtle)] space-y-0.5">
+              <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-tertiary)]">
+                {t.nav.pluginsSection}
+              </div>
+              {enabledPluginUis.map((plugin) => {
+                const pluginTabId: TabId = `plugin:${plugin.modId}`;
+                const active = tab === pluginTabId;
+                const label = resolvePluginLabel(plugin);
+                const subtitle =
+                  plugin.subtitle[effectiveLang] || plugin.subtitle.en || undefined;
+                return (
+                  <button
+                    key={pluginTabId}
+                    title={subtitle}
+                    onClick={() => setTab(pluginTabId)}
+                    className={`relative w-full h-9 px-3 rounded-[7px] text-[13px] flex items-center justify-between transition ${
+                      active
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-nav-active)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.05] font-normal"
+                    }`}
+                  >
+                    {active && (
+                      <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-[var(--accent)]" />
+                    )}
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      {renderPluginTabIcon(plugin, active)}
+                      <span className="truncate">{label}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </nav>
 
         {/* Sidebar Footer: Status + Language + Light/Dark Switch */}
@@ -464,6 +635,8 @@ export default function App() {
               <ModsView
                 t={t}
                 instance={activeInstance}
+                pluginUis={pluginUis}
+                onOpenPluginUi={(modId) => setTab(`plugin:${modId}`)}
                 onUpdateInstance={handleUpdateInstance}
                 onRescan={() => runScan(activeInstance.id)}
                 notify={notify}
@@ -507,11 +680,14 @@ export default function App() {
             {tab === "library" && (
               <LibraryView t={t} instance={activeInstance} notify={notify} />
             )}
-            {tab === "songreq" && (
-              <SongRequestView
-                t={t}
+            {activePluginUi && (
+              <PluginHostView
+                key={`${activeInstance.id}:${activePluginUi.modId}`}
                 instance={activeInstance}
-                gameState={gameState}
+                plugin={activePluginUi}
+                theme={theme}
+                language={effectiveLang}
+                gameRunning={gameState.running}
                 onDataUpdated={(nextData) => setData(nextData)}
                 notify={notify}
               />

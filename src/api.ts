@@ -8,15 +8,18 @@ import type {
   IrLoginTestResult,
   JavaRuntimeInfo,
   LauncherData,
+  LocalTableInfo,
   ModAgentConfig,
   PlayerConfigPayload,
+  PluginContextPayload,
+  PluginHttpRequest,
+  PluginHttpResponse,
+  PluginUiDescriptor,
   SkinDetailPayload,
   SkinListItem,
   SkinPropertyValues,
   SkinSlotConfig,
   SongDbStats,
-  SongReqConfig,
-  SongReqOverview,
   SongScanSummary,
   SysConfigPayload,
   TableEntryInfo,
@@ -547,84 +550,61 @@ export const api = {
       skinPath,
     }),
 
-  // Remote Song Request
-  getSongReqOverview: (instanceId: string): Promise<SongReqOverview> =>
+  // Generic Plugin UI Host
+  listPluginUis: (instanceId: string): Promise<PluginUiDescriptor[]> =>
     isTauriEnv()
-      ? invoke<SongReqOverview>("get_songreq_overview_cmd", { instanceId })
-      : Promise.resolve({
-          agentInstalled: true,
-          agentEnabled: true,
-          running: false,
-          port: 2626,
-          lanIp: "192.168.1.50",
-          lanAdminUrl: "http://192.168.1.50:2626/admin",
-          obsOverlayUrl: "http://127.0.0.1:2626/overlay",
-          roomSlug: "",
-          publicViewerUrl: "",
-          workerConnected: false,
-          workerStatusText: "waiting_for_game",
-          totalSongs: 141092,
-          config: {
-            enabled: true,
-            language: "auto" as const,
-            inGameMenuKey: "HOME",
-            port: 2626,
-            workerPublicUrl: "https://req.otogame-lab.com",
-            workerWsUrl: "wss://req.otogame-lab.com",
-            lanPin: "4821",
-            maxQueueSize: 20,
-            maxPerUser: 3,
-            cooldownSec: 90,
-            allowDuplicates: false,
-            duplicateCooldownMin: 15,
-            minLevel: 0,
-            maxLevel: 99,
-            notesMin: 0,
-            notesMax: 99999,
-            bpmMax: 999,
-            lengthMaxSec: 600,
-            lnPolicy: "allow" as const,
-            minePolicy: "allow" as const,
-            soflanPolicy: "allow" as const,
-            keyModes: [7],
-            defaultOverlayStyle: "v1" as const,
-            obsOverlayMode: "all" as const,
-            obsResolution: "720p" as const,
-            obsQrSize: 180,
-            autoRemoveOnFinish: true,
-            removeOnlyOnClear: false,
-            clearReqText: "EASY",
-            tableRanges: {},
-          },
-          queue: [],
-          blacklist: [],
-          history: [],
-          lastResult: null,
-          tables: [],
-        }),
-  saveSongReqConfig: (instanceId: string, config: SongReqConfig): Promise<SongReqOverview> =>
-    isTauriEnv()
-      ? invoke<SongReqOverview>("save_songreq_config_cmd", { instanceId, config })
-      : api.getSongReqOverview(instanceId).then((o) => ({ ...o, config })),
-  toggleSongReqMod: (instanceId: string, enabled: boolean): Promise<[LauncherData, SongReqOverview]> =>
-    isTauriEnv()
-      ? invoke<[LauncherData, SongReqOverview]>("toggle_songreq_mod_cmd", {
-          instanceId,
-          enabled,
-        })
-      : api.getSongReqOverview(instanceId).then(
-          (o): [LauncherData, SongReqOverview] => [mockData, { ...o, agentEnabled: enabled }]
-        ),
-  songReqAction: (
+      ? invoke<PluginUiDescriptor[]>("list_plugin_uis", { instanceId })
+      : Promise.resolve([]),
+  pluginGetContext: (
     instanceId: string,
-    action: "pin" | "remove" | "clear" | "ban" | "unban" | "rotate",
-    payload: Record<string, unknown> = {}
-  ) =>
-    isTauriEnv()
-      ? invoke<Record<string, unknown>>("songreq_action_cmd", {
-          instanceId,
-          action,
-          payload,
-        })
-      : Promise.resolve({ ok: true }),
+    modId: string
+  ): Promise<PluginContextPayload> =>
+    invoke<PluginContextPayload>("plugin_get_context", { instanceId, modId }),
+  pluginReadDataFile: (
+    instanceId: string,
+    modId: string,
+    relPath: string
+  ): Promise<string | null> =>
+    invoke<string | null>("plugin_read_data_file", {
+      instanceId,
+      modId,
+      relPath,
+    }),
+  pluginWriteDataFile: (
+    instanceId: string,
+    modId: string,
+    relPath: string,
+    content: string
+  ): Promise<void> =>
+    invoke<void>("plugin_write_data_file", {
+      instanceId,
+      modId,
+      relPath,
+      content,
+    }),
+  pluginListLocalTables: (
+    instanceId: string,
+    modId: string
+  ): Promise<LocalTableInfo[]> =>
+    invoke<LocalTableInfo[]>("plugin_list_local_tables", { instanceId, modId }),
+  pluginHttpRequest: (
+    instanceId: string,
+    modId: string,
+    req: PluginHttpRequest
+  ): Promise<PluginHttpResponse> =>
+    invoke<PluginHttpResponse>("plugin_http_request", {
+      instanceId,
+      modId,
+      req,
+    }),
+  pluginSetModEnabled: (
+    instanceId: string,
+    modId: string,
+    enabled: boolean
+  ): Promise<LauncherData> =>
+    invoke<LauncherData>("plugin_set_mod_enabled", {
+      instanceId,
+      modId,
+      enabled,
+    }),
 };

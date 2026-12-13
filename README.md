@@ -2,7 +2,7 @@
 
 **日本語** | [English](./README.en.md)
 
-**beatoraja / LR2oraja / Endless Dream** 向けのモダンな Windows デスクトップランチャー＆統合管理ツールです。**Rust + Tauri v2 + React + TypeScript + Tailwind CSS v4** で構築されており、複数バリアントのコア切り替え、難易度表・曲データベースの高速更新、スキン編集＆リアルタイムプレビュー、JavaAgent MOD / IR 管理、配信リクエスト MOD 連携までを 1 つの軽量なアプリに集約しています。
+**beatoraja / LR2oraja / Endless Dream** 向けのモダンな Windows デスクトップランチャー＆統合管理ツールです。**Rust + Tauri v2 + React + TypeScript + Tailwind CSS v4** で構築されており、複数バリアントのコア切り替え、難易度表・曲データベースの高速更新、スキン編集＆リアルタイムプレビュー、JavaAgent MOD / IR 管理、動的プラグイン UI 拡張ホスト（Plugin UI Host）までを 1 つの軽量なアプリに集約しています。
 
 UI は **日本語 / English / 简体中文** の 3 言語に対応（OS ロケール自動判定 + 即時切り替え）し、**ライト / ダークテーマ**をワンクリックで切り替えられます。
 
@@ -16,7 +16,7 @@ UI は **日本語 / English / 简体中文** の 3 言語に対応（OS ロケ�
 
 | ファイル | 内容 | おすすめの対象 |
 | --- | --- | --- |
-| **`RajaLauncher-v1.0.0-win64-with-runtime.zip`** *(推奨)* | `RajaLauncher.exe` + 同梱 **Java Full JRE（JavaFX 込み）**（`runtime/`）+ **ヘッドレス Everything エンジン**（`runtime/everything/`） | **Java の別途インストール不要ですぐ使いたい方**。任意の場所または beatoraja フォルダの横に展開して起動するだけで動作します |
+| **`RajaLauncher-v1.1.0-win64-with-runtime.zip`** *(推奨)* | `RajaLauncher.exe` + 同梱 **Java Full JRE（JavaFX 込み）**（`runtime/`）+ **ヘッドレス Everything エンジン**（`runtime/everything/`） | **Java の別途インストール不要ですぐ使いたい方**。任意の場所または beatoraja フォルダの横に展開して起動するだけで動作します |
 | **`RajaLauncher.exe`** *(単体)* | ランチャー実行ファイルのみ | すでに `<game>/jre` やシステムに JavaFX 対応 JRE を導入済みの方、またはアップデート時の上書き用 |
 
 ```text
@@ -31,7 +31,7 @@ RajaLauncher/
 
 ### 2. 起動とポータブルモード
 
-1. `RajaLauncher-v1.0.0-win64-with-runtime.zip` を展開し、`RajaLauncher.exe` を起動します。
+1. `RajaLauncher-v1.1.0-win64-with-runtime.zip` を展開し、`RajaLauncher.exe` を起動します。
 2. サイドバーの **「インスタンスを追加」** からお使いの beatoraja / LR2oraja / Endless Dream フォルダを選択します（`RajaLauncher.exe` を beatoraja フォルダ直下に配置している場合は初回起動時に自動登録されます）。
 3. コア JAR・Java ランタイム・IR・MOD が自動検出されるため、そのまま **「起動」** を押してプレイを開始できます。
 
@@ -76,10 +76,10 @@ RajaLauncher/
 - **非破壊 IR プラグイン管理**: `ir/`（および追加 IR フォルダ）内の `.jar` だけでなく、拡張子リネームで無効化された `.jarr` / `.disabled` プラグインもファイルをリネームせず明示的な `-cp` 指定で安全にオン / オフできます。
 - **IR 認証情報エディタ & ログインテスト**: beatoraja の `CipherUtils` と互換性のある AES 暗号化で `cuserid` / `cpassword` を編集・保存でき、重複エントリの整理、各 IR 公式サイトへのショートカット、実クラスを用いた `IRConnection.login()` 接続テストが行えます。
 
-### 配信リクエスト MOD 連携（Song Request）
-- スタンドアロン配信リクエスト MOD [**Beatoraja-Song-Request**](https://github.com/brkDOTstl/Beatoraja-Song-Request)（`mod/songreq/songrequest.jar`）のワンクリック有効化・設定・ライブ監視を内蔵しています。
-  - ※ MOD 本体および Cloudflare Worker リレーのソースコードは別リポジトリ [brkDOTstl/Beatoraja-Song-Request](https://github.com/brkDOTstl/Beatoraja-Song-Request) で管理されています。
-- ゲーム内メニューホットキー（デフォルト `HOME`）、難易度表フィルタ、譜面・連投ルール、OBS オーバーレイ設定をランチャー UI から直接編集でき、視聴者用 QR コード / URL やローカル・LAN 管理画面、OBS オーバーレイ URL をワンクリックでコピーできます。
+### プラグイン UI 拡張システム（Plugin UI Host）
+- **ランチャー本体に個別 MOD の UI をハードコードしない拡張アーキテクチャ**: 有効化された各 JavaAgent MOD の JAR 内に `META-INF/rajalauncher-plugin.json` が含まれている場合、起動時および MOD の有効 / 無効切り替え時に自動検出し、サンドボックス化された `rajaplugin://` プロトコル＋`window.RajaLauncher` ブリッジ経由でサイドバーへ動的にタブを組み込みます。MOD を無効化または削除すると UI タブも自動的にアンロードされます。
+- サードパーティ製 MOD がプラグイン UI を同梱するための仕様は [`PLUGIN_UI_SPEC.md`](./PLUGIN_UI_SPEC.md) に定義しています。
+- 最初の公式対応リファレンスプラグインとして、[**Beatoraja-Song-Request**](https://github.com/brkDOTstl/Beatoraja-Song-Request)（`v1.1.0+` / `songrequest.jar`）が自身のランチャー用管理 UI（QR・OBS オーバーレイ・難易度表・ルール設定等）を JAR 内に同梱しています。
 
 ### ランタイム・ゲーム設定 & コンフィグ保護（Settings / Runtime / Logs）
 - **Java ランタイム管理**: 同梱ランタイム（`./runtime`）、ゲーム内 JRE（`<game>/jre`）、カスタム `java.exe`、システム Java（`JAVA_HOME` / `PATH`）を自動検出し、JavaFX モジュールの有無を検証します。JVM 最大ヒープメモリ（`-Xmx`）、追加 JVM 引数、Windows プロセス優先度（通常 / 通常以上 / 高）を設定できます。
@@ -96,7 +96,7 @@ RajaLauncher/
 - **Node.js 20 以上**
 - **Rust（stable）** + **Visual Studio C++ Build Tools（MSVC）**
 
-> **同梱リソースについて**: `src-tauri/resources/songrequest.jar` および `src-tauri/resources/raja-helpers.jar` はリポジトリに含まれているため、JavaAgent を別途ビルドしなくても `cargo build` がそのまま通ります。Song Request MOD 本体のソースコードは [https://github.com/brkDOTstl/Beatoraja-Song-Request](https://github.com/brkDOTstl/Beatoraja-Song-Request) を参照してください。
+> **同梱リソースについて**: `src-tauri/resources/raja-helpers.jar` はリポジトリに含まれているため、Java ヘルパーを別途ビルドしなくても `cargo build` がそのまま通ります。プラグイン UI を同梱できる対応 MOD の一例として、[**Beatoraja-Song-Request**](https://github.com/brkDOTstl/Beatoraja-Song-Request)（`v1.1.0+`）があります。
 
 ### 開発・テスト・単体バイナリのビルド
 
@@ -142,14 +142,15 @@ BellSoft Liberica JRE 21 Full など **JavaFX を含む Full JRE** のパスを�
 ```text
 RajaLauncher/
 ├── src/                         # React + TypeScript + Tailwind CSS v4 フロントエンド
-│   ├── views/                   # Play / Mods / IR / Skins / Settings / Library / SongRequest / Runtime / Logs
-│   ├── components/              # 共通 UI、SkinPartPreview (Canvas)、QR コードコンポーネント
+│   ├── views/                   # Play / Mods / IR / Skins / Settings / Library / PluginHost / Runtime / Logs
+│   ├── components/              # 共通 UI、SkinPartPreview (Canvas)
 │   ├── data/                    # 難易度表プリセット・解像度プリセット
 │   └── i18n/                    # 日本語 / English / 简体中文 翻訳辞書
 ├── src-tauri/                   # Rust + Tauri v2 バックエンド
-│   ├── src/                     # 起動制御、難易度表フェッチャー、songdata.db / Everything 連携、スキン解析、設定保護
+│   ├── src/                     # 起動制御、プラグイン UI ホスト (plugins.rs)、難易度表、DB/Everything、スキン解析、設定保護
 │   ├── java-helpers/            # Java ヘルパーソース (SkinInspector / IrLoginProbe 等)
-│   └── resources/               # 同梱済み raja-helpers.jar / songrequest.jar
+│   └── resources/               # 同梱済み raja-helpers.jar
+├── PLUGIN_UI_SPEC.md            # JAR 同梱プラグイン UI 拡張仕様
 └── scripts/
     └── build-portable.ps1       # runtime/ 同梱ポータブルビルドスクリプト
 ```

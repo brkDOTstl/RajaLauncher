@@ -7,11 +7,11 @@ mod ir_tester;
 mod java_helpers;
 mod launcher;
 mod models;
+mod plugins;
 mod runtime;
 mod scanner;
 mod skins;
 mod songdb;
-mod songreq;
 mod storage;
 mod tables;
 mod toolbox;
@@ -27,7 +27,7 @@ use models::{
 use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, RunEvent, State};
+use tauri::{AppHandle, Manager, RunEvent, State};
 
 struct AppState {
     data: Mutex<LauncherData>,
@@ -261,15 +261,6 @@ fn launch_game_cmd(
             .cloned()
             .ok_or("Instance not found")?
     };
-    if inst
-        .mods
-        .iter()
-        .any(|m| m.enabled && songreq::is_songreq_jar_path(&m.jar_path))
-    {
-        let gd = Path::new(&inst.game_dir);
-        songreq::sync_enabled_agent_copies(gd, &inst.mods);
-        let _ = songreq::read_or_init_config(gd);
-    }
     launcher::launch_game(app, state.proc_state.clone(), inst, req)
 }
 
@@ -662,122 +653,125 @@ fn path_exists(path: String) -> bool {
     Path::new(&path).exists()
 }
 
-// === Remote Song Request Commands ===
+// === Generic Plugin UI Host Commands ===
 
-fn instance_context_for_songreq(
+fn resolve_instance_and_plugin(
     state: &State<'_, AppState>,
     instance_id: &str,
-) -> Result<(String, bool, bool), String> {
+    mod_id: &str,
+) -> Result<(GameInstance, plugins::ResolvedPlugin), String> {
     let guard = state.data.lock().map_err(|_| "State lock error")?;
     let inst = guard
         .instances
         .iter()
         .find(|i| i.id == instance_id)
-        .ok_or("Instance not found")?;
-    let enabled = inst
-        .mods
-        .iter()
-        .any(|m| m.enabled && songreq::is_songreq_jar_path(&m.jar_path));
+        .cloned()
+        .ok_or_else(|| "Instance not found".to_string())?;
+    let resolved = plugins::resolve_plugin_for_mod(&inst, mod_id)?;
+    Ok((inst, resolved))
+}
+
+#[tauri::command]
+fn list_plugin_uis(
+    state: State<AppState>,
+    instance_id: String,
+) -> Result<Vec<plugins::PluginUiDescriptor>, String> {
+    let inst = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        guard
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or_else(|| "Instance not found".to_string())?
+    };
+    Ok(plugins::list_plugin_uis_for_instance(&inst))
+}
+
+#[tauri::command]
+fn plugin_get_context(
+    state: State<AppState>,
+    instance_id: String,
+    mod_id: String,
+) -> Result<plugins::PluginContextPayload, String> {
+    let (inst, resolved) = resolve_instance_and_plugin(&state, &instance_id, &mod_id)?;
     let running = state
         .proc_state
         .lock()
         .map(|p| p.pid.is_some())
         .unwrap_or(false);
-    Ok((inst.game_dir.clone(), enabled, running))
+    Ok(plugins::build_plugin_context(&inst, &resolved, running))
 }
 
 #[tauri::command]
-async fn get_songreq_overview_cmd(
-    state: State<'_, AppState>,
+fn plugin_read_data_file(
+    state: State<AppState>,
     instance_id: String,
-) -> Result<songreq::SongReqOverview, String> {
-    let (game_dir, enabled, running) = instance_context_for_songreq(&state, &instance_id)?;
-    Ok(songreq::build_overview(Path::new(&game_dir), enabled, running).await)
+    mod_id: String,
+    rel_path: String,
+) -> Result<Option<String>, String> {
+    let (_, resolved) = resolve_instance_and_plugin(&state, &instance_id, &mod_id)?;
+    plugins::ensure_permission(&resolved.descriptor, "plugin-data")?;
+    plugins::read_plugin_data_file(&resolved.plugin_dir, &rel_path)
 }
 
 #[tauri::command]
-async fn save_songreq_config_cmd(
-    state: State<'_, AppState>,
+fn plugin_write_data_file(
+    state: State<AppState>,
     instance_id: String,
-    config: Value,
-) -> Result<songreq::SongReqOverview, String> {
-    let (game_dir, enabled, running) = instance_context_for_songreq(&state, &instance_id)?;
-    songreq::save_and_sync_config(Path::new(&game_dir), config).await?;
-    Ok(songreq::build_overview(Path::new(&game_dir), enabled, running).await)
+    mod_id: String,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    let (_, resolved) = resolve_instance_and_plugin(&state, &instance_id, &mod_id)?;
+    plugins::ensure_permission(&resolved.descriptor, "plugin-data")?;
+    plugins::write_plugin_data_file(&resolved.plugin_dir, &rel_path, &content)
 }
 
 #[tauri::command]
-async fn toggle_songreq_mod_cmd(
+fn plugin_list_local_tables(
+    state: State<AppState>,
+    instance_id: String,
+    mod_id: String,
+) -> Result<Vec<plugins::LocalTableInfo>, String> {
+    let (_, resolved) = resolve_instance_and_plugin(&state, &instance_id, &mod_id)?;
+    plugins::ensure_permission(&resolved.descriptor, "tables")?;
+    Ok(plugins::read_local_tables(&resolved.game_dir))
+}
+
+#[tauri::command]
+async fn plugin_http_request(
     state: State<'_, AppState>,
     instance_id: String,
+    mod_id: String,
+    req: plugins::PluginHttpRequest,
+) -> Result<plugins::PluginHttpResponse, String> {
+    let (_, resolved) = resolve_instance_and_plugin(&state, &instance_id, &mod_id)?;
+    plugins::ensure_permission(&resolved.descriptor, "http-local")?;
+    plugins::execute_local_http_request(req).await
+}
+
+#[tauri::command]
+fn plugin_set_mod_enabled(
+    state: State<AppState>,
+    instance_id: String,
+    mod_id: String,
     enabled: bool,
-) -> Result<(LauncherData, songreq::SongReqOverview), String> {
-    let (game_dir, running) = {
-        let mut guard = state.data.lock().map_err(|_| "State lock error")?;
-        let inst = guard
-            .instances
-            .iter_mut()
-            .find(|i| i.id == instance_id)
-            .ok_or("Instance not found")?;
-        let gd = Path::new(&inst.game_dir).to_path_buf();
-        songreq::sync_enabled_agent_copies(&gd, &inst.mods);
-        storage::merge_discovered_mods(inst);
-
-        // Clean up any duplicate legacy raja-songreq-agent.jar entry
-        inst.mods
-            .retain(|m| !songreq::is_legacy_songreq_jar_path(&m.jar_path));
-
-        let mut matched_any = false;
-        for m in inst.mods.iter_mut() {
-            if songreq::is_songreq_jar_path(&m.jar_path) {
-                m.enabled = enabled;
-                matched_any = true;
-            }
-        }
-        if !matched_any {
-            inst.mods.push(ModAgentConfig {
-                id: format!("auto:{}", songreq::SONGREQ_REL_JAR_PATH),
-                name: "songrequest".to_string(),
-                jar_path: songreq::SONGREQ_REL_JAR_PATH.to_string(),
-                enabled,
-                agent_args: String::new(),
-                extra_classpath: Vec::new(),
-                extra_jvm_args: Vec::new(),
-                pre_launch_cmd: String::new(),
-                kill_companion_on_exit: true,
-                premain_class: Some("raja.songreq.AgentMain".to_string()),
-                version: Some("1.0.0".to_string()),
-                description: "Built-in OBS overlay, LAN mobile console & public remote song request JavaAgent"
-                    .to_string(),
-                auto_discovered: true,
-            });
-        }
-        storage::save_launcher_data(&guard)?;
-        let running = state
-            .proc_state
-            .lock()
-            .map(|p| p.pid.is_some())
-            .unwrap_or(false);
-        (gd, running)
-    };
-
-    let data = {
-        let guard = state.data.lock().map_err(|_| "State lock error")?;
-        guard.clone()
-    };
-    let overview = songreq::build_overview(&game_dir, enabled, running).await;
-    Ok((data, overview))
-}
-
-#[tauri::command]
-async fn songreq_action_cmd(
-    state: State<'_, AppState>,
-    instance_id: String,
-    action: String,
-    payload: Value,
-) -> Result<Value, String> {
-    let (game_dir, _, _) = instance_context_for_songreq(&state, &instance_id)?;
-    songreq::dispatch_action(Path::new(&game_dir), &action, payload).await
+) -> Result<LauncherData, String> {
+    let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+    let inst = guard
+        .instances
+        .iter_mut()
+        .find(|i| i.id == instance_id)
+        .ok_or_else(|| "Instance not found".to_string())?;
+    let m = inst
+        .mods
+        .iter_mut()
+        .find(|m| m.id == mod_id)
+        .ok_or_else(|| format!("Mod not found: {}", mod_id))?;
+    m.enabled = enabled;
+    storage::save_launcher_data(&guard)?;
+    Ok(guard.clone())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -795,6 +789,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
+        .register_uri_scheme_protocol("rajaplugin", |ctx, request| {
+            let state = ctx.app_handle().state::<AppState>();
+            plugins::handle_protocol_request(&state.data, request)
+        })
         .invoke_handler(tauri::generate_handler![
             get_system_locale,
             get_launcher_data,
@@ -838,10 +836,13 @@ pub fn run() {
             list_log_files_cmd,
             read_game_log_file_cmd,
             path_exists,
-            get_songreq_overview_cmd,
-            save_songreq_config_cmd,
-            toggle_songreq_mod_cmd,
-            songreq_action_cmd,
+            list_plugin_uis,
+            plugin_get_context,
+            plugin_read_data_file,
+            plugin_write_data_file,
+            plugin_list_local_tables,
+            plugin_http_request,
+            plugin_set_mod_enabled,
         ])
         .build(tauri::generate_context!())
         .expect("error while building RajaLauncher");

@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  AppWindow,
   Puzzle,
   Plus,
   RefreshCw,
@@ -15,11 +16,17 @@ import {
   ToggleSwitch,
 } from "../components/ui";
 import type { Translations } from "../i18n";
-import type { GameInstance, ModAgentConfig } from "../types";
+import type {
+  GameInstance,
+  ModAgentConfig,
+  PluginUiDescriptor,
+} from "../types";
 
 interface Props {
   t: Translations;
   instance: GameInstance;
+  pluginUis: PluginUiDescriptor[];
+  onOpenPluginUi: (modId: string) => void;
   onUpdateInstance: (next: GameInstance) => Promise<void>;
   onRescan: () => Promise<void>;
   notify: (msg: string, isError?: boolean) => void;
@@ -28,11 +35,20 @@ interface Props {
 export const ModsView: React.FC<Props> = ({
   t,
   instance,
+  pluginUis,
+  onOpenPluginUi,
   onUpdateInstance,
   onRescan,
   notify,
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const pluginUiByModId = useMemo(() => {
+    const map = new Map<string, PluginUiDescriptor>();
+    for (const p of pluginUis) {
+      map.set(p.modId, p);
+    }
+    return map;
+  }, [pluginUis]);
 
   const toggleMod = async (id: string) => {
     const mods = instance.mods.map((m) =>
@@ -107,7 +123,9 @@ export const ModsView: React.FC<Props> = ({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {instance.mods.map((mod) => (
+            {instance.mods.map((mod) => {
+              const pluginUi = pluginUiByModId.get(mod.id);
+              return (
               <ExpanderCard
                 key={mod.id}
                 open={expandedId === mod.id}
@@ -132,6 +150,12 @@ export const ModsView: React.FC<Props> = ({
                     <Badge tone={mod.autoDiscovered ? "accent" : "warn"}>
                       {mod.autoDiscovered ? t.mods.autoBadge : t.mods.customBadge}
                     </Badge>
+                    {pluginUi && (
+                      <Badge tone="accent">
+                        <AppWindow className="w-3 h-3" />
+                        {t.mods.uiBadge}
+                      </Badge>
+                    )}
                     {mod.preLaunchCmd.trim() && (
                       <Badge tone="success">
                         <TerminalSquare className="w-3 h-3" />
@@ -148,6 +172,19 @@ export const ModsView: React.FC<Props> = ({
                 }
                 right={
                   <>
+                    {pluginUi && mod.enabled && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenPluginUi(mod.id);
+                        }}
+                        className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[11px] font-medium flex items-center gap-1.5 text-[var(--accent-text)]"
+                      >
+                        <AppWindow className="w-3.5 h-3.5" />
+                        {t.mods.openUi}
+                      </button>
+                    )}
                     <ToggleSwitch
                       checked={mod.enabled}
                       onChange={() => toggleMod(mod.id)}
@@ -262,7 +299,8 @@ export const ModsView: React.FC<Props> = ({
                   </div>
                 </div>
               </ExpanderCard>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
