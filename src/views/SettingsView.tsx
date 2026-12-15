@@ -1069,7 +1069,6 @@ export const SettingsView: React.FC<Props> = ({
               />
               <SettingsRow
                 title={t.settings.drawLongNoteEnd}
-                description={t.settings.drawLongNoteEndDesc}
                 control={
                   <ToggleSwitch
                     checked={Boolean(playerRaw.drawLongNoteEnd ?? true)}
