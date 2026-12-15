@@ -204,6 +204,7 @@ export const SettingsView: React.FC<Props> = ({
             playerRaw.notesDisplayTimingAutoAdjust ?? false
           ),
           lnmode: Number(playerRaw.lnmode ?? 0),
+          drawLongNoteEnd: Boolean(playerRaw.drawLongNoteEnd ?? true),
           gaugeAutoShift: Number(playerRaw.gaugeAutoShift ?? 0),
           misslayerDuration: Number(playerRaw.misslayerDuration ?? 500),
           exitPressDuration: Number(playerRaw.exitPressDuration ?? 1000),
@@ -1064,6 +1065,16 @@ export const SettingsView: React.FC<Props> = ({
                     <option value={1}>{t.settings.lnMode1}</option>
                     <option value={2}>{t.settings.lnMode2}</option>
                   </select>
+                }
+              />
+              <SettingsRow
+                title={t.settings.drawLongNoteEnd}
+                description={t.settings.drawLongNoteEndDesc}
+                control={
+                  <ToggleSwitch
+                    checked={Boolean(playerRaw.drawLongNoteEnd ?? true)}
+                    onChange={(v) => setPlayerField("drawLongNoteEnd", v)}
+                  />
                 }
               />
               <SettingsRow

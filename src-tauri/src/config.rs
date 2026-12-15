@@ -1029,4 +1029,38 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn save_player_config_patch_preserves_draw_long_note_end_false_and_existing_keys() {
+        let tmp = std::env::temp_dir().join(format!(
+            "raja-lnend-patch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let p_dir = tmp.join("player").join("OldRice");
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::write(
+            p_dir.join("config_player.json"),
+            r#"{"name": "OldRice", "forcedcnendings": false, "lnmode": 0}"#,
+        )
+        .unwrap();
+        fs::write(p_dir.join("score.db"), b"keep-scores").unwrap();
+
+        save_player_config_patch(&tmp, "OldRice", json!({ "drawLongNoteEnd": false })).unwrap();
+        let after_false = read_player_config(&tmp, "OldRice").unwrap();
+        assert_eq!(after_false.raw["drawLongNoteEnd"], false);
+        assert_eq!(after_false.raw["forcedcnendings"], false);
+        assert_eq!(after_false.raw["lnmode"], 0);
+        assert_eq!(after_false.raw["name"], "OldRice");
+        assert_eq!(fs::read(p_dir.join("score.db")).unwrap(), b"keep-scores");
+
+        save_player_config_patch(&tmp, "OldRice", json!({ "drawLongNoteEnd": true })).unwrap();
+        let after_true = read_player_config(&tmp, "OldRice").unwrap();
+        assert_eq!(after_true.raw["drawLongNoteEnd"], true);
+        assert_eq!(after_true.raw["forcedcnendings"], false);
+        assert_eq!(after_true.raw["lnmode"], 0);
+        assert_eq!(after_true.raw["name"], "OldRice");
+        assert_eq!(fs::read(p_dir.join("score.db")).unwrap(), b"keep-scores");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
