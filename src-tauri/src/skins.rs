@@ -1,4 +1,4 @@
-use crate::config::{parse_tolerant_json, write_json_atomic};
+use crate::config::{parse_tolerant_json, resolve_player_dir, write_json_atomic};
 use crate::models::{
     SkinDetailPayload, SkinFileChoice, SkinListItem, SkinPropertyValues, SkinSlotConfig,
 };
@@ -89,11 +89,10 @@ pub fn scan_all_skins(
     fs::write(&list_file, candidates.join("\n"))
         .map_err(|e| format!("Failed to write candidate list: {}", e))?;
 
-    let core_full = game_dir.join(core_jar_rel);
-    let cp = format!(
-        "{};{}",
-        core_full.to_string_lossy(),
-        helpers_jar.to_string_lossy()
+    let cp = crate::launcher::build_core_and_helper_classpath(
+        game_dir,
+        Path::new(core_jar_rel),
+        &helpers_jar,
     );
     let mut cmd = Command::new(java_exe);
     cmd.current_dir(game_dir)
@@ -316,11 +315,10 @@ pub fn inspect_skin_detail(
         fs::write(&prop_file, "{}").map_err(|e| format!("Failed to write empty props: {}", e))?;
     }
 
-    let core_full = game_dir.join(core_jar_rel);
-    let cp = format!(
-        "{};{}",
-        core_full.to_string_lossy(),
-        helpers_jar.to_string_lossy()
+    let cp = crate::launcher::build_core_and_helper_classpath(
+        game_dir,
+        Path::new(core_jar_rel),
+        &helpers_jar,
     );
     let mut cmd = Command::new(java_exe);
     cmd.current_dir(game_dir)
@@ -725,12 +723,9 @@ pub fn resolve_overridden_source_path(
     None
 }
 
-/// Reads all configured skin slots from `player/<player_id>/config_player.json`.
+/// Reads all configured skin slots from `<player_root>/<player_id>/config_player.json`.
 pub fn read_player_skins(game_dir: &Path, player_id: &str) -> Result<Vec<SkinSlotConfig>, String> {
-    let path = game_dir
-        .join("player")
-        .join(player_id)
-        .join("config_player.json");
+    let path = resolve_player_dir(game_dir, player_id)?.join("config_player.json");
     let raw = parse_tolerant_json(&path)?;
 
     let mut slots = Vec::new();
@@ -771,10 +766,7 @@ pub fn save_player_skin_slot(
     player_id: &str,
     slot_config: SkinSlotConfig,
 ) -> Result<Vec<SkinSlotConfig>, String> {
-    let path = game_dir
-        .join("player")
-        .join(player_id)
-        .join("config_player.json");
+    let path = resolve_player_dir(game_dir, player_id)?.join("config_player.json");
     let mut raw = parse_tolerant_json(&path)?;
     let Some(root) = raw.as_object_mut() else {
         return Err("Invalid config_player.json root".to_string());
@@ -828,10 +820,7 @@ pub fn lookup_skin_history(
     player_id: &str,
     skin_path: &str,
 ) -> Result<Option<SkinPropertyValues>, String> {
-    let path = game_dir
-        .join("player")
-        .join(player_id)
-        .join("config_player.json");
+    let path = resolve_player_dir(game_dir, player_id)?.join("config_player.json");
     let raw = parse_tolerant_json(&path)?;
     let norm = skin_path.replace('\\', "/").to_lowercase();
 

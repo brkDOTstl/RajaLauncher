@@ -49,6 +49,7 @@ import type {
   Language,
   LauncherData,
   LogLineEvent,
+  PlayerProfileSummary,
   PluginUiDescriptor,
 } from "./types";
 import { PlayView } from "./views/PlayView";
@@ -71,6 +72,7 @@ type TabId =
   | "runtime"
   | "logs"
   | `plugin:${string}`;
+type SettingsSubTab = "display" | "audio" | "player" | "extra";
 type ThemeMode = "light" | "dark";
 
 const PLUGIN_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -127,8 +129,11 @@ export default function App() {
   const [data, setData] = useState<LauncherData | null>(null);
   const [sysLocale, setSysLocale] = useState("zh-CN");
   const [tab, setTab] = useState<TabId>("play");
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>("display");
   const [scan, setScan] = useState<GameScanResult | null>(null);
+  const [launchPlayerId, setLaunchPlayerId] = useState("");
   const [activePlayerId, setActivePlayerId] = useState("");
+  const [playerReloadKey, setPlayerReloadKey] = useState(0);
   const [gameState, setGameState] = useState<GameStateEvent>({
     running: false,
     pid: null,
@@ -205,19 +210,28 @@ export default function App() {
   }, [data]);
 
   const loadSysPlayerName = useCallback(
-    async (gameDir: string, players: Array<{ id: string }>) => {
+    async (gameDir: string, players: PlayerProfileSummary[]) => {
       try {
         const sys = await api.readSysConfig(gameDir);
-        const sysPlayer = String(sys.raw?.playername || "");
-        if (sysPlayer && players.some((p) => p.id === sysPlayer)) {
-          setActivePlayerId(sysPlayer);
-        } else if (players.length > 0) {
-          setActivePlayerId(players[0].id);
-        } else {
-          setActivePlayerId("");
-        }
+        const sysPlayer = String(sys.raw?.playername || "").trim();
+        setLaunchPlayerId(sysPlayer);
+        setActivePlayerId((prev) => {
+          if (prev && players.some((p) => p.id === prev)) {
+            return prev;
+          }
+          if (sysPlayer && players.some((p) => p.id === sysPlayer)) {
+            return sysPlayer;
+          }
+          return players[0]?.id || "";
+        });
       } catch {
-        setActivePlayerId(players[0]?.id || "");
+        setLaunchPlayerId("");
+        setActivePlayerId((prev) => {
+          if (prev && players.some((p) => p.id === prev)) {
+            return prev;
+          }
+          return players[0]?.id || "";
+        });
       }
     },
     []
@@ -232,6 +246,7 @@ export default function App() {
         const freshData = await api.getLauncherData();
         setData(freshData);
         await loadSysPlayerName(res.gameDir, res.players);
+        setPlayerReloadKey((k) => k + 1);
       } catch (e) {
         notify(String(e), true);
       } finally {
@@ -243,9 +258,12 @@ export default function App() {
 
   useEffect(() => {
     if (activeInstance?.id) {
+      setLaunchPlayerId("");
+      setActivePlayerId("");
       runScan(activeInstance.id);
     } else {
       setScan(null);
+      setLaunchPlayerId("");
       setActivePlayerId("");
       setPluginUis([]);
     }
@@ -375,6 +393,91 @@ export default function App() {
       notify(String(e), true);
     }
   };
+
+  const handleNavigate = useCallback((next: string) => {
+    if (next.startsWith("settings:")) {
+      const sub = next.slice("settings:".length) as SettingsSubTab;
+      if (sub === "display" || sub === "audio" || sub === "player" || sub === "extra") {
+        setSettingsSubTab(sub);
+      }
+      setTab("settings");
+      return;
+    }
+    setTab(next as TabId);
+  }, []);
+
+  const handleSwitchLaunchPlayer = useCallback(
+    async (playerId: string) => {
+      if (!activeInstance) return;
+      try {
+        const sys = await api.switchActivePlayer(activeInstance.gameDir, playerId);
+        const verified = String(sys.raw?.playername || "").trim();
+        if (!verified || verified !== playerId) {
+          throw new Error(t.player.switchVerifyFailed);
+        }
+        setLaunchPlayerId(verified);
+        setActivePlayerId(verified);
+        await runScan(activeInstance.id);
+        notify(`${t.player.switchedToast}: ${verified}`);
+      } catch (e) {
+        notify(String(e), true);
+        throw e;
+      }
+    },
+    [activeInstance, notify, runScan, t.player.switchVerifyFailed, t.player.switchedToast]
+  );
+
+  const handleCreatePlayerProfile = useCallback(
+    async (playerId: string, displayName: string | null, activate: boolean) => {
+      if (!activeInstance) return;
+      try {
+        const players = await api.createPlayerProfile(
+          activeInstance.gameDir,
+          playerId,
+          displayName,
+          activate
+        );
+        setScan((prev) => (prev ? { ...prev, players } : prev));
+        if (activate) {
+          const sys = await api.readSysConfig(activeInstance.gameDir);
+          const verified = String(sys.raw?.playername || "").trim();
+          if (!verified || verified !== playerId) {
+            throw new Error(t.player.switchVerifyFailed);
+          }
+          setLaunchPlayerId(verified);
+          setActivePlayerId(verified);
+        } else {
+          setActivePlayerId(playerId);
+        }
+        await runScan(activeInstance.id);
+        notify(`${t.player.createdToast}: ${playerId}`);
+      } catch (e) {
+        notify(String(e), true);
+        throw e;
+      }
+    },
+    [activeInstance, notify, runScan, t.player.createdToast, t.player.switchVerifyFailed]
+  );
+
+  const handleRenamePlayerDisplayName = useCallback(
+    async (playerId: string, displayName: string) => {
+      if (!activeInstance) return;
+      try {
+        const players = await api.renamePlayerDisplayName(
+          activeInstance.gameDir,
+          playerId,
+          displayName
+        );
+        setScan((prev) => (prev ? { ...prev, players } : prev));
+        setPlayerReloadKey((k) => k + 1);
+        notify(`${t.player.renamedToast}: ${displayName.trim()} (${playerId})`);
+      } catch (e) {
+        notify(String(e), true);
+        throw e;
+      }
+    },
+    [activeInstance, notify, t.player.renamedToast]
+  );
 
   const navItems: Array<{
     id: TabId;
@@ -621,13 +724,15 @@ export default function App() {
                 instance={activeInstance}
                 scan={scan}
                 gameState={gameState}
-                activePlayerName={
-                  scan?.players.find((p) => p.id === activePlayerId)?.name || activePlayerId
-                }
+                launchPlayerId={launchPlayerId}
+                activePlayerId={activePlayerId}
+                onSwitchLaunchPlayer={handleSwitchLaunchPlayer}
+                onCreatePlayerProfile={handleCreatePlayerProfile}
+                onRenamePlayerDisplayName={handleRenamePlayerDisplayName}
                 onUpdateInstance={handleUpdateInstance}
                 onLaunch={handleLaunch}
                 onStop={handleStop}
-                onNavigate={(next) => setTab(next as TabId)}
+                onNavigate={handleNavigate}
                 notify={notify}
               />
             )}
@@ -669,10 +774,19 @@ export default function App() {
                 t={t}
                 instance={activeInstance}
                 scan={scan}
+                gameRunning={gameState.running}
+                subTab={settingsSubTab}
+                onSubTabChange={setSettingsSubTab}
+                launchPlayerId={launchPlayerId}
                 activePlayerId={activePlayerId}
+                playerReloadKey={playerReloadKey}
                 onSelectPlayer={setActivePlayerId}
+                onSwitchLaunchPlayer={handleSwitchLaunchPlayer}
+                onCreatePlayerProfile={handleCreatePlayerProfile}
+                onRenamePlayerDisplayName={handleRenamePlayerDisplayName}
                 onSysConfigUpdated={async () => {
                   if (scan) await loadSysPlayerName(activeInstance.gameDir, scan.players);
+                  setPlayerReloadKey((k) => k + 1);
                 }}
                 notify={notify}
               />

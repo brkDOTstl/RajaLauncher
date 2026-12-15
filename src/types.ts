@@ -1,5 +1,69 @@
 export type Language = "zh" | "ja" | "en";
 
+export type WasapiMode = "off" | "shared-lowlatency" | "exclusive";
+
+export function normalizeWasapiMode(mode?: WasapiMode): WasapiMode {
+  return mode === "shared-lowlatency" || mode === "exclusive" ? mode : "off";
+}
+
+// Match Windows `src-tauri/src/launcher.rs` (`split_args`) quoting rules:
+// only double quotes `"` toggle quote mode, so apostrophes `'` in Windows paths
+// (e.g. `C:\O'Brien`) stay literal and are not mis-split or treated as unterminated quotes.
+function splitJvmArgTokens(raw: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (/\s/.test(ch) && !inQuotes) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+function findExactJvmPropToken(tokens: string[], propKey: string): string | null {
+  const bare = `-D${propKey}`;
+  const prefix = `-D${propKey}=`;
+  let matched: string | null = null;
+  for (const tok of tokens) {
+    if (tok === bare || tok.startsWith(prefix)) {
+      matched = tok;
+    }
+  }
+  return matched;
+}
+
+export interface PerfFlagOverrides {
+  wasapiMode: string | null;
+  windowsRawKeyboard: string | null;
+  audioDiagnostics: string | null;
+}
+
+export function getPerfFlagOverrides(instance: GameInstance): PerfFlagOverrides {
+  const tokens: string[] = [];
+  for (const mod of instance.mods) {
+    if (!mod.enabled) continue;
+    for (const arg of mod.extraJvmArgs) {
+      tokens.push(...splitJvmArgTokens(arg));
+    }
+  }
+  tokens.push(...splitJvmArgTokens(instance.jvmExtraArgs || ""));
+  return {
+    wasapiMode: findExactJvmPropToken(tokens, "beatoraja.wasapiMode"),
+    windowsRawKeyboard: findExactJvmPropToken(tokens, "beatoraja.windowsRawKeyboard"),
+    audioDiagnostics: findExactJvmPropToken(tokens, "beatoraja.audioDiagnostics"),
+  };
+}
+
 export interface LauncherData {
   language: Language | null;
   activeInstanceId: string | null;
@@ -18,6 +82,9 @@ export interface GameInstance {
   jvmExtraArgs: string;
   processPriority: "normal" | "above_normal" | "high";
   protectConfig: boolean;
+  wasapiMode?: WasapiMode;
+  windowsRawKeyboard?: boolean;
+  audioDiagnostics?: boolean;
   mods: ModAgentConfig[];
   enabledIrPaths: string[];
   extraIrDirs: string[];
@@ -67,6 +134,8 @@ export interface CoreJarInfo {
   displayName: string;
   mainClass: string | null;
   builtinIrs: BuiltinIrInfo[];
+  hasDesktopLauncher?: boolean;
+  usesLibDir?: boolean;
 }
 
 export interface IrPluginInfo {

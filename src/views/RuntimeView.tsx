@@ -10,6 +10,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   XCircle,
+  Volume2,
+  Keyboard,
+  Activity,
 } from "lucide-react";
 import { api } from "../api";
 import {
@@ -20,7 +23,13 @@ import {
   ToggleSwitch,
 } from "../components/ui";
 import type { Translations } from "../i18n";
-import type { GameInstance, GameScanResult } from "../types";
+import {
+  getPerfFlagOverrides,
+  normalizeWasapiMode,
+  type GameInstance,
+  type GameScanResult,
+  type WasapiMode,
+} from "../types";
 
 interface Props {
   t: Translations;
@@ -43,6 +52,11 @@ export const RuntimeView: React.FC<Props> = ({
   onRescan,
   notify,
 }) => {
+  const wasapiMode = normalizeWasapiMode(instance.wasapiMode);
+  const windowsRawKeyboard = Boolean(instance.windowsRawKeyboard);
+  const audioDiagnostics = Boolean(instance.audioDiagnostics);
+  const perfOverrides = getPerfFlagOverrides(instance);
+
   const sourceLabel = (src: string) => {
     switch (src) {
       case "bundled":
@@ -247,6 +261,123 @@ export const RuntimeView: React.FC<Props> = ({
                 onChange={(v) =>
                   onUpdateInstance({ ...instance, protectConfig: v })
                 }
+              />
+            }
+          />
+        </section>
+
+        {/* beatoraja-perf Performance & Low-Latency Overrides */}
+        <section className="space-y-2">
+          <div>
+            <SectionTitle>{t.runtime.perfSection}</SectionTitle>
+            <p className="text-[12px] text-[var(--text-secondary)] -mt-1 mb-1">
+              {t.runtime.perfSubtitle}
+            </p>
+          </div>
+
+          <SettingsRow
+            icon={<Volume2 className="w-4 h-4 text-[var(--accent)]" />}
+            title={
+              <span className="flex items-center gap-2 flex-wrap">
+                <span>{t.runtime.wasapiMode}</span>
+                {perfOverrides.wasapiMode ? (
+                  <Badge tone="warn" title={perfOverrides.wasapiMode}>
+                    {t.runtime.overriddenByCustomJvm}
+                  </Badge>
+                ) : (
+                  wasapiMode !== "off" && (
+                    <Badge tone={wasapiMode === "exclusive" ? "warn" : "accent"} className="font-mono text-[10px]">
+                      -Dbeatoraja.wasapiMode={wasapiMode}
+                    </Badge>
+                  )
+                )}
+              </span>
+            }
+            description={
+              <div className="space-y-1">
+                <div>{t.runtime.wasapiModeDetail}</div>
+                {wasapiMode === "exclusive" && !perfOverrides.wasapiMode && (
+                  <div className="text-[var(--warn-text)] font-medium flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.runtime.wasapiExclusiveNote}</span>
+                  </div>
+                )}
+              </div>
+            }
+            control={
+              <select
+                value={wasapiMode}
+                onChange={(e) => {
+                  const next = e.target.value as WasapiMode;
+                  if (next === wasapiMode) return;
+                  onUpdateInstance({ ...instance, wasapiMode: next });
+                }}
+                aria-label={t.runtime.wasapiMode}
+                className="fluent-input h-8 px-2.5 text-[12px] w-72"
+              >
+                <option value="off">{t.runtime.wasapiOff}</option>
+                <option value="shared-lowlatency">{t.runtime.wasapiShared}</option>
+                <option value="exclusive">{t.runtime.wasapiExclusive}</option>
+              </select>
+            }
+          />
+
+          <SettingsRow
+            icon={<Keyboard className="w-4 h-4 text-[var(--accent)]" />}
+            title={
+              <span className="flex items-center gap-2 flex-wrap">
+                <span>{t.runtime.windowsRawKeyboard}</span>
+                {perfOverrides.windowsRawKeyboard ? (
+                  <Badge tone="warn" title={perfOverrides.windowsRawKeyboard}>
+                    {t.runtime.overriddenByCustomJvm}
+                  </Badge>
+                ) : (
+                  windowsRawKeyboard && (
+                    <Badge tone="accent" className="font-mono text-[10px]">
+                      -Dbeatoraja.windowsRawKeyboard=true
+                    </Badge>
+                  )
+                )}
+              </span>
+            }
+            description={t.runtime.windowsRawKeyboardDetail}
+            control={
+              <ToggleSwitch
+                checked={windowsRawKeyboard}
+                onChange={(v) =>
+                  onUpdateInstance({ ...instance, windowsRawKeyboard: v })
+                }
+                label={t.runtime.windowsRawKeyboard}
+              />
+            }
+          />
+
+          <SettingsRow
+            icon={<Activity className="w-4 h-4 text-[var(--accent)]" />}
+            title={
+              <span className="flex items-center gap-2 flex-wrap">
+                <span>{t.runtime.audioDiagnostics}</span>
+                {perfOverrides.audioDiagnostics ? (
+                  <Badge tone="warn" title={perfOverrides.audioDiagnostics}>
+                    {t.runtime.overriddenByCustomJvm}
+                  </Badge>
+                ) : (
+                  audioDiagnostics && (
+                    <Badge tone="accent" className="font-mono text-[10px]">
+                      -Dbeatoraja.audioDiagnostics=true
+                    </Badge>
+                  )
+                )}
+              </span>
+            }
+            description={t.runtime.audioDiagnosticsDetail}
+            control={
+              <ToggleSwitch
+                checked={audioDiagnostics}
+                onChange={(v) =>
+                  onUpdateInstance({ ...instance, audioDiagnostics: v })
+                }
+                label={t.runtime.audioDiagnostics}
               />
             }
           />

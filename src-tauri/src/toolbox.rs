@@ -3,10 +3,10 @@ use chrono::Local;
 use std::fs;
 use std::path::Path;
 
-/// Backs up `player/<player_id>/score.db` (and `scoredatalog.db` / `scorelog.db` if present)
-/// into `player/<player_id>/backups/<timestamp>/`.
+/// Backs up `<player_root>/<player_id>/score.db` (and `scoredatalog.db` / `scorelog.db` if present)
+/// into `<player_root>/<player_id>/backups/<timestamp>/`.
 pub fn backup_score_db(game_dir: &Path, player_id: &str) -> Result<ToolboxActionResult, String> {
-    let player_dir = game_dir.join("player").join(player_id);
+    let player_dir = crate::config::resolve_player_dir(game_dir, player_id)?;
     if !player_dir.is_dir() {
         return Err(format!("Player folder not found: {}", player_dir.display()));
     }

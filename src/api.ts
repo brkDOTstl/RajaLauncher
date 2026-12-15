@@ -11,6 +11,7 @@ import type {
   LocalTableInfo,
   ModAgentConfig,
   PlayerConfigPayload,
+  PlayerProfileSummary,
   PluginContextPayload,
   PluginHttpRequest,
   PluginHttpResponse,
@@ -49,6 +50,9 @@ let mockData: LauncherData = {
       jvmExtraArgs: "-XX:+UseG1GC",
       processPriority: "above_normal",
       protectConfig: true,
+      wasapiMode: "off",
+      windowsRawKeyboard: false,
+      audioDiagnostics: false,
       mods: [
         {
           id: "auto:agent/cytusraja-agent.jar",
@@ -246,6 +250,8 @@ const mockScan: GameScanResult = {
   hasConfigBackup: true,
 };
 
+let mockSysPlayerName = "Player1";
+
 export const api = {
   getSystemLocale: () =>
     isTauriEnv() ? invoke<string>("get_system_locale") : Promise.resolve(navigator.language || "en-US"),
@@ -286,7 +292,7 @@ export const api = {
       : Promise.resolve({
           hasEndlessDreamFields: true,
           raw: {
-            playername: "Player1",
+            playername: mockSysPlayerName,
             displaymode: "WINDOW",
             resolution: "FULLHD",
             useResolution: true,
@@ -321,12 +327,92 @@ export const api = {
       ? invoke<PlayerConfigPayload>("read_player_config_cmd", { gameDir, playerId })
       : Promise.resolve({
           playerId,
-          raw: { name: "Player1", judgetiming: 0, lnmode: 0, gaugeAutoShift: 0, misslayerDuration: 500, exitPressDuration: 1000 },
+          raw: {
+            name: mockScan.players.find((p) => p.id === playerId)?.name ?? playerId,
+            judgetiming: 0,
+            lnmode: 0,
+            gaugeAutoShift: 0,
+            misslayerDuration: 500,
+            exitPressDuration: 1000,
+          },
           irAccounts: [
             { irname: "BMS-IR", userid: "Player1", password: "••••••••", irsend: 0, importscore: false, importrival: true },
           ],
           duplicateIrCount: 1,
         }),
+  switchActivePlayer: (gameDir: string, playerId: string): Promise<SysConfigPayload> => {
+    if (!isTauriEnv()) {
+      const exists = mockScan.players.some((p) => p.id === playerId);
+      if (!exists) {
+        return Promise.reject(new Error(`Player profile '${playerId}' not found`));
+      }
+      mockSysPlayerName = playerId;
+      return api.readSysConfig(gameDir);
+    }
+    return invoke<SysConfigPayload>("switch_active_player_cmd", { gameDir, playerId });
+  },
+  createPlayerProfile: (
+    gameDir: string,
+    playerId: string,
+    displayName: string | null,
+    activate: boolean
+  ): Promise<PlayerProfileSummary[]> => {
+    if (!isTauriEnv()) {
+      const trimmedId = playerId.trim();
+      if (!trimmedId || /[\\/:*?"<>|]/.test(trimmedId) || trimmedId === "." || trimmedId === "..") {
+        return Promise.reject(new Error("Invalid player ID"));
+      }
+      if (mockScan.players.some((p) => p.id.toLowerCase() === trimmedId.toLowerCase())) {
+        return Promise.reject(new Error(`Player '${trimmedId}' already exists`));
+      }
+      const resolvedName = displayName?.trim() || trimmedId;
+      mockScan.players = [
+        ...mockScan.players,
+        {
+          id: trimmedId,
+          name: resolvedName,
+          configPath: `player/${trimmedId}/config_player.json`,
+          hasScoreDb: false,
+          scoreDbSize: 0,
+        },
+      ];
+      if (activate) {
+        mockSysPlayerName = trimmedId;
+      }
+      return Promise.resolve(structuredClone(mockScan.players));
+    }
+    return invoke<PlayerProfileSummary[]>("create_player_profile_cmd", {
+      gameDir,
+      playerId,
+      displayName,
+      activate,
+    });
+  },
+  renamePlayerDisplayName: (
+    gameDir: string,
+    playerId: string,
+    displayName: string
+  ): Promise<PlayerProfileSummary[]> => {
+    if (!isTauriEnv()) {
+      const trimmedName = displayName.trim();
+      if (!trimmedName) {
+        return Promise.reject(new Error("Display name cannot be empty"));
+      }
+      const exists = mockScan.players.some((p) => p.id === playerId);
+      if (!exists) {
+        return Promise.reject(new Error(`Player '${playerId}' not found`));
+      }
+      mockScan.players = mockScan.players.map((p) =>
+        p.id === playerId ? { ...p, name: trimmedName } : p
+      );
+      return Promise.resolve(structuredClone(mockScan.players));
+    }
+    return invoke<PlayerProfileSummary[]>("rename_player_display_name_cmd", {
+      gameDir,
+      playerId,
+      displayName,
+    });
+  },
   savePlayerConfig: (gameDir: string, playerId: string, patch: Record<string, any>) =>
     invoke<PlayerConfigPayload>("save_player_config_cmd", { gameDir, playerId, patch }),
   saveIrAccounts: (gameDir: string, playerId: string, accounts: IrAccountEntry[]) =>

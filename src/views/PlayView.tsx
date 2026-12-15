@@ -17,8 +17,17 @@ import {
   Trash2,
   Plus,
   User,
+  UserPlus,
+  Pencil,
+  Database,
+  X,
+  AlertTriangle,
   ArrowUpRight,
   Disc3,
+  Volume2,
+  Keyboard,
+  Activity,
+  Zap,
 } from "lucide-react";
 import { api } from "../api";
 import {
@@ -29,12 +38,15 @@ import {
 } from "../components/ui";
 import type { BadgeTone } from "../components/ui";
 import type { Translations } from "../i18n";
-import type {
-  BatImportSuggestion,
-  GameInstance,
-  GameScanResult,
-  GameStateEvent,
-  LaunchPreset,
+import {
+  getPerfFlagOverrides,
+  normalizeWasapiMode,
+  type BatImportSuggestion,
+  type GameInstance,
+  type GameScanResult,
+  type GameStateEvent,
+  type LaunchPreset,
+  type WasapiMode,
 } from "../types";
 
 interface Props {
@@ -42,13 +54,29 @@ interface Props {
   instance: GameInstance;
   scan: GameScanResult | null;
   gameState: GameStateEvent;
-  activePlayerName: string;
+  launchPlayerId: string;
+  activePlayerId: string;
+  onSwitchLaunchPlayer: (playerId: string) => Promise<void>;
+  onCreatePlayerProfile: (
+    playerId: string,
+    displayName: string | null,
+    activate: boolean
+  ) => Promise<void>;
+  onRenamePlayerDisplayName: (playerId: string, displayName: string) => Promise<void>;
   onUpdateInstance: (next: GameInstance) => Promise<void>;
   onLaunch: (mode: string, bmsFile?: string) => Promise<void>;
   onStop: () => Promise<void>;
   onNavigate: (tab: string) => void;
   notify: (msg: string, isError?: boolean) => void;
 }
+
+function formatScoreDbSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+const MAX_PLAYER_UTF16_LEN = 64;
 
 const VARIANT_TONE: Record<string, BadgeTone> = {
   endlessdream: "accent",
@@ -63,7 +91,11 @@ export const PlayView: React.FC<Props> = ({
   instance,
   scan,
   gameState,
-  activePlayerName,
+  launchPlayerId,
+  activePlayerId,
+  onSwitchLaunchPlayer,
+  onCreatePlayerProfile,
+  onRenamePlayerDisplayName,
   onUpdateInstance,
   onLaunch,
   onStop,
@@ -77,6 +109,13 @@ export const PlayView: React.FC<Props> = ({
   const [cmdPreview, setCmdPreview] = useState("");
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [bmsPath, setBmsPath] = useState("");
+  const [playerBusy, setPlayerBusy] = useState(false);
+  const [showNewPlayerForm, setShowNewPlayerForm] = useState(false);
+  const [newPlayerId, setNewPlayerId] = useState("");
+  const [newDisplayName, setNewDisplayName] = useState("");
+  const [activateNewPlayer, setActivateNewPlayer] = useState(true);
+  const [showRenameForm, setShowRenameForm] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
 
   useEffect(() => {
     if (!showCmdExpander) return;
@@ -230,8 +269,127 @@ export const PlayView: React.FC<Props> = ({
     setTimeout(() => setCopiedCmd(false), 1500);
   };
 
+  const players = scan?.players || [];
+  const launchProfile = players.find((p) => p.id === launchPlayerId) || null;
+  const trimmedNewId = newPlayerId.trim();
+  const newIdDuplicate = Boolean(
+    trimmedNewId && players.some((p) => p.id.toLowerCase() === trimmedNewId.toLowerCase())
+  );
+  const newIdInvalid = Boolean(
+    trimmedNewId &&
+      (trimmedNewId === "." ||
+        trimmedNewId === ".." ||
+        trimmedNewId.startsWith(".") ||
+        trimmedNewId.endsWith(".") ||
+        /[\\/:*?"<>|\x00-\x1f]/.test(trimmedNewId))
+  );
+  const newIdReserved = Boolean(
+    trimmedNewId && /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(trimmedNewId)
+  );
+  const newIdTooLong = trimmedNewId.length > MAX_PLAYER_UTF16_LEN;
+  const newDisplayNameTooLong = newDisplayName.trim().length > MAX_PLAYER_UTF16_LEN;
+  const trimmedRename = renameDraft.trim();
+  const renameTooLong = trimmedRename.length > MAX_PLAYER_UTF16_LEN;
+
+  const handleSwitchPlayer = async (nextId: string) => {
+    if (!nextId || nextId === launchPlayerId || gameState.running) return;
+    setPlayerBusy(true);
+    try {
+      await onSwitchLaunchPlayer(nextId);
+      setShowRenameForm(false);
+    } catch {
+      // notified by parent
+    } finally {
+      setPlayerBusy(false);
+    }
+  };
+
+  const openRenameForm = () => {
+    if (!launchProfile) return;
+    setRenameDraft(launchProfile.name || launchProfile.id);
+    setShowRenameForm((v) => !v);
+    setShowNewPlayerForm(false);
+  };
+
+  const submitRename = async () => {
+    if (!launchPlayerId || gameState.running) return;
+    if (!trimmedRename) {
+      notify(t.player.errEmptyDisplayName, true);
+      return;
+    }
+    if (renameTooLong) {
+      notify(t.player.errDisplayNameTooLong, true);
+      return;
+    }
+    setPlayerBusy(true);
+    try {
+      await onRenamePlayerDisplayName(launchPlayerId, trimmedRename);
+      setShowRenameForm(false);
+    } catch {
+      // notified by parent
+    } finally {
+      setPlayerBusy(false);
+    }
+  };
+
+  const submitCreatePlayer = async () => {
+    if (gameState.running) return;
+    if (!trimmedNewId) {
+      notify(t.player.errEmptyId, true);
+      return;
+    }
+    if (newIdInvalid) {
+      notify(t.player.errInvalidId, true);
+      return;
+    }
+    if (newIdReserved) {
+      notify(t.player.errReservedId, true);
+      return;
+    }
+    if (newIdTooLong) {
+      notify(t.player.errIdTooLong, true);
+      return;
+    }
+    if (newDisplayNameTooLong) {
+      notify(t.player.errDisplayNameTooLong, true);
+      return;
+    }
+    if (newIdDuplicate) {
+      notify(t.player.errDuplicateId, true);
+      return;
+    }
+    setPlayerBusy(true);
+    try {
+      await onCreatePlayerProfile(
+        trimmedNewId,
+        newDisplayName.trim() || null,
+        activateNewPlayer
+      );
+      setNewPlayerId("");
+      setNewDisplayName("");
+      setShowNewPlayerForm(false);
+    } catch {
+      // notified by parent
+    } finally {
+      setPlayerBusy(false);
+    }
+  };
+
   const enabledModCount = instance.mods.filter((m) => m.enabled).length;
   const enabledIrCount = instance.enabledIrPaths.length;
+  const wasapiMode = normalizeWasapiMode(instance.wasapiMode);
+  const windowsRawKeyboard = Boolean(instance.windowsRawKeyboard);
+  const audioDiagnostics = Boolean(instance.audioDiagnostics);
+  const perfOverrides = getPerfFlagOverrides(instance);
+  const hasAnyPerfFlag =
+    wasapiMode !== "off" ||
+    windowsRawKeyboard ||
+    audioDiagnostics ||
+    Boolean(
+      perfOverrides.wasapiMode ||
+        perfOverrides.windowsRawKeyboard ||
+        perfOverrides.audioDiagnostics
+    );
 
   return (
     <div className="h-full overflow-y-auto">
@@ -248,10 +406,12 @@ export const PlayView: React.FC<Props> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <button onClick={() => onNavigate("settings")}>
+            <button onClick={() => onNavigate("settings:player")}>
               <Badge tone="neutral" className="hover:border-[var(--border-strong)] transition">
                 <User className="w-3 h-3" />
-                {activePlayerName || "—"}
+                {launchProfile
+                  ? `${launchProfile.name} (${launchProfile.id})`
+                  : launchPlayerId || "—"}
               </Badge>
             </button>
             <button onClick={() => onNavigate("runtime")}>
@@ -273,6 +433,239 @@ export const PlayView: React.FC<Props> = ({
             </button>
           </div>
         </div>
+
+        {/* Compact Launch Player Profile Control Bar */}
+        <section className="surface-card px-4 py-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                <User className="w-3.5 h-3.5 text-[var(--accent)]" />
+                {t.player.launchPlayerLabel}:
+              </span>
+              <span className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
+                {launchProfile
+                  ? `${launchProfile.name} (${launchProfile.id})`
+                  : launchPlayerId || t.player.noPlayers}
+              </span>
+              {launchProfile ? (
+                <Badge tone={launchProfile.hasScoreDb ? "success" : "neutral"}>
+                  <Database className="w-3 h-3" />
+                  {launchProfile.hasScoreDb
+                    ? `${t.player.scoreDbPresent} · ${formatScoreDbSize(launchProfile.scoreDbSize)}`
+                    : t.player.scoreDbMissing}
+                </Badge>
+              ) : (
+                launchPlayerId && (
+                  <Badge tone="warn">
+                    <AlertTriangle className="w-3 h-3" />
+                    {t.player.missingLaunchPlayer}
+                  </Badge>
+                )
+              )}
+              {activePlayerId && launchPlayerId && activePlayerId !== launchPlayerId && (
+                <button
+                  onClick={() => onNavigate("settings:player")}
+                  title={t.player.editingDiffersWarning}
+                >
+                  <Badge tone="warn">
+                    {t.player.editingPlayerLabel}: {activePlayerId}
+                  </Badge>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <select
+                value={launchPlayerId}
+                disabled={playerBusy || gameState.running || players.length === 0}
+                onChange={(e) => handleSwitchPlayer(e.target.value)}
+                aria-label={t.player.switchLaunchPlayer}
+                className="fluent-input h-7 px-2 text-[12px] font-medium min-w-[140px] max-w-[210px] disabled:opacity-50"
+              >
+                {players.length === 0 && (
+                  <option value="">{t.player.noPlayers}</option>
+                )}
+                {!launchProfile && launchPlayerId && (
+                  <option value={launchPlayerId}>{launchPlayerId}</option>
+                )}
+                {players.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.id})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={openRenameForm}
+                disabled={!launchProfile || playerBusy || gameState.running}
+                className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[12px] font-medium flex items-center gap-1 disabled:opacity-40"
+              >
+                <Pencil className="w-3 h-3" />
+                {t.player.renameBtn}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNewPlayerForm((v) => !v);
+                  setShowRenameForm(false);
+                }}
+                disabled={playerBusy || gameState.running}
+                className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[12px] font-medium flex items-center gap-1 disabled:opacity-40"
+              >
+                <UserPlus className="w-3 h-3 text-[var(--accent)]" />
+                {t.player.newPlayerBtn}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNavigate("settings:player")}
+                className="text-[12px] font-medium text-[var(--accent-text)] hover:underline flex items-center gap-0.5 px-1.5 h-7"
+              >
+                {t.player.managePlayersBtn}
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Quick Rename Display Name Inline Bar */}
+          {showRenameForm && launchProfile && (
+            <div className="pt-2.5 border-t border-[var(--border-subtle)] space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                  {t.player.renameTitle} ({launchProfile.id}):
+                </span>
+                <input
+                  value={renameDraft}
+                  maxLength={MAX_PLAYER_UTF16_LEN}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && submitRename()}
+                  placeholder={t.player.displayNamePlaceholder}
+                  className="fluent-input h-7 px-2.5 text-[12px] w-52"
+                />
+                <button
+                  type="button"
+                  onClick={submitRename}
+                  disabled={playerBusy || gameState.running || !trimmedRename || renameTooLong}
+                  className="fluent-btn-primary h-7 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1 disabled:opacity-40"
+                >
+                  <Check className="w-3 h-3" />
+                  {playerBusy ? t.player.saving : t.player.saveDisplayName}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowRenameForm(false)}
+                  className="fluent-btn-secondary h-7 px-2 rounded-[6px] text-[12px] flex items-center"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {renameTooLong && (
+                <div className="text-[11px] text-[var(--danger-text)] flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t.player.errDisplayNameTooLong}</span>
+                </div>
+              )}
+              <div className="text-[11px] text-[var(--text-tertiary)]">
+                {t.player.folderIdVsDisplayNameNote}
+              </div>
+            </div>
+          )}
+
+          {/* Inline + New Player Form */}
+          {showNewPlayerForm && (
+            <div className="pt-2.5 border-t border-[var(--border-subtle)] space-y-2">
+              <div className="flex flex-wrap items-end gap-2.5">
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t.player.playerIdLabel}
+                  </label>
+                  <input
+                    value={newPlayerId}
+                    maxLength={MAX_PLAYER_UTF16_LEN}
+                    onChange={(e) => setNewPlayerId(e.target.value)}
+                    placeholder={t.player.playerIdPlaceholder}
+                    className="fluent-input h-7 px-2.5 text-[12px] font-mono w-40"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t.player.displayNameLabel}
+                  </label>
+                  <input
+                    value={newDisplayName}
+                    maxLength={MAX_PLAYER_UTF16_LEN}
+                    onChange={(e) => setNewDisplayName(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && submitCreatePlayer()}
+                    placeholder={t.player.displayNamePlaceholder}
+                    className="fluent-input h-7 px-2.5 text-[12px] w-48"
+                  />
+                </div>
+                <div className="flex items-center gap-2 h-7 px-1">
+                  <ToggleSwitch
+                    checked={activateNewPlayer}
+                    onChange={setActivateNewPlayer}
+                    label={t.player.activateOnCreate}
+                  />
+                  <span className="text-[12px] text-[var(--text-secondary)]">
+                    {t.player.activateOnCreate}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={submitCreatePlayer}
+                    disabled={
+                      playerBusy ||
+                      gameState.running ||
+                      !trimmedNewId ||
+                      newIdDuplicate ||
+                      newIdInvalid ||
+                      newIdReserved ||
+                      newIdTooLong ||
+                      newDisplayNameTooLong
+                    }
+                    className="fluent-btn-primary h-7 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1 disabled:opacity-40"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {playerBusy ? t.player.creating : t.player.createAction}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPlayerForm(false)}
+                    className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[12px]"
+                  >
+                    {t.player.cancel}
+                  </button>
+                </div>
+              </div>
+              {(newIdDuplicate ||
+                newIdInvalid ||
+                newIdReserved ||
+                newIdTooLong ||
+                newDisplayNameTooLong) && (
+                <div className="text-[11px] text-[var(--danger-text)] flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {newIdInvalid
+                      ? t.player.errInvalidId
+                      : newIdReserved
+                        ? t.player.errReservedId
+                        : newIdTooLong
+                          ? t.player.errIdTooLong
+                          : newDisplayNameTooLong
+                            ? t.player.errDisplayNameTooLong
+                            : t.player.errDuplicateId}
+                  </span>
+                </div>
+              )}
+              <div className="text-[11px] text-[var(--text-tertiary)]">
+                {t.player.scoresUntouchedNote}
+              </div>
+            </div>
+          )}
+        </section>
 
         {/* Hero Launch Card — clear primary focal point */}
         <section className="surface-card p-5">
@@ -391,6 +784,230 @@ export const PlayView: React.FC<Props> = ({
                 <FileCode2 className="w-3.5 h-3.5" />
                 {t.play.importBat} ({scan.batFiles.length})
               </button>
+            )}
+          </div>
+        </section>
+
+        {/* beatoraja-perf Quick Toggles & Active Status Bar */}
+        <section>
+          <SectionTitle
+            right={
+              <button
+                onClick={() => onNavigate("runtime")}
+                className="text-[12px] font-medium text-[var(--accent-text)] hover:underline flex items-center gap-0.5"
+              >
+                {t.play.managePerf}
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            }
+          >
+            {t.play.perfQuickTitle}
+          </SectionTitle>
+
+          <div className="surface-card p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--text-secondary)] flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                <span>{t.play.perfQuickDesc}</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {!hasAnyPerfFlag ? (
+                  <Badge tone="neutral">{t.play.perfDefaultStatus}</Badge>
+                ) : (
+                  <>
+                    {(perfOverrides.wasapiMode || wasapiMode !== "off") && (
+                      <Badge
+                        tone={
+                          perfOverrides.wasapiMode
+                            ? "warn"
+                            : wasapiMode === "exclusive"
+                            ? "warn"
+                            : "accent"
+                        }
+                        className="font-mono text-[10px]"
+                        title={perfOverrides.wasapiMode ?? undefined}
+                      >
+                        {perfOverrides.wasapiMode ||
+                          `-Dbeatoraja.wasapiMode=${wasapiMode}`}
+                      </Badge>
+                    )}
+                    {(perfOverrides.windowsRawKeyboard || windowsRawKeyboard) && (
+                      <Badge
+                        tone={perfOverrides.windowsRawKeyboard ? "warn" : "accent"}
+                        className="font-mono text-[10px]"
+                        title={perfOverrides.windowsRawKeyboard ?? undefined}
+                      >
+                        {perfOverrides.windowsRawKeyboard ||
+                          "-Dbeatoraja.windowsRawKeyboard=true"}
+                      </Badge>
+                    )}
+                    {(perfOverrides.audioDiagnostics || audioDiagnostics) && (
+                      <Badge
+                        tone={perfOverrides.audioDiagnostics ? "warn" : "accent"}
+                        className="font-mono text-[10px]"
+                        title={perfOverrides.audioDiagnostics ?? undefined}
+                      >
+                        {perfOverrides.audioDiagnostics ||
+                          "-Dbeatoraja.audioDiagnostics=true"}
+                      </Badge>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {/* WASAPI Audio Mode */}
+              <div
+                className={`rounded-[8px] border px-3 py-2 flex items-center justify-between gap-2 transition ${
+                  perfOverrides.wasapiMode
+                    ? "bg-[var(--warn-bg)]/45 border-[var(--warn-border)]"
+                    : wasapiMode === "exclusive"
+                    ? "bg-[var(--warn-bg)]/45 border-[var(--warn-border)]"
+                    : wasapiMode === "shared-lowlatency"
+                    ? "bg-[var(--accent-soft)]/35 border-[var(--accent-border)]"
+                    : "bg-[var(--bg-surface-subtle)]/70 border-[var(--border-subtle)]"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Volume2
+                    className={`w-4 h-4 shrink-0 ${
+                      wasapiMode !== "off"
+                        ? "text-[var(--accent)]"
+                        : "text-[var(--text-tertiary)]"
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-[var(--text-primary)] truncate">
+                      {t.play.wasapiShort}
+                    </div>
+                    {perfOverrides.wasapiMode && (
+                      <div
+                        className="text-[10px] text-[var(--warn-text)] truncate"
+                        title={perfOverrides.wasapiMode}
+                      >
+                        {t.runtime.overriddenByCustomJvm}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <select
+                  value={wasapiMode}
+                  onChange={(e) => {
+                    const next = e.target.value as WasapiMode;
+                    if (next === wasapiMode) return;
+                    onUpdateInstance({ ...instance, wasapiMode: next });
+                  }}
+                  aria-label={t.runtime.wasapiMode}
+                  className="fluent-input h-7 px-2 text-[11px] font-medium max-w-[165px] shrink-0"
+                >
+                  <option value="off">{t.runtime.wasapiOff}</option>
+                  <option value="shared-lowlatency">shared-lowlatency</option>
+                  <option value="exclusive">exclusive</option>
+                </select>
+              </div>
+
+              {/* Windows Raw Keyboard */}
+              <div
+                className={`rounded-[8px] border px-3 py-2 flex items-center justify-between gap-2 transition ${
+                  perfOverrides.windowsRawKeyboard
+                    ? "bg-[var(--warn-bg)]/45 border-[var(--warn-border)]"
+                    : windowsRawKeyboard
+                    ? "bg-[var(--accent-soft)]/35 border-[var(--accent-border)]"
+                    : "bg-[var(--bg-surface-subtle)]/70 border-[var(--border-subtle)]"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Keyboard
+                    className={`w-4 h-4 shrink-0 ${
+                      windowsRawKeyboard
+                        ? "text-[var(--accent)]"
+                        : "text-[var(--text-tertiary)]"
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-[var(--text-primary)] truncate">
+                      {t.play.rawKeyboardShort}
+                    </div>
+                    <div
+                      className={`text-[10px] truncate ${
+                        perfOverrides.windowsRawKeyboard
+                          ? "text-[var(--warn-text)]"
+                          : "text-[var(--text-tertiary)]"
+                      }`}
+                      title={
+                        perfOverrides.windowsRawKeyboard ??
+                        t.runtime.windowsRawKeyboardDetail
+                      }
+                    >
+                      {perfOverrides.windowsRawKeyboard
+                        ? t.runtime.overriddenByCustomJvm
+                        : t.play.rawKeyboardHint}
+                    </div>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={windowsRawKeyboard}
+                  onChange={(v) =>
+                    onUpdateInstance({ ...instance, windowsRawKeyboard: v })
+                  }
+                  label={t.runtime.windowsRawKeyboard}
+                />
+              </div>
+
+              {/* Audio Clock Drift Diagnostics */}
+              <div
+                className={`rounded-[8px] border px-3 py-2 flex items-center justify-between gap-2 transition ${
+                  perfOverrides.audioDiagnostics
+                    ? "bg-[var(--warn-bg)]/45 border-[var(--warn-border)]"
+                    : audioDiagnostics
+                    ? "bg-[var(--accent-soft)]/35 border-[var(--accent-border)]"
+                    : "bg-[var(--bg-surface-subtle)]/70 border-[var(--border-subtle)]"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Activity
+                    className={`w-4 h-4 shrink-0 ${
+                      audioDiagnostics
+                        ? "text-[var(--accent)]"
+                        : "text-[var(--text-tertiary)]"
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[12px] font-medium text-[var(--text-primary)] truncate">
+                      {t.play.audioDiagShort}
+                    </div>
+                    <div
+                      className={`text-[10px] truncate ${
+                        perfOverrides.audioDiagnostics
+                          ? "text-[var(--warn-text)]"
+                          : "text-[var(--text-tertiary)]"
+                      }`}
+                      title={
+                        perfOverrides.audioDiagnostics ??
+                        t.runtime.audioDiagnosticsDetail
+                      }
+                    >
+                      {perfOverrides.audioDiagnostics
+                        ? t.runtime.overriddenByCustomJvm
+                        : t.play.audioDiagHint}
+                    </div>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={audioDiagnostics}
+                  onChange={(v) =>
+                    onUpdateInstance({ ...instance, audioDiagnostics: v })
+                  }
+                  label={t.runtime.audioDiagnostics}
+                />
+              </div>
+            </div>
+
+            {wasapiMode === "exclusive" && !perfOverrides.wasapiMode && (
+              <div className="text-[11px] text-[var(--warn-text)] font-medium px-0.5">
+                {t.runtime.wasapiExclusiveNote}
+              </div>
             )}
           </div>
         </section>

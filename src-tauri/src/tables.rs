@@ -1807,11 +1807,10 @@ fn try_java_single_table_fallback(
     let target_bmt = table_dir.join(bmt_filename_for_url(url));
     let before_mtime = fs::metadata(&target_bmt).and_then(|m| m.modified()).ok();
 
-    let core_full = game_dir.join(core_jar_rel);
-    let cp = format!(
-        "{};{}",
-        core_full.to_string_lossy(),
-        helpers_jar.to_string_lossy()
+    let cp = crate::launcher::build_core_and_helper_classpath(
+        game_dir,
+        Path::new(core_jar_rel),
+        &helpers_jar,
     );
     let mut cmd = Command::new(java_exe);
     cmd.current_dir(game_dir)

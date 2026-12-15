@@ -491,11 +491,180 @@ fn append_jvm_tokens(args: &mut Vec<String>, tokens: &[String]) {
 fn push_default_prop_if_absent(args: &mut Vec<String>, prop: &str) {
     if let Some((prop_key, _)) = prop.strip_prefix("-D").and_then(|s| s.split_once('=')) {
         let prefix = format!("-D{}=", prop_key);
-        if args.iter().any(|a| a.starts_with(&prefix)) {
+        let bare = format!("-D{}", prop_key);
+        if args.iter().any(|a| a.starts_with(&prefix) || a == &bare) {
             return;
         }
     }
     args.push(prop.to_string());
+}
+
+fn append_perf_jvm_flags(args: &mut Vec<String>, instance: &GameInstance, mode: &str) {
+    if mode == "config" {
+        return;
+    }
+    match instance.wasapi_mode.trim() {
+        "shared-lowlatency" => {
+            push_default_prop_if_absent(args, "-Dbeatoraja.wasapiMode=shared-lowlatency");
+        }
+        "exclusive" => {
+            push_default_prop_if_absent(args, "-Dbeatoraja.wasapiMode=exclusive");
+        }
+        _ => {}
+    }
+    if instance.windows_raw_keyboard {
+        push_default_prop_if_absent(args, "-Dbeatoraja.windowsRawKeyboard=true");
+    }
+    if instance.audio_diagnostics {
+        push_default_prop_if_absent(args, "-Dbeatoraja.audioDiagnostics=true");
+    }
+}
+
+/// Prepends `<game_dir>/natives` to child `PATH` so dependent DLLs (e.g. `portaudio_x64.dll` next to `jportaudio_x64.dll`) resolve on Windows.
+fn configure_natives_path_env(cmd: &mut Command, game_dir: &Path) {
+    let natives_dir = game_dir.join("natives");
+    if !natives_dir.is_dir() {
+        return;
+    }
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<PathBuf> = vec![natives_dir.clone()];
+    for p in std::env::split_paths(&existing) {
+        if !p
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&natives_dir.to_string_lossy())
+        {
+            entries.push(p);
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(entries) {
+        cmd.env("PATH", joined);
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+pub(crate) fn resolve_cp_path(game_dir: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        normalize_path(path)
+    } else {
+        normalize_path(&game_dir.join(path))
+    }
+}
+
+pub(crate) fn classpath_separator() -> &'static str {
+    if cfg!(windows) {
+        ";"
+    } else {
+        ":"
+    }
+}
+
+pub(crate) fn push_unique_cp_entry(entries: &mut Vec<String>, entry: String) {
+    #[cfg(windows)]
+    let exists = entries.iter().any(|e| e.eq_ignore_ascii_case(&entry));
+    #[cfg(not(windows))]
+    let exists = entries.iter().any(|e| e == &entry);
+    if !exists {
+        entries.push(entry);
+    }
+}
+
+/// Collects resolved, deduplicated classpath entries for a core JAR and any sibling `lib/*.jar`
+/// when the core JAR resides in `lib/` (Gradle `installDist` layout).
+pub(crate) fn collect_core_jar_entries(game_dir: &Path, core_jar: &Path) -> Vec<String> {
+    let core_jar_full = resolve_cp_path(game_dir, core_jar);
+    let mut cp_entries = Vec::new();
+    push_unique_cp_entry(&mut cp_entries, core_jar_full.to_string_lossy().to_string());
+    for lib_jar in collect_lib_dir_jars(game_dir, &core_jar_full) {
+        let norm_lib = normalize_path(Path::new(&lib_jar));
+        push_unique_cp_entry(&mut cp_entries, norm_lib.to_string_lossy().to_string());
+    }
+    cp_entries
+}
+
+/// Builds a normalized, deduplicated `-cp` string containing `helpers_jar`, `core_jar`,
+/// and all sibling `lib/*.jar` files when `core_jar` is inside `lib/`.
+pub(crate) fn build_core_and_helper_classpath(
+    game_dir: &Path,
+    core_jar: &Path,
+    helpers_jar: &Path,
+) -> String {
+    let mut cp_entries = Vec::new();
+    let norm_helpers = normalize_path(helpers_jar);
+    push_unique_cp_entry(&mut cp_entries, norm_helpers.to_string_lossy().to_string());
+    for entry in collect_core_jar_entries(game_dir, core_jar) {
+        push_unique_cp_entry(&mut cp_entries, entry);
+    }
+    cp_entries.join(classpath_separator())
+}
+
+fn collect_lib_dir_jars(game_dir: &Path, core_jar_full: &Path) -> Vec<String> {
+    let lib_dir = normalize_path(&game_dir.join("lib"));
+    let in_lib_dir = core_jar_full
+        .parent()
+        .map(|p| {
+            let norm_parent = normalize_path(p);
+            #[cfg(windows)]
+            {
+                norm_parent
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&lib_dir.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                norm_parent == lib_dir
+            }
+        })
+        .unwrap_or(false);
+    if !in_lib_dir || !lib_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let core_name = core_jar_full
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase());
+    let mut jars: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&lib_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(ext) = p.extension() {
+                    if ext.eq_ignore_ascii_case("jar") {
+                        let same_as_core = p
+                            .file_name()
+                            .map(|n| Some(n.to_string_lossy().to_lowercase()) == core_name)
+                            .unwrap_or(false);
+                        if !same_as_core {
+                            jars.push(p.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    jars.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    jars
 }
 
 fn build_java_args(
@@ -506,6 +675,8 @@ fn build_java_args(
     bms_file: Option<&str>,
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
+    let core_jar_full = resolve_path(game_dir, core_jar);
+    let has_desktop_launcher = crate::scanner::jar_has_desktop_launcher(&core_jar_full);
 
     // 1. Enabled Mods / JavaAgents (decoupled from core JAR!)
     let mut extra_cp: Vec<String> = Vec::new();
@@ -544,44 +715,69 @@ fn build_java_args(
         append_jvm_tokens(&mut args, &mod_tokens);
     }
 
-    // 2. Heap & standard beatoraja JVM properties
-    if instance.jvm_max_mem_mb >= 512 {
-        args.push(format!("-Xmx{}M", instance.jvm_max_mem_mb));
-    }
-    push_default_prop_if_absent(&mut args, "-Dsun.java2d.opengl=false");
-    push_default_prop_if_absent(&mut args, "-Dawt.useSystemAAFontSettings=on");
-    push_default_prop_if_absent(&mut args, "-Dswing.aatext=true");
-    push_default_prop_if_absent(&mut args, "-Djava.library.path=.;natives");
-
-    let extra_tokens = split_args(&instance.jvm_extra_args);
-    append_jvm_tokens(&mut args, &extra_tokens);
-
-    // 3. Classpath: Core JAR + explicitly enabled IR plugin JARs + Mod extra classpath
-    let mut cp_entries = Vec::new();
-    cp_entries.push(resolve_path(game_dir, core_jar).to_string_lossy().to_string());
-
+    // Resolve active IR plugin JAR paths
+    let mut ir_cp_entries = Vec::new();
     for ir_rel in &instance.enabled_ir_paths {
         let ir_full = resolve_path(game_dir, ir_rel);
         if ir_full.is_file() {
             let s = ir_full.to_string_lossy().to_string();
-            if !cp_entries.contains(&s) {
-                cp_entries.push(s);
+            if !ir_cp_entries.contains(&s) {
+                ir_cp_entries.push(s);
             }
         }
     }
-    for ec in extra_cp {
-        if !cp_entries.contains(&ec) {
-            cp_entries.push(ec);
+
+    // 2. Heap & standard beatoraja JVM properties
+    if instance.jvm_max_mem_mb >= 512 {
+        args.push(format!("-Xmx{}M", instance.jvm_max_mem_mb));
+    }
+    push_default_prop_if_absent(&mut args, "-Dfile.encoding=UTF-8");
+    push_default_prop_if_absent(&mut args, "-Dsun.java2d.opengl=false");
+    push_default_prop_if_absent(&mut args, "-Dawt.useSystemAAFontSettings=on");
+    push_default_prop_if_absent(&mut args, "-Dswing.aatext=true");
+    push_default_prop_if_absent(&mut args, "-Djava.library.path=.;natives");
+    if has_desktop_launcher {
+        if !ir_cp_entries.is_empty() {
+            push_default_prop_if_absent(
+                &mut args,
+                &format!("-Dbeatoraja.ir.classpath={}", ir_cp_entries.join(";")),
+            );
+        }
+        if mode != "config" {
+            push_default_prop_if_absent(&mut args, "-Dbeatoraja.gameProcess=true");
         }
     }
 
-    args.push("-cp".to_string());
-    args.push(cp_entries.join(";"));
+    let extra_tokens = split_args(&instance.jvm_extra_args);
+    append_jvm_tokens(&mut args, &extra_tokens);
+    append_perf_jvm_flags(&mut args, instance, mode);
 
-    // 4. Main class
-    args.push("bms.player.beatoraja.MainLoader".to_string());
+    // 3. Classpath: Core JAR (+ Gradle lib/*.jar siblings) + [IR JARs only for MainLoader] + Mod extra classpath
+    let mut cp_entries = collect_core_jar_entries(game_dir, &core_jar_full);
+
+    if !has_desktop_launcher {
+        for ir_entry in ir_cp_entries {
+            push_unique_cp_entry(&mut cp_entries, ir_entry);
+        }
+    }
+    for ec in extra_cp {
+        push_unique_cp_entry(&mut cp_entries, ec);
+    }
+
+    args.push("-cp".to_string());
+    args.push(cp_entries.join(classpath_separator()));
+
+    // 4. Main class: DesktopLauncher (0.9.0 / beatoraja-perf direct game-process mode) or MainLoader (0.8.x / ED / LR2oraja)
+    if has_desktop_launcher {
+        args.push("bms.player.beatoraja.DesktopLauncher".to_string());
+    } else {
+        args.push("bms.player.beatoraja.MainLoader".to_string());
+    }
 
     // 5. Launch mode flags
+    if has_desktop_launcher && mode != "config" {
+        args.push("--game".to_string());
+    }
     match mode {
         "play" => {
             args.push("-s".to_string());
@@ -603,6 +799,24 @@ fn build_java_args(
         }
         "replay1" => {
             args.push("-r1".to_string());
+            if let Some(bms) = bms_file {
+                args.push(bms.to_string());
+            }
+        }
+        "replay2" => {
+            args.push("-r2".to_string());
+            if let Some(bms) = bms_file {
+                args.push(bms.to_string());
+            }
+        }
+        "replay3" => {
+            args.push("-r3".to_string());
+            if let Some(bms) = bms_file {
+                args.push(bms.to_string());
+            }
+        }
+        "replay4" => {
+            args.push("-r4".to_string());
             if let Some(bms) = bms_file {
                 args.push(bms.to_string());
             }
@@ -666,11 +880,12 @@ pub fn launch_game(
         ),
     );
     if !rt.has_javafx {
-        emit_log(
-            &app,
-            "warn",
-            "Selected Java runtime does not report JavaFX modules; MainLoader may fail to start.",
-        );
+        let msg = if req.mode == "config" {
+            "Selected Java runtime does not report JavaFX modules; native JavaFX config window requires JavaFX."
+        } else {
+            "Selected Java runtime does not report JavaFX modules (required if core MainLoader extends javafx.application.Application)."
+        };
+        emit_log(&app, "warn", msg);
     }
 
     // Recover any stale downloadSource restore left behind by a previously killed launcher
@@ -781,6 +996,7 @@ pub fn launch_game(
     emit_log(&app, "info", format!("CMD: \"{}\" {}", rt.java_exe, args.join(" ")));
 
     let mut cmd = Command::new(&rt.java_exe);
+    configure_natives_path_env(&mut cmd, &game_dir);
     cmd.current_dir(&game_dir)
         .args(&args)
         .stdout(Stdio::piped())
@@ -983,6 +1199,110 @@ pub fn stop_game(app: &AppHandle, proc_state: &SharedProcessState) -> Result<(),
     Ok(())
 }
 
+/// Synchronous direct launch used by CLI passthrough (bypasses Tauri/WebView2 GUI completely).
+pub fn run_cli_direct_launch(
+    instance: &GameInstance,
+    mode: &str,
+    bms_file: Option<&str>,
+    extra_flags: &[String],
+) -> Result<i32, String> {
+    let game_dir = PathBuf::from(&instance.game_dir);
+    if !game_dir.is_dir() {
+        return Err(format!("Game directory not found: {}", game_dir.display()));
+    }
+
+    let core_jar = instance
+        .selected_core_jar
+        .clone()
+        .filter(|rel| resolve_path(&game_dir, rel).is_file())
+        .or_else(|| {
+            crate::scanner::scan_game_directory(&game_dir, &[], None)
+                .core_jars
+                .into_iter()
+                .next()
+                .map(|j| j.rel_path)
+        })
+        .ok_or_else(|| format!("No core JAR found in {}", game_dir.display()))?;
+    let core_jar_full = resolve_path(&game_dir, &core_jar);
+
+    let rt = resolve_java_exe(
+        &game_dir,
+        &instance.runtime_mode,
+        instance.custom_java_path.as_deref(),
+    )?;
+
+    let _ = recover_stale_download_source_restore(&game_dir);
+
+    let config_snapshot: Option<Value> = if instance.protect_config {
+        let sys_path = game_dir.join("config_sys.json");
+        if sys_path.is_file() {
+            parse_tolerant_json(&sys_path).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut download_source_guard = prepare_download_source_compat(&game_dir, &core_jar_full)
+        .ok()
+        .flatten();
+
+    let mut args = build_java_args(instance, &game_dir, &core_jar, mode, bms_file);
+    if !extra_flags.is_empty() {
+        if bms_file.is_some() && args.last().is_some() {
+            let last_bms = args.pop().unwrap();
+            args.extend(extra_flags.iter().cloned());
+            args.push(last_bms);
+        } else {
+            args.extend(extra_flags.iter().cloned());
+        }
+    }
+
+    let mut cmd = Command::new(&rt.java_exe);
+    configure_natives_path_env(&mut cmd, &game_dir);
+    cmd.current_dir(&game_dir).args(&args);
+    #[cfg(target_os = "windows")]
+    {
+        let mut flags = CREATE_NO_WINDOW;
+        match instance.process_priority.as_str() {
+            "above_normal" => flags |= ABOVE_NORMAL_PRIORITY_CLASS,
+            "high" => flags |= HIGH_PRIORITY_CLASS,
+            _ => {}
+        }
+        cmd.creation_flags(flags);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(ref ds_guard) = download_source_guard {
+                let _ = restore_download_source_on_exit(&game_dir, ds_guard);
+            }
+            return Err(format!("Failed to start Java process: {}", e));
+        }
+    };
+
+    if let Some(ref mut ds_guard) = download_source_guard {
+        ds_guard.pid = Some(child.id());
+        let _ = save_download_source_restore_file(&game_dir, ds_guard);
+    }
+
+    let code = match child.wait() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
+    };
+
+    if let Some(snap) = config_snapshot {
+        let _ = restore_extended_keys(&game_dir, &snap);
+    }
+    if let Some(ds_guard) = download_source_guard {
+        let _ = restore_download_source_on_exit(&game_dir, &ds_guard);
+    }
+
+    Ok(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1001,6 +1321,9 @@ mod tests {
             jvm_extra_args: jvm_extra_args.to_string(),
             process_priority: "normal".to_string(),
             protect_config: true,
+            wasapi_mode: "off".to_string(),
+            windows_raw_keyboard: false,
+            audio_diagnostics: false,
             mods,
             enabled_ir_paths: vec![],
             extra_ir_dirs: vec![],
@@ -1571,6 +1894,587 @@ mod tests {
             parse_tolerant_json(&sys_path).unwrap()["downloadSource"],
             "ginger"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_launcher_and_lib_layout_build_direct_game_args_and_preserve_mods() {
+        let tmp = std::env::temp_dir().join(format!("raja-perf-layout-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("mod")).unwrap();
+        fs::create_dir_all(tmp.join("ir")).unwrap();
+
+        // Synthetic beatoraja-0.9.0 JAR with DesktopLauncher.class + lib sibling dep + IR JAR + JavaAgent mod
+        let perf_jar = tmp.join("lib").join("beatoraja-0.9.0.jar");
+        write_synthetic_jar(
+            &perf_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", b"stub"),
+                ("bms/player/beatoraja/DesktopLauncher.class", b"stub"),
+            ],
+        );
+        let dep_jar = tmp.join("lib").join("gdx-backend.jar");
+        write_synthetic_jar(&dep_jar, &[("dummy/Dep.class", b"stub")]);
+        let ir_jar = tmp.join("ir").join("test-ir.jar");
+        write_synthetic_jar(&ir_jar, &[("dummy/TestIR.class", b"stub")]);
+        let mod_jar = tmp.join("mod").join("songrequest.jar");
+        write_synthetic_jar(
+            &mod_jar,
+            &[(
+                "META-INF/MANIFEST.MF",
+                b"Manifest-Version: 1.0\r\nPremain-Class: dev.req.Agent\r\n\r\n",
+            )],
+        );
+
+        // scanner finds lib/beatoraja-0.9.0.jar as CoreJarInfo and does NOT treat lib/*.jar as mods
+        let scan = crate::scanner::scan_game_directory(&tmp, &[], None);
+        assert_eq!(scan.core_jars.len(), 1);
+        assert_eq!(scan.core_jars[0].rel_path, "lib/beatoraja-0.9.0.jar");
+        assert!(scan.core_jars[0].has_desktop_launcher);
+        assert!(scan.core_jars[0].uses_lib_dir);
+        assert_eq!(scan.discovered_mods.len(), 1);
+        assert_eq!(scan.discovered_mods[0].jar_path, "mod/songrequest.jar");
+
+        let mod_cfg = ModAgentConfig {
+            id: "auto:mod/songrequest.jar".to_string(),
+            name: "songrequest".to_string(),
+            jar_path: "mod/songrequest.jar".to_string(),
+            enabled: true,
+            agent_args: String::new(),
+            extra_classpath: vec![],
+            extra_jvm_args: vec![],
+            pre_launch_cmd: String::new(),
+            kill_companion_on_exit: true,
+            premain_class: Some("dev.req.Agent".to_string()),
+            version: None,
+            description: String::new(),
+            auto_discovered: true,
+        };
+        let mut inst = sample_instance(&tmp, "-XX:+UseG1GC", vec![mod_cfg]);
+        inst.selected_core_jar = Some("lib/beatoraja-0.9.0.jar".to_string());
+        inst.enabled_ir_paths = vec!["ir/test-ir.jar".to_string()];
+
+        let play_args = build_java_args(&inst, &tmp, "lib/beatoraja-0.9.0.jar", "play", None);
+        assert!(play_args.iter().any(|a| a.starts_with("-javaagent:")));
+        assert!(play_args.contains(&"-Dfile.encoding=UTF-8".to_string()));
+        assert!(play_args.contains(&"-Dbeatoraja.gameProcess=true".to_string()));
+        let ir_prop = play_args
+            .iter()
+            .find(|a| a.starts_with("-Dbeatoraja.ir.classpath="))
+            .expect("DesktopLauncher must receive enabled_ir_paths via -Dbeatoraja.ir.classpath");
+        assert!(ir_prop.contains("test-ir.jar"));
+        let cp_idx = play_args.iter().position(|a| a == "-cp").unwrap();
+        let cp_val = &play_args[cp_idx + 1];
+        assert!(cp_val.contains("beatoraja-0.9.0.jar"));
+        assert!(cp_val.contains("gdx-backend.jar"));
+        assert!(
+            !cp_val.contains("test-ir.jar"),
+            "DesktopLauncher -cp must NOT include IR plugin JARs; cp={}",
+            cp_val
+        );
+        let main_idx = cp_idx + 2;
+        assert_eq!(play_args[main_idx], "bms.player.beatoraja.DesktopLauncher");
+        assert_eq!(play_args[main_idx + 1], "--game");
+        assert_eq!(play_args[main_idx + 2], "-s");
+
+        // replay2..4 without chart emits -r2 without -s
+        let r2_args = build_java_args(&inst, &tmp, "lib/beatoraja-0.9.0.jar", "replay2", None);
+        assert_eq!(r2_args[main_idx + 1], "--game");
+        assert_eq!(r2_args[main_idx + 2], "-r2");
+        assert!(!r2_args.contains(&"-s".to_string()));
+
+        // Config mode uses DesktopLauncher without --game or -Dbeatoraja.gameProcess=true
+        let cfg_args = build_java_args(&inst, &tmp, "lib/beatoraja-0.9.0.jar", "config", None);
+        assert!(!cfg_args.contains(&"-Dbeatoraja.gameProcess=true".to_string()));
+        assert!(!cfg_args.contains(&"--game".to_string()));
+        assert!(cfg_args.contains(&"bms.player.beatoraja.DesktopLauncher".to_string()));
+
+        // Legacy JAR without DesktopLauncher preserves MainLoader + puts IR JAR in -cp without --game
+        let legacy_jar = tmp.join("beatoraja-legacy.jar");
+        write_synthetic_jar(
+            &legacy_jar,
+            &[("bms/player/beatoraja/MainLoader.class", b"stub")],
+        );
+        let legacy_args = build_java_args(&inst, &tmp, "beatoraja-legacy.jar", "play", None);
+        assert!(!legacy_args.contains(&"-Dbeatoraja.gameProcess=true".to_string()));
+        assert!(!legacy_args.iter().any(|a| a.starts_with("-Dbeatoraja.ir.classpath=")));
+        assert!(!legacy_args.contains(&"--game".to_string()));
+        assert!(legacy_args.contains(&"bms.player.beatoraja.MainLoader".to_string()));
+        let leg_cp_idx = legacy_args.iter().position(|a| a == "-cp").unwrap();
+        assert!(legacy_args[leg_cp_idx + 1].contains("test-ir.jar"));
+        assert!(legacy_args.contains(&"-s".to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn real_jvm_cli_direct_launch_preserves_agent_ir_prop_and_natives_path() {
+        let candidate_homes = [
+            std::env::var("BEATORAJA_JAVA17_HOME").ok(),
+            Some(r"C:\Tools\liberica-jdk-17-full".to_string()),
+            std::env::var("JAVA_HOME").ok(),
+        ];
+        let jdk_home = candidate_homes.into_iter().flatten().find(|h| {
+            let p = Path::new(h);
+            p.join("bin").join("javac.exe").is_file()
+                && p.join("bin").join("jar.exe").is_file()
+                && p.join("bin").join("java.exe").is_file()
+        });
+        let Some(jdk_home) = jdk_home else {
+            println!("Skipping real_jvm_cli_direct_launch test: no JDK with javac/jar/java found.");
+            return;
+        };
+
+        let jdk_path = PathBuf::from(&jdk_home);
+        let javac_exe = jdk_path.join("bin").join("javac.exe");
+        let jar_exe = jdk_path.join("bin").join("jar.exe");
+        let java_exe = jdk_path.join("bin").join("java.exe");
+
+        let tmp = std::env::temp_dir().join(format!("raja-real-jvm-{}", uuid::Uuid::new_v4()));
+        let src_dir = tmp.join("src");
+        let cls_dir = tmp.join("cls");
+        fs::create_dir_all(src_dir.join("bms/player/beatoraja")).unwrap();
+        fs::create_dir_all(&cls_dir).unwrap();
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("mod")).unwrap();
+        fs::create_dir_all(tmp.join("ir")).unwrap();
+        fs::create_dir_all(tmp.join("natives")).unwrap();
+
+        let agent_src = src_dir.join("TestAgent.java");
+        fs::write(
+            &agent_src,
+            r#"import java.io.*;
+import java.lang.instrument.Instrumentation;
+public class TestAgent {
+    public static void premain(String args, Instrumentation inst) throws Exception {
+        String out = System.getProperty("raja.test.out");
+        try (PrintWriter pw = new PrintWriter(new FileWriter(out, true))) {
+            pw.println("AGENT_PID=" + ProcessHandle.current().pid());
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let dl_src = src_dir.join("bms/player/beatoraja/DesktopLauncher.java");
+        fs::write(
+            &dl_src,
+            r#"package bms.player.beatoraja;
+import java.io.*;
+public class DesktopLauncher {
+    public static void main(String[] args) throws Exception {
+        String out = System.getProperty("raja.test.out");
+        String pathEnv = System.getenv("PATH");
+        String pathHead = pathEnv == null ? "" : pathEnv.split(java.util.regex.Pattern.quote(File.pathSeparator))[0];
+        try (PrintWriter pw = new PrintWriter(new FileWriter(out, true))) {
+            pw.println("MAIN_PID=" + ProcessHandle.current().pid());
+            pw.println("GAME_PROCESS=" + System.getProperty("beatoraja.gameProcess", ""));
+            pw.println("ENCODING=" + System.getProperty("file.encoding", ""));
+            pw.println("IR_CP=" + System.getProperty("beatoraja.ir.classpath", ""));
+            pw.println("CP=" + System.getProperty("java.class.path", ""));
+            pw.println("PATH_HEAD=" + pathHead);
+            pw.println("ARGS=" + String.join(" ", args));
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let ml_src = src_dir.join("bms/player/beatoraja/MainLoader.java");
+        fs::write(
+            &ml_src,
+            "package bms.player.beatoraja;\npublic class MainLoader {}\n",
+        )
+        .unwrap();
+
+        let status = Command::new(&javac_exe)
+            .args([
+                "-d",
+                cls_dir.to_str().unwrap(),
+                agent_src.to_str().unwrap(),
+                dl_src.to_str().unwrap(),
+                ml_src.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "javac compilation failed");
+
+        let agent_mf = tmp.join("agent.mf");
+        fs::write(&agent_mf, "Manifest-Version: 1.0\r\nPremain-Class: TestAgent\r\n\r\n").unwrap();
+        let status = Command::new(&jar_exe)
+            .args([
+                "cmf",
+                agent_mf.to_str().unwrap(),
+                tmp.join("mod/test-agent.jar").to_str().unwrap(),
+                "-C",
+                cls_dir.to_str().unwrap(),
+                "TestAgent.class",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "agent jar creation failed");
+
+        let status = Command::new(&jar_exe)
+            .args([
+                "cf",
+                tmp.join("lib/beatoraja-0.9.0.jar").to_str().unwrap(),
+                "-C",
+                cls_dir.to_str().unwrap(),
+                "bms",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "core jar creation failed");
+
+        write_synthetic_jar(&tmp.join("lib/dep-a.jar"), &[("dummy/DepA.class", b"stub")]);
+        write_synthetic_jar(&tmp.join("ir/test-ir.jar"), &[("dummy/IR.class", b"stub")]);
+
+        let out_file = tmp.join("jvm-probe.txt");
+        let mut inst = sample_instance(
+            &tmp,
+            &format!("-XX:+UseG1GC -Draja.test.out={}", out_file.to_string_lossy()),
+            vec![ModAgentConfig {
+                id: "auto:mod/test-agent.jar".to_string(),
+                name: "test-agent".to_string(),
+                jar_path: "mod/test-agent.jar".to_string(),
+                enabled: true,
+                agent_args: String::new(),
+                extra_classpath: vec![],
+                extra_jvm_args: vec![],
+                pre_launch_cmd: String::new(),
+                kill_companion_on_exit: true,
+                premain_class: Some("TestAgent".to_string()),
+                version: None,
+                description: String::new(),
+                auto_discovered: true,
+            }],
+        );
+        inst.selected_core_jar = Some("lib/beatoraja-0.9.0.jar".to_string());
+        inst.runtime_mode = "custom".to_string();
+        inst.custom_java_path = Some(java_exe.to_string_lossy().to_string());
+        inst.enabled_ir_paths = vec!["ir/test-ir.jar".to_string()];
+
+        let exit_code = run_cli_direct_launch(&inst, "play", None, &[]).unwrap();
+        assert_eq!(exit_code, 0);
+        let report = fs::read_to_string(&out_file).unwrap();
+        let agent_pid = report
+            .lines()
+            .find_map(|l| l.strip_prefix("AGENT_PID="))
+            .expect("missing AGENT_PID");
+        let main_pid = report
+            .lines()
+            .find_map(|l| l.strip_prefix("MAIN_PID="))
+            .expect("missing MAIN_PID");
+        assert_eq!(agent_pid, main_pid, "agent and main must share single JVM PID: {}", report);
+        assert!(report.contains("GAME_PROCESS=true\n") || report.contains("GAME_PROCESS=true\r\n"));
+        assert!(report.contains("ENCODING=UTF-8"));
+        let ir_cp = report.lines().find_map(|l| l.strip_prefix("IR_CP=")).unwrap();
+        assert!(ir_cp.contains("test-ir.jar"), "IR_CP={}", ir_cp);
+        let cp = report.lines().find_map(|l| l.strip_prefix("CP=")).unwrap();
+        assert!(cp.contains("beatoraja-0.9.0.jar") && cp.contains("dep-a.jar"));
+        assert!(!cp.contains("test-ir.jar"), "CP must not include test-ir.jar: {}", cp);
+        let path_head = report.lines().find_map(|l| l.strip_prefix("PATH_HEAD=")).unwrap();
+        assert!(
+            path_head.eq_ignore_ascii_case(&tmp.join("natives").to_string_lossy()),
+            "PATH_HEAD={} expected natives dir",
+            path_head
+        );
+        assert!(report.lines().any(|l| l == "ARGS=--game -s"), "report={}", report);
+
+        // Verify -r2 replay2 mode on real JVM does not inject -s
+        fs::remove_file(&out_file).unwrap();
+        let exit_r2 = run_cli_direct_launch(&inst, "replay2", None, &[]).unwrap();
+        assert_eq!(exit_r2, 0);
+        let report_r2 = fs::read_to_string(&out_file).unwrap();
+        assert!(report_r2.lines().any(|l| l == "ARGS=--game -r2"), "report_r2={}", report_r2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn perf_jvm_flags_inject_for_enabled_modes_and_toggles() {
+        let tmp = std::env::temp_dir().join(format!("raja-perf-flags-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut inst = sample_instance(&tmp, "-XX:+UseG1GC", vec![]);
+        inst.wasapi_mode = "shared-lowlatency".to_string();
+        inst.windows_raw_keyboard = true;
+        inst.audio_diagnostics = true;
+
+        let play_args = build_java_args(&inst, &tmp, "beatoraja.jar", "play", None);
+        assert!(play_args.contains(&"-Dbeatoraja.wasapiMode=shared-lowlatency".to_string()));
+        assert!(play_args.contains(&"-Dbeatoraja.windowsRawKeyboard=true".to_string()));
+        assert!(play_args.contains(&"-Dbeatoraja.audioDiagnostics=true".to_string()));
+
+        // Exclusive mode on CLI autoplay (-a) mode
+        inst.wasapi_mode = "exclusive".to_string();
+        inst.windows_raw_keyboard = false;
+        inst.audio_diagnostics = false;
+        let autoplay_args = build_java_args(&inst, &tmp, "beatoraja.jar", "autoplay", Some("chart.bms"));
+        assert!(autoplay_args.contains(&"-Dbeatoraja.wasapiMode=exclusive".to_string()));
+        assert!(!autoplay_args.iter().any(|a| a.starts_with("-Dbeatoraja.windowsRawKeyboard")));
+        assert!(!autoplay_args.iter().any(|a| a.starts_with("-Dbeatoraja.audioDiagnostics")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn perf_jvm_flags_omit_when_off_unknown_or_config_mode() {
+        let tmp = std::env::temp_dir().join(format!("raja-perf-omit-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Off / false omits all three flags
+        let mut inst = sample_instance(&tmp, "", vec![]);
+        let off_args = build_java_args(&inst, &tmp, "beatoraja.jar", "play", None);
+        assert!(!off_args.iter().any(|a| a.starts_with("-Dbeatoraja.wasapiMode")));
+        assert!(!off_args.iter().any(|a| a.starts_with("-Dbeatoraja.windowsRawKeyboard")));
+        assert!(!off_args.iter().any(|a| a.starts_with("-Dbeatoraja.audioDiagnostics")));
+
+        // Unknown wasapi_mode also omits -Dbeatoraja.wasapiMode
+        inst.wasapi_mode = "bogus-mode".to_string();
+        let bogus_args = build_java_args(&inst, &tmp, "beatoraja.jar", "play", None);
+        assert!(!bogus_args.iter().any(|a| a.starts_with("-Dbeatoraja.wasapiMode")));
+
+        // Config mode omits all three even when enabled
+        inst.wasapi_mode = "exclusive".to_string();
+        inst.windows_raw_keyboard = true;
+        inst.audio_diagnostics = true;
+        let cfg_args = build_java_args(&inst, &tmp, "beatoraja.jar", "config", None);
+        assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.wasapiMode")));
+        assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.windowsRawKeyboard")));
+        assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.audioDiagnostics")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn perf_jvm_flags_respect_explicit_user_and_mod_overrides_without_duplicates() {
+        let tmp = std::env::temp_dir().join(format!("raja-perf-ovr-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("mod")).unwrap();
+        fs::write(tmp.join("mod").join("agent.jar"), b"dummy").unwrap();
+
+        let mod_cfg = ModAgentConfig {
+            id: "auto:mod/agent.jar".to_string(),
+            name: "agent".to_string(),
+            jar_path: "mod/agent.jar".to_string(),
+            enabled: true,
+            agent_args: String::new(),
+            extra_classpath: vec![],
+            extra_jvm_args: vec![
+                "-Dbeatoraja.windowsRawKeyboard=false".to_string(),
+                "-Dbeatoraja.audioDiagnostics=false".to_string(),
+            ],
+            pre_launch_cmd: String::new(),
+            kill_companion_on_exit: true,
+            premain_class: Some("example.Agent".to_string()),
+            version: None,
+            description: String::new(),
+            auto_discovered: true,
+        };
+
+        let mut inst = sample_instance(
+            &tmp,
+            "-XX:+UseG1GC -Dbeatoraja.wasapiMode=shared-lowlatency",
+            vec![mod_cfg],
+        );
+        inst.wasapi_mode = "exclusive".to_string();
+        inst.windows_raw_keyboard = true;
+        inst.audio_diagnostics = true;
+
+        let args = build_java_args(&inst, &tmp, "beatoraja.jar", "play", None);
+
+        let wasapi_flags: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("-Dbeatoraja.wasapiMode="))
+            .collect();
+        assert_eq!(wasapi_flags, vec!["-Dbeatoraja.wasapiMode=shared-lowlatency"]);
+
+        let raw_kb_flags: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("-Dbeatoraja.windowsRawKeyboard="))
+            .collect();
+        assert_eq!(raw_kb_flags, vec!["-Dbeatoraja.windowsRawKeyboard=false"]);
+
+        let diag_flags: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("-Dbeatoraja.audioDiagnostics="))
+            .collect();
+        assert_eq!(diag_flags, vec!["-Dbeatoraja.audioDiagnostics=false"]);
+
+        // Also ensure jvm_extra_args setting -Dbeatoraja.wasapiMode=off is preserved without duplication
+        inst.jvm_extra_args = "-Dbeatoraja.wasapiMode=off".to_string();
+        let args_off_ovr = build_java_args(&inst, &tmp, "beatoraja.jar", "play", None);
+        let wasapi_off_flags: Vec<&String> = args_off_ovr
+            .iter()
+            .filter(|a| a.starts_with("-Dbeatoraja.wasapiMode="))
+            .collect();
+        assert_eq!(wasapi_off_flags, vec!["-Dbeatoraja.wasapiMode=off"]);
+
+        // Bare -D<key> (without '=') in jvm_extra_args also suppresses duplicate injection
+        inst.mods.clear();
+        inst.jvm_extra_args = "-Dbeatoraja.windowsRawKeyboard -Dbeatoraja.audioDiagnostics.intervalMillis=5000".to_string();
+        let args_bare = build_java_args(&inst, &tmp, "beatoraja.jar", "play", None);
+        assert!(args_bare.contains(&"-Dbeatoraja.windowsRawKeyboard".to_string()));
+        assert!(!args_bare.contains(&"-Dbeatoraja.windowsRawKeyboard=true".to_string()));
+        // Distinct prefix .intervalMillis=5000 must NOT suppress -Dbeatoraja.audioDiagnostics=true
+        assert!(args_bare.contains(&"-Dbeatoraja.audioDiagnostics.intervalMillis=5000".to_string()));
+        assert!(args_bare.contains(&"-Dbeatoraja.audioDiagnostics=true".to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn perf_jvm_flags_shared_across_gui_preview_and_cli_modes() {
+        let tmp = std::env::temp_dir().join(format!("raja-perf-cli-gui-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut inst = sample_instance(&tmp, "-XX:+UseG1GC", vec![]);
+        inst.wasapi_mode = "shared-lowlatency".to_string();
+        inst.windows_raw_keyboard = true;
+        inst.audio_diagnostics = true;
+        inst.runtime_mode = "system".to_string();
+
+        // CLI plan -> build_java_args (autoplay vs config)
+        let cli_play = crate::cli::parse_cli_launch_args(vec![
+            "RajaLauncher.exe".to_string(),
+            "-a".to_string(),
+            "song.bms".to_string(),
+        ])
+        .unwrap();
+        let cli_args = build_java_args(&inst, &tmp, "beatoraja.jar", &cli_play.mode, cli_play.bms_file.as_deref());
+        let gui_args = build_java_args(&inst, &tmp, "beatoraja.jar", "autoplay", Some("song.bms"));
+        assert_eq!(cli_args, gui_args);
+        assert!(cli_args.contains(&"-Dbeatoraja.wasapiMode=shared-lowlatency".to_string()));
+        assert!(cli_args.contains(&"-Dbeatoraja.windowsRawKeyboard=true".to_string()));
+        assert!(cli_args.contains(&"-Dbeatoraja.audioDiagnostics=true".to_string()));
+
+        let cli_cfg = crate::cli::parse_cli_launch_args(vec![
+            "RajaLauncher.exe".to_string(),
+            "--config".to_string(),
+        ])
+        .unwrap();
+        let cfg_args = build_java_args(&inst, &tmp, "beatoraja.jar", &cli_cfg.mode, cli_cfg.bms_file.as_deref());
+        assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.wasapiMode")));
+        assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.windowsRawKeyboard")));
+        assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.audioDiagnostics")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_core_and_helper_classpath_includes_lib_siblings_and_deduplicates() {
+        let tmp = std::env::temp_dir().join(format!("raja-helper-cp-lib-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        let helpers_jar = tmp.join("probe").join("raja-helpers-v6.jar");
+        fs::create_dir_all(helpers_jar.parent().unwrap()).unwrap();
+        write_synthetic_jar(&helpers_jar, &[("SkinInspector.class", b"stub")]);
+
+        let core_jar = tmp.join("lib").join("beatoraja-0.9.0.jar");
+        let gdx_jar = tmp.join("lib").join("gdx-1.14.2.jar");
+        write_synthetic_jar(&core_jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+        write_synthetic_jar(&gdx_jar, &[("com/badlogic/gdx/utils/ObjectMap.class", b"stub")]);
+
+        let sep = classpath_separator();
+        let cp_from_rel = build_core_and_helper_classpath(
+            &tmp,
+            Path::new("lib/beatoraja-0.9.0.jar"),
+            &helpers_jar,
+        );
+        let cp_from_abs = build_core_and_helper_classpath(&tmp, &core_jar, &helpers_jar);
+        assert_eq!(cp_from_rel, cp_from_abs);
+
+        let parts: Vec<&str> = cp_from_rel.split(sep).collect();
+        assert_eq!(parts.len(), 3, "expected 3 unique entries, got: {:?}", parts);
+        assert_eq!(PathBuf::from(parts[0]), helpers_jar);
+        assert_eq!(PathBuf::from(parts[1]), core_jar);
+        assert_eq!(PathBuf::from(parts[2]), gdx_jar);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_core_and_helper_classpath_fat_root_jar_only_adds_helper_and_core() {
+        let tmp = std::env::temp_dir().join(format!("raja-helper-cp-fat-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        let helpers_jar = tmp.join("probe").join("raja-helpers-v6.jar");
+        fs::create_dir_all(helpers_jar.parent().unwrap()).unwrap();
+        write_synthetic_jar(&helpers_jar, &[("SkinInspector.class", b"stub")]);
+
+        let fat_jar = tmp.join("beatoraja.jar");
+        let unrelated_lib_jar = tmp.join("lib").join("gdx-1.14.2.jar");
+        write_synthetic_jar(&fat_jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+        write_synthetic_jar(&unrelated_lib_jar, &[("com/badlogic/gdx/utils/ObjectMap.class", b"stub")]);
+
+        let sep = classpath_separator();
+        let cp = build_core_and_helper_classpath(&tmp, Path::new("beatoraja.jar"), &helpers_jar);
+        let parts: Vec<&str> = cp.split(sep).collect();
+        assert_eq!(parts.len(), 2, "expected only helpers + fat core jar, got: {:?}", parts);
+        assert_eq!(PathBuf::from(parts[0]), helpers_jar);
+        assert_eq!(PathBuf::from(parts[1]), fat_jar);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_lib_dir_jars_ignores_fat_jar_under_outer_lib_folder_but_matches_game_lib() {
+        let tmp = std::env::temp_dir().join(format!("raja-outer-lib-{}", uuid::Uuid::new_v4()));
+        // Case 1: game_dir is inside an outer folder named `lib` (`...\lib\Game`)
+        let game_in_outer_lib = tmp.join("lib").join("Game");
+        fs::create_dir_all(game_in_outer_lib.join("lib")).unwrap();
+        let helpers_jar = tmp.join("probe").join("raja-helpers-v6.jar");
+        fs::create_dir_all(helpers_jar.parent().unwrap()).unwrap();
+        write_synthetic_jar(&helpers_jar, &[("SkinInspector.class", b"stub")]);
+
+        let root_fat_jar = game_in_outer_lib.join("beatoraja.jar");
+        let sibling_lib_jar = game_in_outer_lib.join("lib").join("gdx-1.14.2.jar");
+        let gradle_core_jar = game_in_outer_lib.join("lib").join("beatoraja-0.9.0.jar");
+        write_synthetic_jar(&root_fat_jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+        write_synthetic_jar(&sibling_lib_jar, &[("com/badlogic/gdx/utils/ObjectMap.class", b"stub")]);
+        write_synthetic_jar(&gradle_core_jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+
+        let sep = classpath_separator();
+        let cp_fat = build_core_and_helper_classpath(&game_in_outer_lib, &root_fat_jar, &helpers_jar);
+        let parts_fat: Vec<&str> = cp_fat.split(sep).collect();
+        assert_eq!(
+            parts_fat.len(),
+            2,
+            "root fat JAR under ...\\lib\\Game\\beatoraja.jar must NOT collect lib/*.jar: {:?}",
+            parts_fat
+        );
+
+        // Case 2: game_dir itself is named `lib` (`...\lib\beatoraja.jar` + `...\lib\lib\gdx-1.14.2.jar`)
+        let game_named_lib = tmp.join("lib");
+        fs::create_dir_all(game_named_lib.join("lib")).unwrap();
+        let fat_in_lib_named_game = game_named_lib.join("beatoraja.jar");
+        write_synthetic_jar(&fat_in_lib_named_game, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+        let fake_lib_jar = game_named_lib.join("lib").join("other.jar");
+        write_synthetic_jar(&fake_lib_jar, &[("com/example/Other.class", b"stub")]);
+        let cp_named_lib =
+            build_core_and_helper_classpath(&game_named_lib, &fat_in_lib_named_game, &helpers_jar);
+        let parts_named_lib: Vec<&str> = cp_named_lib.split(sep).collect();
+        assert_eq!(
+            parts_named_lib.len(),
+            2,
+            "root fat JAR in folder named `lib` must NOT trigger lib/*.jar collection: {:?}",
+            parts_named_lib
+        );
+
+        // Case 3: actual <game_dir>/lib/beatoraja-0.9.0.jar DOES collect <game_dir>/lib/*.jar
+        let cp_gradle =
+            build_core_and_helper_classpath(&game_in_outer_lib, &gradle_core_jar, &helpers_jar);
+        let parts_gradle: Vec<&str> = cp_gradle.split(sep).collect();
+        assert_eq!(
+            parts_gradle.len(),
+            3,
+            "expected helpers + core + sibling lib jar: {:?}",
+            parts_gradle
+        );
+        assert_eq!(PathBuf::from(parts_gradle[0]), helpers_jar);
+        assert_eq!(PathBuf::from(parts_gradle[1]), gradle_core_jar);
+        assert_eq!(PathBuf::from(parts_gradle[2]), sibling_lib_jar);
 
         let _ = fs::remove_dir_all(&tmp);
     }

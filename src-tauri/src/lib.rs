@@ -1,5 +1,6 @@
 mod audio;
 mod classfile;
+mod cli;
 mod config;
 mod crypto;
 mod everything;
@@ -774,6 +775,10 @@ fn plugin_set_mod_enabled(
     Ok(guard.clone())
 }
 
+pub fn try_run_cli_launch() -> Option<i32> {
+    cli::try_run_cli_launch()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let initial_data = storage::load_launcher_data();
@@ -809,6 +814,9 @@ pub fn run() {
             read_player_config_cmd,
             save_player_config_cmd,
             save_ir_accounts_cmd,
+            config::switch_active_player_cmd,
+            config::create_player_profile_cmd,
+            config::rename_player_display_name_cmd,
             list_audio_devices_cmd,
             get_command_preview,
             launch_game_cmd,

@@ -10,9 +10,12 @@
 param(
     [string]$RuntimeSource = "",
     [string]$EverythingSource = "",
+    [string]$ExeName = "RajaLauncher.exe",
     [switch]$DownloadEverything,
     [switch]$UseJlink,
-    [switch]$PortableFlag
+    [switch]$PortableFlag,
+    [switch]$SkipRuntime,
+    [switch]$SkipEverything
 )
 
 $ErrorActionPreference = "Stop"
@@ -54,18 +57,21 @@ if (-not (Test-Path $OutDir)) {
 if (-not $ReuseExistingRuntime -and (Test-Path $RuntimeDest)) {
     Remove-Item -Recurse -Force $RuntimeDest
 }
-foreach ($stale in @("RajaLauncher.exe", "portable.flag", "launcher_data.json")) {
+foreach ($stale in @("RajaLauncher.exe", $ExeName, "portable.flag", "launcher_data.json")) {
     $sp = Join-Path $OutDir $stale
     if (Test-Path $sp) { Remove-Item -Force $sp }
 }
-Copy-Item $ExeSrc (Join-Path $OutDir "RajaLauncher.exe")
+Copy-Item $ExeSrc (Join-Path $OutDir $ExeName)
 
 if ($PortableFlag) {
     Set-Content -Path (Join-Path $OutDir "portable.flag") -Value "portable"
 }
 
 Write-Host "=== [3/4] Bundling Java Runtime (runtime/) ===" -ForegroundColor Cyan
-if ($ReuseExistingRuntime) {
+if ($SkipRuntime) {
+    if (Test-Path $RuntimeDest) { Remove-Item -Recurse -Force $RuntimeDest }
+    Write-Host "[SKIP] -SkipRuntime specified (standalone drop-in executable mode)." -ForegroundColor Yellow
+} elseif ($ReuseExistingRuntime) {
     Write-Host "[OK] Preserved existing runtime at $RuntimeDest" -ForegroundColor Green
 } elseif ($RuntimeSource -and (Test-Path $RuntimeSource)) {
     $JlinkExe = Join-Path $RuntimeSource "bin\jlink.exe"
@@ -111,6 +117,10 @@ if (Test-Path $ReleaseFile) {
 
 Write-Host "=== [4/4] Bundling Headless Everything (runtime/everything/) ===" -ForegroundColor Cyan
 $EvDestDir = Join-Path $RuntimeDest "everything"
+if ($SkipEverything) {
+    if (Test-Path $EvDestDir) { Remove-Item -Recurse -Force $EvDestDir }
+    Write-Host "[SKIP] -SkipEverything specified (ultra-compact integration mode)." -ForegroundColor Yellow
+} else {
 New-Item -ItemType Directory -Path $EvDestDir -Force | Out-Null
 
 if (-not $EverythingSource -and -not (Test-Path (Join-Path $EvDestDir "Everything.exe"))) {
@@ -155,6 +165,7 @@ if ($EverythingSource -and (Test-Path $EverythingSource)) {
 Get-ChildItem -Path $EvDestDir -File -ErrorAction SilentlyContinue |
     Where-Object { $_.Extension -match '^\.(db|ini|log|csv|tmp)$' } |
     Remove-Item -Force
+}
 
 Write-Host ""
 Write-Host "Build complete! Output folder: $OutDir" -ForegroundColor Green

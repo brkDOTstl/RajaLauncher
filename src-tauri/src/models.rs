@@ -21,6 +21,10 @@ impl Default for LauncherData {
     }
 }
 
+fn default_wasapi_mode() -> String {
+    "off".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameInstance {
@@ -34,6 +38,12 @@ pub struct GameInstance {
     pub jvm_extra_args: String,
     pub process_priority: String,          // "normal" | "above_normal" | "high"
     pub protect_config: bool,
+    #[serde(default = "default_wasapi_mode")]
+    pub wasapi_mode: String,               // "off" | "shared-lowlatency" | "exclusive"
+    #[serde(default)]
+    pub windows_raw_keyboard: bool,
+    #[serde(default)]
+    pub audio_diagnostics: bool,
     pub mods: Vec<ModAgentConfig>,
     pub enabled_ir_paths: Vec<String>,     // relative paths to IR jars, e.g. "ir/bms_ir_ed_0.0.78.jar"
     pub extra_ir_dirs: Vec<String>,        // optional extra dirs like "ir-gbattle-test"
@@ -83,6 +93,10 @@ pub struct CoreJarInfo {
     pub display_name: String,
     pub main_class: Option<String>,
     pub builtin_irs: Vec<BuiltinIrInfo>,
+    #[serde(default)]
+    pub has_desktop_launcher: bool,
+    #[serde(default)]
+    pub uses_lib_dir: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,6 +558,127 @@ pub struct SkinSlotConfig {
     pub slot_index: usize,
     pub path: String,
     pub properties: SkinPropertyValues,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_launcher_data_deserializes_with_perf_defaults() {
+        let legacy_json = r#"{
+            "language": "en",
+            "activeInstanceId": "inst-legacy",
+            "instances": [
+                {
+                    "id": "inst-legacy",
+                    "name": "beatoraja",
+                    "gameDir": "D:\\Games\\beatoraja",
+                    "selectedCoreJar": "beatoraja.jar",
+                    "runtimeMode": "bundled",
+                    "customJavaPath": null,
+                    "jvmMaxMemMb": 2048,
+                    "jvmExtraArgs": "-XX:+UseG1GC",
+                    "processPriority": "above_normal",
+                    "protectConfig": true,
+                    "mods": [],
+                    "enabledIrPaths": [],
+                    "extraIrDirs": [],
+                    "presets": [],
+                    "activePresetId": null
+                }
+            ],
+            "globalCustomJavaPath": null
+        }"#;
+
+        let data: LauncherData = serde_json::from_str(legacy_json).expect("legacy JSON should deserialize");
+        assert_eq!(data.instances.len(), 1);
+        let inst = &data.instances[0];
+        assert_eq!(inst.wasapi_mode, "off");
+        assert!(!inst.windows_raw_keyboard);
+        assert!(!inst.audio_diagnostics);
+    }
+
+    #[test]
+    fn game_instance_roundtrips_perf_fields_in_camel_case() {
+        let legacy_json = r#"{
+            "id": "inst-1",
+            "name": "perf",
+            "gameDir": "D:\\Games\\beatoraja-perf",
+            "selectedCoreJar": "lib/beatoraja-0.9.0.jar",
+            "runtimeMode": "bundled",
+            "customJavaPath": null,
+            "jvmMaxMemMb": 2048,
+            "jvmExtraArgs": "",
+            "processPriority": "normal",
+            "protectConfig": true,
+            "wasapiMode": "shared-lowlatency",
+            "windowsRawKeyboard": true,
+            "audioDiagnostics": true,
+            "mods": [],
+            "enabledIrPaths": [],
+            "extraIrDirs": [],
+            "presets": [],
+            "activePresetId": null
+        }"#;
+
+        let inst: GameInstance = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(inst.wasapi_mode, "shared-lowlatency");
+        assert!(inst.windows_raw_keyboard);
+        assert!(inst.audio_diagnostics);
+
+        let serialized = serde_json::to_value(&inst).unwrap();
+        assert_eq!(serialized["wasapiMode"], "shared-lowlatency");
+        assert_eq!(serialized["windowsRawKeyboard"], true);
+        assert_eq!(serialized["audioDiagnostics"], true);
+    }
+
+    #[test]
+    fn launcher_data_roundtrip_isolates_perf_settings_per_instance() {
+        let mut inst_b = serde_json::from_str::<GameInstance>(
+            r#"{
+                "id": "inst-b",
+                "name": "Stock",
+                "gameDir": "D:\\Games\\stock",
+                "selectedCoreJar": "beatoraja.jar",
+                "runtimeMode": "bundled",
+                "customJavaPath": null,
+                "jvmMaxMemMb": 2048,
+                "jvmExtraArgs": "",
+                "processPriority": "normal",
+                "protectConfig": true,
+                "mods": [],
+                "enabledIrPaths": [],
+                "extraIrDirs": [],
+                "presets": [],
+                "activePresetId": null
+            }"#,
+        )
+        .unwrap();
+        let mut inst_a = inst_b.clone();
+        inst_a.id = "inst-a".to_string();
+        inst_a.name = "Perf".to_string();
+        inst_a.wasapi_mode = "exclusive".to_string();
+        inst_a.windows_raw_keyboard = true;
+        inst_a.audio_diagnostics = true;
+        inst_b.wasapi_mode = "off".to_string();
+
+        let data = LauncherData {
+            language: Some("zh".to_string()),
+            active_instance_id: Some("inst-a".to_string()),
+            instances: vec![inst_a, inst_b],
+            global_custom_java_path: None,
+        };
+
+        let raw = serde_json::to_string_pretty(&data).unwrap();
+        let reloaded: LauncherData = serde_json::from_str(&raw).unwrap();
+        assert_eq!(reloaded.instances[0].wasapi_mode, "exclusive");
+        assert!(reloaded.instances[0].windows_raw_keyboard);
+        assert!(reloaded.instances[0].audio_diagnostics);
+        assert_eq!(reloaded.instances[1].wasapi_mode, "off");
+        assert!(!reloaded.instances[1].windows_raw_keyboard);
+        assert!(!reloaded.instances[1].audio_diagnostics);
+    }
 }
 
 

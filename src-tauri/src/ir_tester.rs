@@ -22,22 +22,33 @@ pub fn test_ir_login(
 ) -> Result<IrLoginTestResult, String> {
     let helpers_jar = crate::java_helpers::ensure_helpers_jar()?;
 
-    let mut cp_parts = Vec::new();
-    let core_full = game_dir.join(core_jar_rel);
-    cp_parts.push(core_full.to_string_lossy().to_string());
-    cp_parts.push(helpers_jar.to_string_lossy().to_string());
+    let mut classpath = crate::launcher::build_core_and_helper_classpath(
+        game_dir,
+        Path::new(core_jar_rel),
+        &helpers_jar,
+    );
     if let Some(ir_rel) = ir_jar_rel {
         if !ir_rel.is_empty() {
-            let p = Path::new(ir_rel);
-            let ir_full = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                game_dir.join(p)
-            };
-            cp_parts.push(ir_full.to_string_lossy().to_string());
+            let ir_entry = crate::launcher::resolve_cp_path(game_dir, Path::new(ir_rel))
+                .to_string_lossy()
+                .to_string();
+            let sep = crate::launcher::classpath_separator();
+            let already_present = classpath.split(sep).any(|e| {
+                #[cfg(windows)]
+                {
+                    e.eq_ignore_ascii_case(&ir_entry)
+                }
+                #[cfg(not(windows))]
+                {
+                    e == ir_entry
+                }
+            });
+            if !already_present {
+                classpath.push_str(sep);
+                classpath.push_str(&ir_entry);
+            }
         }
     }
-    let classpath = cp_parts.join(";");
 
     let mut cmd = Command::new(java_exe);
     cmd.current_dir(game_dir)

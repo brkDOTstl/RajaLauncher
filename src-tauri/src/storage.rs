@@ -5,18 +5,37 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// Returns true if `dir` looks like a beatoraja game root (classic root JAR, Gradle `lib/beatoraja*.jar`, or `config_sys.json`).
+pub fn is_embedded_game_dir(dir: &Path) -> bool {
+    if dir.join("beatoraja.jar").is_file() || dir.join("config_sys.json").is_file() {
+        return true;
+    }
+    let lib_dir = dir.join("lib");
+    if lib_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&lib_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let lower = entry.file_name().to_string_lossy().to_lowercase();
+                    if lower.starts_with("beatoraja") && lower.ends_with(".jar") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Determines where `launcher_data.json` is stored:
-/// 1. Portable mode: if exe dir contains `portable.flag`, `launcher_data.json`, `beatoraja.jar`, or `config_sys.json`, store alongside exe.
+/// 1. Portable mode: if exe dir contains `portable.flag`, `launcher_data.json`, or embedded beatoraja game files, store alongside exe.
 /// 2. Otherwise store in `%APPDATA%\RajaLauncher\launcher_data.json` (or fallback to exe dir).
 pub fn data_file_path() -> PathBuf {
     let exe_d = exe_dir();
-    let portable_markers = [
-        exe_d.join("portable.flag"),
-        exe_d.join("launcher_data.json"),
-        exe_d.join("beatoraja.jar"),
-        exe_d.join("config_sys.json"),
-    ];
-    if portable_markers.iter().any(|p| p.exists()) {
+    if exe_d.join("portable.flag").exists()
+        || exe_d.join("launcher_data.json").exists()
+        || is_embedded_game_dir(&exe_d)
+    {
         return exe_d.join("launcher_data.json");
     }
 
@@ -41,7 +60,7 @@ pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> 
             .unwrap_or_else(|| "beatoraja".to_string())
     });
 
-    // Prefer latest Endless Dream, else LR2oraja, else beatoraja.jar
+    // Prefer latest Endless Dream, else LR2oraja, else beatoraja.jar / lib/beatoraja*.jar
     let selected_core_jar = scan
         .core_jars
         .iter()
@@ -79,6 +98,9 @@ pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> 
         jvm_extra_args: "-XX:+UseG1GC".to_string(),
         process_priority: "above_normal".to_string(),
         protect_config: true,
+        wasapi_mode: "off".to_string(),
+        windows_raw_keyboard: false,
+        audio_diagnostics: false,
         mods: scan.discovered_mods,
         enabled_ir_paths,
         extra_ir_dirs: Vec::new(),
@@ -87,7 +109,57 @@ pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> 
     }
 }
 
-/// Loads `LauncherData` from disk; if empty and portable game dir is detected next to exe, auto-adds it.
+/// Reconciles `LauncherData` when the executable sits inside a relocatable/embedded game directory:
+/// - Creates a default embedded instance if `instances` is empty
+/// - Rebinds the active (or first) stale instance whose saved `game_dir` moved/no longer exists on disk
+pub fn reconcile_embedded_instance(data: &mut LauncherData, exe_d: &Path) -> bool {
+    if !is_embedded_game_dir(exe_d) {
+        return false;
+    }
+
+    if data.instances.is_empty() {
+        let inst = build_instance_from_dir(exe_d, None);
+        data.active_instance_id = Some(inst.id.clone());
+        data.instances.push(inst);
+        return true;
+    }
+
+    let exe_str = exe_d.to_string_lossy().to_string();
+    let already_bound = data
+        .instances
+        .iter()
+        .any(|i| i.game_dir.eq_ignore_ascii_case(&exe_str));
+    if already_bound {
+        return false;
+    }
+
+    let target_idx = data
+        .active_instance_id
+        .as_ref()
+        .and_then(|aid| data.instances.iter().position(|i| &i.id == aid))
+        .unwrap_or(0);
+
+    let needs_rebind = !Path::new(&data.instances[target_idx].game_dir).is_dir();
+    if !needs_rebind {
+        return false;
+    }
+
+    let fresh = build_instance_from_dir(exe_d, None);
+    let inst = &mut data.instances[target_idx];
+    inst.game_dir = exe_str;
+    let old_core_exists = inst
+        .selected_core_jar
+        .as_deref()
+        .map(|rel| exe_d.join(rel).is_file())
+        .unwrap_or(false);
+    if !old_core_exists {
+        inst.selected_core_jar = fresh.selected_core_jar;
+    }
+    data.active_instance_id = Some(inst.id.clone());
+    true
+}
+
+/// Loads `LauncherData` from disk; if empty or moved in an embedded game dir, auto-discovers/rebinds it.
 pub fn load_launcher_data() -> LauncherData {
     let path = data_file_path();
     let mut data = if let Ok(raw) = fs::read_to_string(&path) {
@@ -96,15 +168,9 @@ pub fn load_launcher_data() -> LauncherData {
         LauncherData::default()
     };
 
-    // Portable auto-discovery: if exe is placed inside a beatoraja folder and instances is empty
-    if data.instances.is_empty() {
-        let exe_d = exe_dir();
-        if exe_d.join("beatoraja.jar").is_file() || exe_d.join("config_sys.json").is_file() {
-            let inst = build_instance_from_dir(&exe_d, None);
-            data.active_instance_id = Some(inst.id.clone());
-            data.instances.push(inst);
-            let _ = save_launcher_data(&data);
-        }
+    let exe_d = exe_dir();
+    if reconcile_embedded_instance(&mut data, &exe_d) {
+        let _ = save_launcher_data(&data);
     }
 
     data
@@ -182,6 +248,9 @@ mod tests {
             jvm_extra_args: String::new(),
             process_priority: "normal".to_string(),
             protect_config: true,
+            wasapi_mode: "off".to_string(),
+            windows_raw_keyboard: false,
+            audio_diagnostics: false,
             mods: vec![
                 ModAgentConfig {
                     id: "auto:mod/deleted.jar".to_string(),
@@ -265,6 +334,9 @@ mod tests {
             jvm_extra_args: String::new(),
             process_priority: "normal".to_string(),
             protect_config: true,
+            wasapi_mode: "off".to_string(),
+            windows_raw_keyboard: false,
+            audio_diagnostics: false,
             mods: vec![ModAgentConfig {
                 id: "auto:mod/alpha/alpha-agent.jar".to_string(),
                 name: "alpha-agent".to_string(),
@@ -307,5 +379,62 @@ mod tests {
             .unwrap();
         assert!(!beta.enabled);
         assert_eq!(beta.premain_class.as_deref(), Some("demo.beta.AgentMain"));
+    }
+
+    #[test]
+    fn embedded_detection_and_relocation_rebind_work_for_root_and_lib_layouts() {
+        let tmp = std::env::temp_dir().join(format!("raja-reloc-{}", Uuid::new_v4()));
+        let moved_dir = tmp.join("beatoraja-perf-dist");
+        fs::create_dir_all(moved_dir.join("lib")).unwrap();
+        let jar = moved_dir.join("lib").join("beatoraja-0.9.0.jar");
+        let file = fs::File::create(&jar).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("bms/player/beatoraja/MainLoader.class", opts)
+            .unwrap();
+        zip.start_file("bms/player/beatoraja/DesktopLauncher.class", opts)
+            .unwrap();
+        zip.finish().unwrap();
+
+        assert!(is_embedded_game_dir(&moved_dir));
+        let fresh = build_instance_from_dir(&moved_dir, None);
+        assert_eq!(fresh.jvm_extra_args, "-XX:+UseG1GC");
+
+        let missing_old = tmp.join("old-missing-dir").to_string_lossy().to_string();
+        let mut data = LauncherData {
+            language: None,
+            active_instance_id: Some("inst-1".to_string()),
+            instances: vec![GameInstance {
+                id: "inst-1".to_string(),
+                name: "beatoraja-perf".to_string(),
+                game_dir: missing_old,
+                selected_core_jar: Some("beatoraja.jar".to_string()),
+                runtime_mode: "bundled".to_string(),
+                custom_java_path: None,
+                jvm_max_mem_mb: 2048,
+                jvm_extra_args: "-XX:+UseG1GC".to_string(),
+                process_priority: "above_normal".to_string(),
+                protect_config: true,
+                wasapi_mode: "off".to_string(),
+                windows_raw_keyboard: false,
+                audio_diagnostics: false,
+                mods: vec![],
+                enabled_ir_paths: vec![],
+                extra_ir_dirs: vec![],
+                presets: vec![],
+                active_preset_id: None,
+            }],
+            global_custom_java_path: None,
+        };
+
+        let changed = reconcile_embedded_instance(&mut data, &moved_dir);
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert!(changed);
+        assert_eq!(data.instances[0].game_dir, moved_dir.to_string_lossy());
+        assert_eq!(
+            data.instances[0].selected_core_jar.as_deref(),
+            Some("lib/beatoraja-0.9.0.jar")
+        );
     }
 }

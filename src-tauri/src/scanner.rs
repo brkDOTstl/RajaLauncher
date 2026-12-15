@@ -49,6 +49,20 @@ pub fn read_jar_manifest(path: &Path) -> Option<HashMap<String, String>> {
     Some(map)
 }
 
+/// Returns true if the core JAR contains `bms/player/beatoraja/DesktopLauncher.class` (beatoraja 0.9.0+ / beatoraja-perf).
+pub fn jar_has_desktop_launcher(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let present = archive
+        .by_name("bms/player/beatoraja/DesktopLauncher.class")
+        .is_ok();
+    present
+}
+
 /// Checks if a JAR contains `bms/player/beatoraja/MainLoader.class` and extracts built-in IRs.
 fn inspect_core_jar(path: &Path, rel_path: &str) -> Option<CoreJarInfo> {
     let meta = fs::metadata(path).ok()?;
@@ -61,6 +75,11 @@ fn inspect_core_jar(path: &Path, rel_path: &str) -> Option<CoreJarInfo> {
     if !has_main_loader {
         return None;
     }
+    let has_desktop_launcher = archive
+        .by_name("bms/player/beatoraja/DesktopLauncher.class")
+        .is_ok();
+    let rel_norm = rel_path.replace('\\', "/");
+    let uses_lib_dir = rel_norm.starts_with("lib/");
 
     let manifest = read_jar_manifest(path).unwrap_or_default();
     let main_class = manifest.get("Main-Class").cloned();
@@ -126,13 +145,15 @@ fn inspect_core_jar(path: &Path, rel_path: &str) -> Option<CoreJarInfo> {
 
     Some(CoreJarInfo {
         file_name,
-        rel_path: rel_path.replace('\\', "/"),
+        rel_path: rel_norm,
         size_bytes: meta.len(),
         modified_at,
         variant,
         display_name,
         main_class,
         builtin_irs,
+        has_desktop_launcher,
+        uses_lib_dir,
     })
 }
 
@@ -239,6 +260,7 @@ pub fn discover_mod_agents(game_dir: &Path) -> Vec<ModAgentConfig> {
         "practice",
         "random",
         "ir",
+        "lib",
         "_old_bmsir_jars",
         "000_backupskin",
     ]
@@ -363,9 +385,11 @@ pub fn discover_mod_agents(game_dir: &Path) -> Vec<ModAgentConfig> {
     agents
 }
 
-/// Scans `player/*` subdirectories for player profiles.
+/// Scans `<player_root>/*` subdirectories for player profiles.
 pub fn discover_players(game_dir: &Path) -> Vec<PlayerProfileSummary> {
-    let player_dir = game_dir.join("player");
+    let Ok(player_dir) = crate::config::resolve_player_root(game_dir) else {
+        return Vec::new();
+    };
     let Ok(entries) = fs::read_dir(&player_dir) else {
         return Vec::new();
     };
@@ -380,6 +404,9 @@ pub fn discover_players(game_dir: &Path) -> Vec<PlayerProfileSummary> {
             continue;
         }
         let id = entry.file_name().to_string_lossy().to_string();
+        if crate::config::validate_player_id(&id).is_err() {
+            continue;
+        }
         let mut display_name = id.clone();
         if let Ok(raw) = fs::read_to_string(&cfg) {
             if let Ok(val) = json5::from_str::<serde_json::Value>(&raw) {
@@ -528,6 +555,25 @@ pub fn scan_game_directory(
                 if let Some(ext) = p.extension() {
                     if ext.eq_ignore_ascii_case("jar") {
                         let rel = entry.file_name().to_string_lossy().to_string();
+                        if let Some(info) = inspect_core_jar(&p, &rel) {
+                            core_jars.push(info);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 1b. Scan Gradle installDist / distZip `lib/beatoraja*.jar`
+    let lib_dir = game_dir.join("lib");
+    if lib_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&lib_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    let lower = fname.to_lowercase();
+                    if lower.starts_with("beatoraja") && lower.ends_with(".jar") {
+                        let rel = format!("lib/{}", fname);
                         if let Some(info) = inspect_core_jar(&p, &rel) {
                             core_jars.push(info);
                         }

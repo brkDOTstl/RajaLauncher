@@ -220,12 +220,11 @@ fn run_native_songdb_updater(
 
     let song_db = game_dir.join("songdata.db");
     let song_info = game_dir.join("songinfo.db");
-    let core_full = game_dir.join(core_jar_rel);
     let total_folders = target_folders.map(|f| f.len()).unwrap_or(1);
-    let cp = format!(
-        "{};{}",
-        core_full.to_string_lossy(),
-        helpers_jar.to_string_lossy()
+    let cp = crate::launcher::build_core_and_helper_classpath(
+        game_dir,
+        Path::new(core_jar_rel),
+        &helpers_jar,
     );
 
     let mut cmd = Command::new(java_exe);

@@ -92,12 +92,25 @@ pub fn discover_runtimes(
 ) -> Vec<JavaRuntimeInfo> {
     let mut list = Vec::new();
 
-    // 1. Bundled ./runtime next to launcher exe
-    let bundled = exe_dir().join("runtime");
+    // 1. Bundled ./runtime next to launcher exe (or <game>/runtime if distinct)
+    let exe_runtime = exe_dir().join("runtime");
+    let bundled = if exe_runtime.join("bin").join("java.exe").is_file() {
+        exe_runtime.clone()
+    } else if game_dir.join("runtime").join("bin").join("java.exe").is_file() {
+        game_dir.join("runtime")
+    } else {
+        exe_runtime.clone()
+    };
     list.push(inspect_java_home("bundled", &bundled));
 
-    // 2. Game directory ./jre
-    let game_jre = game_dir.join("jre");
+    // 2. Game directory ./jre (fallback to ./runtime if ./jre absent and ./runtime wasn't picked as bundled)
+    let game_jre = if game_dir.join("jre").join("bin").join("java.exe").is_file() {
+        game_dir.join("jre")
+    } else if bundled != game_dir.join("runtime") && game_dir.join("runtime").join("bin").join("java.exe").is_file() {
+        game_dir.join("runtime")
+    } else {
+        game_dir.join("jre")
+    };
     list.push(inspect_java_home("game_jre", &game_jre));
 
     // 3. Custom java if configured
@@ -149,7 +162,7 @@ pub fn resolve_java_exe(
     }
 
     Err(
-        "No Java runtime found. Place a Java 21 Full (with JavaFX) JRE in ./runtime or <game>/jre, or select a custom java.exe."
+        "No Java runtime found. Place a Java 17+ or Java 21 JRE in ./runtime or <game>/jre, or select a custom java.exe."
             .to_string(),
     )
 }
