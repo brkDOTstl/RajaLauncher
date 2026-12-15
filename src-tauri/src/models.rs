@@ -25,6 +25,10 @@ fn default_wasapi_mode() -> String {
     "off".to_string()
 }
 
+fn default_gc_preset() -> String {
+    "default".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameInstance {
@@ -44,6 +48,8 @@ pub struct GameInstance {
     pub windows_raw_keyboard: bool,
     #[serde(default)]
     pub audio_diagnostics: bool,
+    #[serde(default = "default_gc_preset")]
+    pub gc_preset: String,                 // "default" | "auto-zgc" | "zgc" | "g1-lowpause"
     pub mods: Vec<ModAgentConfig>,
     pub enabled_ir_paths: Vec<String>,     // relative paths to IR jars, e.g. "ir/bms_ir_ed_0.0.78.jar"
     pub extra_ir_dirs: Vec<String>,        // optional extra dirs like "ir-gbattle-test"
@@ -140,7 +146,18 @@ pub struct JavaRuntimeInfo {
     pub version: String,
     pub implementor: String,
     pub has_javafx: bool,
+    #[serde(default)]
+    pub has_javafx_web: bool,
     pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZgcProbeResult {
+    pub supported: bool,
+    pub java_exe: String,
+    pub version: String,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

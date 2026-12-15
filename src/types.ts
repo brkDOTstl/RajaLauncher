@@ -6,6 +6,72 @@ export function normalizeWasapiMode(mode?: WasapiMode): WasapiMode {
   return mode === "shared-lowlatency" || mode === "exclusive" ? mode : "off";
 }
 
+export type GcPreset = "default" | "auto-zgc" | "zgc" | "g1-lowpause";
+
+export function normalizeGcPreset(preset?: GcPreset | string): GcPreset {
+  return preset === "auto-zgc" || preset === "zgc" || preset === "g1-lowpause"
+    ? preset
+    : "default";
+}
+
+const GC_COLLECTOR_FLAGS = new Set([
+  "-XX:+UseG1GC",
+  "-XX:-UseG1GC",
+  "-XX:+UseZGC",
+  "-XX:-UseZGC",
+  "-XX:+UseSerialGC",
+  "-XX:-UseSerialGC",
+  "-XX:+UseParallelGC",
+  "-XX:-UseParallelGC",
+  "-XX:+UseParallelOldGC",
+  "-XX:-UseParallelOldGC",
+  "-XX:+UseConcMarkSweepGC",
+  "-XX:-UseConcMarkSweepGC",
+  "-XX:+UseShenandoahGC",
+  "-XX:-UseShenandoahGC",
+  "-XX:+UseEpsilonGC",
+  "-XX:-UseEpsilonGC",
+  "-Xincgc",
+]);
+
+function tokenizeJvmArgsPreservingQuotes(raw: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      cur += ch;
+    } else if (/\s/.test(ch) && !inQuotes) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
+export function stripGcCollectorFlagsFromExtraArgs(raw: string): string {
+  return tokenizeJvmArgsPreservingQuotes(raw)
+    .filter((tok) => !GC_COLLECTOR_FLAGS.has(tok))
+    .join(" ");
+}
+
+export function applyGcPresetToExtraArgs(raw: string, nextPreset: GcPreset): string {
+  if (nextPreset === "zgc" || nextPreset === "g1-lowpause") {
+    return stripGcCollectorFlagsFromExtraArgs(raw);
+  }
+  if (nextPreset === "auto-zgc") {
+    return raw;
+  }
+  return raw.trim().length === 0 ? "-XX:+UseG1GC" : raw;
+}
+
 // Match Windows `src-tauri/src/launcher.rs` (`split_args`) quoting rules:
 // only double quotes `"` toggle quote mode, so apostrophes `'` in Windows paths
 // (e.g. `C:\O'Brien`) stay literal and are not mis-split or treated as unterminated quotes.
@@ -64,6 +130,20 @@ export function getPerfFlagOverrides(instance: GameInstance): PerfFlagOverrides 
   };
 }
 
+export function hasExplicitGcCollectorFlag(instance: GameInstance): boolean {
+  for (const mod of instance.mods) {
+    if (!mod.enabled) continue;
+    for (const arg of mod.extraJvmArgs) {
+      if (splitJvmArgTokens(arg).some((tok) => GC_COLLECTOR_FLAGS.has(tok))) {
+        return true;
+      }
+    }
+  }
+  return splitJvmArgTokens(instance.jvmExtraArgs || "").some((tok) =>
+    GC_COLLECTOR_FLAGS.has(tok)
+  );
+}
+
 export interface LauncherData {
   language: Language | null;
   activeInstanceId: string | null;
@@ -82,6 +162,7 @@ export interface GameInstance {
   jvmExtraArgs: string;
   processPriority: "normal" | "above_normal" | "high";
   protectConfig: boolean;
+  gcPreset?: GcPreset;
   wasapiMode?: WasapiMode;
   windowsRawKeyboard?: boolean;
   audioDiagnostics?: boolean;
@@ -166,6 +247,13 @@ export interface JavaRuntimeInfo {
   implementor: string;
   hasJavafx: boolean;
   exists: boolean;
+}
+
+export interface ZgcProbeResult {
+  supported: boolean;
+  javaExe: string;
+  version: string;
+  reason: string | null;
 }
 
 export interface PlayerProfileSummary {

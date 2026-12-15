@@ -27,6 +27,7 @@ import type {
   TableUpdateBatchResult,
   TableUpdateCheckResult,
   ToolboxActionResult,
+  ZgcProbeResult,
 } from "./types";
 
 export function isTauriEnv(): boolean {
@@ -50,6 +51,7 @@ let mockData: LauncherData = {
       jvmExtraArgs: "-XX:+UseG1GC",
       processPriority: "above_normal",
       protectConfig: true,
+      gcPreset: "default",
       wasapiMode: "off",
       windowsRawKeyboard: false,
       audioDiagnostics: false,
@@ -286,6 +288,25 @@ export const api = {
     invoke<ModAgentConfig>("inspect_mod_jar", { jarPath, gameDir }),
   inspectJavaPath: (path: string) =>
     invoke<JavaRuntimeInfo>("inspect_java_path", { path }),
+  probeInstanceZgcSupport: (
+    gameDir: string,
+    runtimeMode: string,
+    customJavaPath: string | null,
+    selectedCoreJar?: string | null
+  ) =>
+    isTauriEnv()
+      ? invoke<ZgcProbeResult>("probe_instance_zgc_support", {
+          gameDir,
+          runtimeMode,
+          customJavaPath,
+          selectedCoreJar: selectedCoreJar ?? null,
+        })
+      : Promise.resolve({
+          supported: true,
+          javaExe: "runtime/bin/java.exe",
+          version: "17",
+          reason: null,
+        }),
   readSysConfig: (gameDir: string): Promise<SysConfigPayload> =>
     isTauriEnv()
       ? invoke<SysConfigPayload>("read_sys_config_cmd", { gameDir })

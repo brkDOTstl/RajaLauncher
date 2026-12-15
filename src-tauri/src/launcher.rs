@@ -1,10 +1,14 @@
 use crate::classfile::{parse_download_source_meta_name, parse_http_download_source_classes};
-use crate::config::{parse_tolerant_json, restore_extended_keys, write_json_atomic};
+use crate::config::{
+    capture_disabled_ir_snapshot, parse_tolerant_json, restore_disabled_ir_accounts,
+    restore_extended_keys, write_json_atomic, DisabledIrGuardSnapshot,
+};
 use crate::models::{GameInstance, GameStateEvent, LaunchRequest, LogLineEvent};
-use crate::runtime::resolve_java_exe;
+use crate::runtime::resolve_compatible_java_exe;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -400,24 +404,40 @@ pub fn recover_stale_download_source_restore(
     restore_download_source_on_exit(game_dir, &guard).map(Some)
 }
 
-/// Builds a preview of the launch command (for UI inspection / debugging).
-pub fn build_command_preview(
+fn build_command_preview_with_probe<F>(
     instance: &GameInstance,
     mode: &str,
     bms_file: Option<&str>,
-) -> Result<String, String> {
+    zgc_probe: F,
+) -> Result<String, String>
+where
+    F: FnMut(&Path) -> bool,
+{
     let game_dir = Path::new(&instance.game_dir);
-    let rt = resolve_java_exe(
-        game_dir,
-        &instance.runtime_mode,
-        instance.custom_java_path.as_deref(),
-    )?;
     let core_jar = instance
         .selected_core_jar
         .as_deref()
         .ok_or("No core JAR selected")?;
+    let core_jar_full = resolve_path(game_dir, core_jar);
+    let target = crate::scanner::inspect_core_launch_target(&core_jar_full, mode);
+    let rt = resolve_compatible_java_exe(
+        game_dir,
+        &instance.runtime_mode,
+        instance.custom_java_path.as_deref(),
+        &target,
+    )?
+    .runtime;
 
-    let args = build_java_args(instance, game_dir, core_jar, mode, bms_file);
+    let args = build_java_args_for_runtime(
+        instance,
+        game_dir,
+        core_jar,
+        mode,
+        bms_file,
+        Path::new(&rt.java_exe),
+        &rt.version,
+        zgc_probe,
+    )?;
     let mut parts = vec![format!("\"{}\"", rt.java_exe)];
     for a in args {
         if a.contains(' ') {
@@ -427,6 +447,15 @@ pub fn build_command_preview(
         }
     }
     Ok(parts.join(" "))
+}
+
+/// Builds a preview of the launch command (for UI inspection / debugging).
+pub fn build_command_preview(
+    instance: &GameInstance,
+    mode: &str,
+    bms_file: Option<&str>,
+) -> Result<String, String> {
+    build_command_preview_with_probe(instance, mode, bms_file, crate::runtime::probe_zgc_support)
 }
 
 fn is_paired_jvm_flag(flag: &str) -> bool {
@@ -497,6 +526,92 @@ fn push_default_prop_if_absent(args: &mut Vec<String>, prop: &str) {
         }
     }
     args.push(prop.to_string());
+}
+
+fn is_gc_collector_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-XX:+UseG1GC"
+            | "-XX:-UseG1GC"
+            | "-XX:+UseZGC"
+            | "-XX:-UseZGC"
+            | "-XX:+UseSerialGC"
+            | "-XX:-UseSerialGC"
+            | "-XX:+UseParallelGC"
+            | "-XX:-UseParallelGC"
+            | "-XX:+UseParallelOldGC"
+            | "-XX:-UseParallelOldGC"
+            | "-XX:+UseConcMarkSweepGC"
+            | "-XX:-UseConcMarkSweepGC"
+            | "-XX:+UseShenandoahGC"
+            | "-XX:-UseShenandoahGC"
+            | "-XX:+UseEpsilonGC"
+            | "-XX:-UseEpsilonGC"
+            | "-Xincgc"
+    )
+}
+
+fn apply_gc_preset_flags<F>(
+    args: &mut Vec<String>,
+    instance: &GameInstance,
+    mode: &str,
+    java_exe: &Path,
+    runtime_version: &str,
+    mut zgc_probe: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(&Path) -> bool,
+{
+    if mode == "config" {
+        return Ok(None);
+    }
+    match instance.gc_preset.trim() {
+        "" | "default" => Ok(None),
+        "auto-zgc" => {
+            if args.iter().any(|t| is_gc_collector_flag(t)) {
+                return Ok(None);
+            }
+            if zgc_probe(java_exe) {
+                args.push("-XX:+UseZGC".to_string());
+                Ok(None)
+            } else {
+                Ok(Some(format!(
+                    "Auto-ZGC fallback: Java runtime ({}) does not support -XX:+UseZGC; using runtime default GC.",
+                    runtime_version
+                )))
+            }
+        }
+        "zgc" => {
+            if !zgc_probe(java_exe) {
+                return Err(format!(
+                    "Selected Java runtime ({}) does not support -XX:+UseZGC. Choose Java 15+ or another GC preset.",
+                    runtime_version
+                ));
+            }
+            args.retain(|t| !is_gc_collector_flag(t));
+            args.push("-XX:+UseZGC".to_string());
+            Ok(None)
+        }
+        "g1-lowpause" => {
+            args.retain(|t| !is_gc_collector_flag(t));
+            args.push("-XX:+UseG1GC".to_string());
+            if !args.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "-XX:+ExplicitGCInvokesConcurrent"
+                        | "-XX:-ExplicitGCInvokesConcurrent"
+                        | "-XX:+DisableExplicitGC"
+                )
+            }) {
+                args.push("-XX:+ExplicitGCInvokesConcurrent".to_string());
+            }
+            if !args.iter().any(|t| t.starts_with("-XX:MaxGCPauseMillis=")) {
+                args.push("-XX:MaxGCPauseMillis=10".to_string());
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
 }
 
 fn append_perf_jvm_flags(args: &mut Vec<String>, instance: &GameInstance, mode: &str) {
@@ -667,6 +782,7 @@ fn collect_lib_dir_jars(game_dir: &Path, core_jar_full: &Path) -> Vec<String> {
     jars
 }
 
+#[cfg(test)]
 fn build_java_args(
     instance: &GameInstance,
     game_dir: &Path,
@@ -674,6 +790,58 @@ fn build_java_args(
     mode: &str,
     bms_file: Option<&str>,
 ) -> Vec<String> {
+    build_java_args_for_runtime(
+        instance,
+        game_dir,
+        core_jar,
+        mode,
+        bms_file,
+        Path::new("java.exe"),
+        "17",
+        |_| true,
+    )
+    .expect("build_java_args test wrapper failed")
+}
+
+fn build_java_args_for_runtime<F>(
+    instance: &GameInstance,
+    game_dir: &Path,
+    core_jar: &str,
+    mode: &str,
+    bms_file: Option<&str>,
+    java_exe: &Path,
+    runtime_version: &str,
+    zgc_probe: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&Path) -> bool,
+{
+    let (args, _) = build_java_args_for_runtime_with_notice(
+        instance,
+        game_dir,
+        core_jar,
+        mode,
+        bms_file,
+        java_exe,
+        runtime_version,
+        zgc_probe,
+    )?;
+    Ok(args)
+}
+
+fn build_java_args_for_runtime_with_notice<F>(
+    instance: &GameInstance,
+    game_dir: &Path,
+    core_jar: &str,
+    mode: &str,
+    bms_file: Option<&str>,
+    java_exe: &Path,
+    runtime_version: &str,
+    zgc_probe: F,
+) -> Result<(Vec<String>, Option<String>), String>
+where
+    F: FnMut(&Path) -> bool,
+{
     let mut args: Vec<String> = Vec::new();
     let core_jar_full = resolve_path(game_dir, core_jar);
     let has_desktop_launcher = crate::scanner::jar_has_desktop_launcher(&core_jar_full);
@@ -736,20 +904,24 @@ fn build_java_args(
     push_default_prop_if_absent(&mut args, "-Dawt.useSystemAAFontSettings=on");
     push_default_prop_if_absent(&mut args, "-Dswing.aatext=true");
     push_default_prop_if_absent(&mut args, "-Djava.library.path=.;natives");
-    if has_desktop_launcher {
-        if !ir_cp_entries.is_empty() {
-            push_default_prop_if_absent(
-                &mut args,
-                &format!("-Dbeatoraja.ir.classpath={}", ir_cp_entries.join(";")),
-            );
-        }
-        if mode != "config" {
-            push_default_prop_if_absent(&mut args, "-Dbeatoraja.gameProcess=true");
-        }
+    if has_desktop_launcher && mode != "config" {
+        push_default_prop_if_absent(&mut args, "-Dbeatoraja.gameProcess=true");
     }
 
     let extra_tokens = split_args(&instance.jvm_extra_args);
     append_jvm_tokens(&mut args, &extra_tokens);
+    if has_desktop_launcher {
+        args.retain(|a| {
+            a != "-Dbeatoraja.ir.classpath"
+                && !a.starts_with("-Dbeatoraja.ir.classpath=")
+                && a != "-Dbeatoraja.ir.classpath.explicit"
+                && !a.starts_with("-Dbeatoraja.ir.classpath.explicit=")
+        });
+        args.push("-Dbeatoraja.ir.classpath.explicit=true".to_string());
+        args.push(format!("-Dbeatoraja.ir.classpath={}", ir_cp_entries.join(";")));
+    }
+    let gc_notice =
+        apply_gc_preset_flags(&mut args, instance, mode, java_exe, runtime_version, zgc_probe)?;
     append_perf_jvm_flags(&mut args, instance, mode);
 
     // 3. Classpath: Core JAR (+ Gradle lib/*.jar siblings) + [IR JARs only for MainLoader] + Mod extra classpath
@@ -833,7 +1005,39 @@ fn build_java_args(
         }
     }
 
-    args
+    Ok((args, gc_notice))
+}
+
+fn collect_enabled_ir_names(
+    game_dir: &Path,
+    enabled_ir_paths: &[String],
+    target: &crate::scanner::CoreLaunchTarget,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for ir_rel in enabled_ir_paths {
+        let ir_full = resolve_path(game_dir, ir_rel);
+        if !ir_full.is_file() {
+            continue;
+        }
+        let source_dir = Path::new(ir_rel)
+            .parent()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ir");
+        if let Some(info) = crate::scanner::inspect_ir_plugin(&ir_full, game_dir, source_dir) {
+            if !info.ir_name.is_empty() {
+                names.insert(info.ir_name);
+            }
+        }
+    }
+    if !target.has_desktop_launcher {
+        for name in &target.builtin_ir_names {
+            if !name.is_empty() {
+                names.insert(name.clone());
+            }
+        }
+    }
+    names
 }
 
 pub fn launch_game(
@@ -863,11 +1067,17 @@ pub fn launch_game(
         return Err(format!("Core JAR not found: {}", core_jar));
     }
 
-    let rt = resolve_java_exe(
+    let target = crate::scanner::inspect_core_launch_target(&core_jar_full, &req.mode);
+    let resolved = resolve_compatible_java_exe(
         &game_dir,
         &instance.runtime_mode,
         instance.custom_java_path.as_deref(),
+        &target,
     )?;
+    if let Some(ref notice) = resolved.fallback_notice {
+        emit_log(&app, "warn", notice.clone());
+    }
+    let rt = resolved.runtime;
 
     emit_log(
         &app,
@@ -886,6 +1096,20 @@ pub fn launch_game(
             "Selected Java runtime does not report JavaFX modules (required if core MainLoader extends javafx.application.Application)."
         };
         emit_log(&app, "warn", msg);
+    }
+
+    let (args, gc_notice) = build_java_args_for_runtime_with_notice(
+        &instance,
+        &game_dir,
+        &core_jar,
+        &req.mode,
+        req.bms_file.as_deref(),
+        Path::new(&rt.java_exe),
+        &rt.version,
+        crate::runtime::probe_zgc_support,
+    )?;
+    if let Some(notice) = gc_notice {
+        emit_log(&app, "info", notice);
     }
 
     // Recover any stale downloadSource restore left behind by a previously killed launcher
@@ -919,6 +1143,33 @@ pub fn launch_game(
             }
         } else {
             None
+        }
+    } else {
+        None
+    };
+
+    let disabled_ir_snapshot: Option<DisabledIrGuardSnapshot> = if instance.protect_config {
+        let enabled_ir_names =
+            collect_enabled_ir_names(&game_dir, &instance.enabled_ir_paths, &target);
+        match capture_disabled_ir_snapshot(&game_dir, enabled_ir_names) {
+            Ok(Some(snap)) => {
+                emit_log(
+                    &app,
+                    "info",
+                    format!(
+                        "Config Guard: captured IR snapshot for player '{}' ({} disabled / {} total IR entries)",
+                        snap.player_id,
+                        snap.disabled_entries.len(),
+                        snap.ordered_ir_names.len()
+                    ),
+                );
+                Some(snap)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                emit_log(&app, "warn", format!("Config Guard IR snapshot skipped: {}", e));
+                None
+            }
         }
     } else {
         None
@@ -987,7 +1238,6 @@ pub fn launch_game(
         }
     }
 
-    let args = build_java_args(&instance, &game_dir, &core_jar, &req.mode, req.bms_file.as_deref());
     emit_log(
         &app,
         "info",
@@ -1126,6 +1376,30 @@ pub fn launch_game(
             }
         }
 
+        // Config Guard post-exit restore (disabled IR accounts in config_player.json)
+        if let Some(ir_snap) = disabled_ir_snapshot {
+            match restore_disabled_ir_accounts(&game_dir, &ir_snap) {
+                Ok(restored) if restored > 0 => {
+                    emit_log(
+                        &app_wait,
+                        "info",
+                        format!(
+                            "Config Guard: restored {} disabled IR account(s) in config_player.json",
+                            restored
+                        ),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    emit_log(
+                        &app_wait,
+                        "warn",
+                        format!("Config Guard IR restore warning: {}", e),
+                    );
+                }
+            }
+        }
+
         // Endless Dream downloadSource post-exit restore (runs after Config Guard)
         if let Some(ds_guard) = download_source_guard {
             match restore_download_source_on_exit(&game_dir, &ds_guard) {
@@ -1225,11 +1499,31 @@ pub fn run_cli_direct_launch(
         .ok_or_else(|| format!("No core JAR found in {}", game_dir.display()))?;
     let core_jar_full = resolve_path(&game_dir, &core_jar);
 
-    let rt = resolve_java_exe(
+    let target = crate::scanner::inspect_core_launch_target(&core_jar_full, mode);
+    let resolved = resolve_compatible_java_exe(
         &game_dir,
         &instance.runtime_mode,
         instance.custom_java_path.as_deref(),
+        &target,
     )?;
+    if let Some(ref notice) = resolved.fallback_notice {
+        eprintln!("[RajaLauncher] {}", notice);
+    }
+    let rt = resolved.runtime;
+
+    let (mut args, gc_notice) = build_java_args_for_runtime_with_notice(
+        instance,
+        &game_dir,
+        &core_jar,
+        mode,
+        bms_file,
+        Path::new(&rt.java_exe),
+        &rt.version,
+        crate::runtime::probe_zgc_support,
+    )?;
+    if let Some(notice) = gc_notice {
+        eprintln!("[RajaLauncher] {}", notice);
+    }
 
     let _ = recover_stale_download_source_restore(&game_dir);
 
@@ -1244,11 +1538,19 @@ pub fn run_cli_direct_launch(
         None
     };
 
+    let disabled_ir_snapshot: Option<DisabledIrGuardSnapshot> = if instance.protect_config {
+        let enabled_ir_names =
+            collect_enabled_ir_names(&game_dir, &instance.enabled_ir_paths, &target);
+        capture_disabled_ir_snapshot(&game_dir, enabled_ir_names)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
     let mut download_source_guard = prepare_download_source_compat(&game_dir, &core_jar_full)
         .ok()
         .flatten();
-
-    let mut args = build_java_args(instance, &game_dir, &core_jar, mode, bms_file);
     if !extra_flags.is_empty() {
         if bms_file.is_some() && args.last().is_some() {
             let last_bms = args.pop().unwrap();
@@ -1296,6 +1598,9 @@ pub fn run_cli_direct_launch(
     if let Some(snap) = config_snapshot {
         let _ = restore_extended_keys(&game_dir, &snap);
     }
+    if let Some(ir_snap) = disabled_ir_snapshot {
+        let _ = restore_disabled_ir_accounts(&game_dir, &ir_snap);
+    }
     if let Some(ds_guard) = download_source_guard {
         let _ = restore_download_source_on_exit(&game_dir, &ds_guard);
     }
@@ -1324,6 +1629,7 @@ mod tests {
             wasapi_mode: "off".to_string(),
             windows_raw_keyboard: false,
             audio_diagnostics: false,
+            gc_preset: "default".to_string(),
             mods,
             enabled_ir_paths: vec![],
             extra_ir_dirs: vec![],
@@ -2475,6 +2781,806 @@ public class DesktopLauncher {
         assert_eq!(PathBuf::from(parts_gradle[0]), helpers_jar);
         assert_eq!(PathBuf::from(parts_gradle[1]), gradle_core_jar);
         assert_eq!(PathBuf::from(parts_gradle[2]), sibling_lib_jar);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_preset_default_preserves_args_byte_for_byte_with_zero_probes() {
+        use std::cell::{Cell, RefCell};
+
+        let tmp = std::env::temp_dir().join(format!("raja-gc-default-{}", uuid::Uuid::new_v4()));
+        let rt_bin = tmp.join("runtime").join("bin");
+        fs::create_dir_all(&rt_bin).unwrap();
+        fs::write(rt_bin.join("java.exe"), b"stub").unwrap();
+        let jar = tmp.join("beatoraja.jar");
+        write_synthetic_jar(&jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+
+        let mut inst_default = sample_instance(
+            &tmp,
+            "-XX:+UseG1GC -XX:MaxDirectMemorySize=1G -Duser.flag=yes",
+            vec![],
+        );
+        inst_default.gc_preset = "default".to_string();
+
+        let mut inst_empty = inst_default.clone();
+        inst_empty.gc_preset = "".to_string();
+
+        let probe_calls = Cell::new(0usize);
+        let probed_paths = RefCell::new(Vec::<PathBuf>::new());
+        let mut fake_probe = |p: &Path| {
+            probe_calls.set(probe_calls.get() + 1);
+            probed_paths.borrow_mut().push(p.to_path_buf());
+            true
+        };
+
+        let args_default = build_java_args_for_runtime(
+            &inst_default,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &rt_bin.join("java.exe"),
+            "17",
+            &mut fake_probe,
+        )
+        .unwrap();
+        let args_empty = build_java_args_for_runtime(
+            &inst_empty,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &rt_bin.join("java.exe"),
+            "8",
+            &mut fake_probe,
+        )
+        .unwrap();
+        let preview_default =
+            build_command_preview_with_probe(&inst_default, "play", None, &mut fake_probe).unwrap();
+
+        assert_eq!(probe_calls.get(), 0);
+        assert!(probed_paths.borrow().is_empty());
+        assert_eq!(args_default, args_empty);
+        assert!(args_default.contains(&"-XX:+UseG1GC".to_string()));
+        assert!(preview_default.contains("-XX:+UseG1GC"));
+        assert!(!args_default.iter().any(|a| a.contains("IgnoreUnrecognizedVMOptions")));
+        assert!(!preview_default.contains("IgnoreUnrecognizedVMOptions"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_preset_zgc_play_probes_only_active_runtime_and_handles_success_or_error() {
+        use std::cell::{Cell, RefCell};
+
+        let tmp = std::env::temp_dir().join(format!("raja-gc-zgc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("mod")).unwrap();
+        fs::write(tmp.join("mod").join("agent.jar"), b"dummy").unwrap();
+        let runtime_bin = tmp.join("runtime").join("bin");
+        let jre_bin = tmp.join("jre").join("bin");
+        fs::create_dir_all(&runtime_bin).unwrap();
+        fs::create_dir_all(&jre_bin).unwrap();
+        let runtime_java = runtime_bin.join("java.exe");
+        let jre_java = jre_bin.join("java.exe");
+        fs::write(&runtime_java, b"stub-runtime").unwrap();
+        fs::write(&jre_java, b"stub-jre").unwrap();
+        fs::write(tmp.join("jre").join("release"), b"JAVA_VERSION=\"21.0.2\"\n").unwrap();
+        fs::write(tmp.join("runtime").join("release"), b"JAVA_VERSION=\"1.8.0_402\"\n").unwrap();
+
+        let jar = tmp.join("beatoraja.jar");
+        write_synthetic_jar(&jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+
+        let mod_cfg = ModAgentConfig {
+            id: "auto:mod/agent.jar".to_string(),
+            name: "agent".to_string(),
+            jar_path: "mod/agent.jar".to_string(),
+            enabled: true,
+            agent_args: String::new(),
+            extra_classpath: vec![],
+            extra_jvm_args: vec![
+                "-XX:+UseG1GC".to_string(),
+                "--add-opens java.base/java.lang=ALL-UNNAMED".to_string(),
+                "-Dmod.prop=1".to_string(),
+            ],
+            pre_launch_cmd: String::new(),
+            kill_companion_on_exit: true,
+            premain_class: None,
+            version: None,
+            description: String::new(),
+            auto_discovered: true,
+        };
+
+        let mut inst = sample_instance(
+            &tmp,
+            "-XX:+UseG1GC -XX:MaxDirectMemorySize=1G -Duser.prop=abc",
+            vec![mod_cfg],
+        );
+        inst.runtime_mode = "game_jre".to_string();
+        inst.gc_preset = "zgc".to_string();
+
+        let probe_calls = Cell::new(0usize);
+        let probed_paths = RefCell::new(Vec::<PathBuf>::new());
+        let args = build_java_args_for_runtime(
+            &inst,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &jre_java,
+            "21.0.2",
+            |p| {
+                probe_calls.set(probe_calls.get() + 1);
+                probed_paths.borrow_mut().push(p.to_path_buf());
+                true
+            },
+        )
+        .unwrap();
+
+        assert_eq!(probe_calls.get(), 1);
+        assert_eq!(probed_paths.borrow().as_slice(), &[jre_java.clone()]);
+        assert!(!args.contains(&"-XX:+UseG1GC".to_string()));
+        assert!(args.contains(&"-XX:+UseZGC".to_string()));
+        assert!(args.contains(&"-XX:MaxDirectMemorySize=1G".to_string()));
+        assert!(args.contains(&"-Duser.prop=abc".to_string()));
+        assert!(args.contains(&"-Dmod.prop=1".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--add-opens", "java.base/java.lang=ALL-UNNAMED"]));
+        assert!(!args.iter().any(|a| a.contains("IgnoreUnrecognizedVMOptions")));
+
+        let cp_pos = args.iter().position(|a| a == "-cp").unwrap();
+        let zgc_pos = args.iter().position(|a| a == "-XX:+UseZGC").unwrap();
+        assert!(zgc_pos < cp_pos, "-XX:+UseZGC must appear before -cp");
+
+        // Preview with BOTH runtime/bin/java.exe and jre/bin/java.exe present must probe ONLY active jre/bin/java.exe.
+        let preview_calls = Cell::new(0usize);
+        let preview_paths = RefCell::new(Vec::<PathBuf>::new());
+        let preview = build_command_preview_with_probe(&inst, "play", None, |p| {
+            preview_calls.set(preview_calls.get() + 1);
+            preview_paths.borrow_mut().push(p.to_path_buf());
+            true
+        })
+        .unwrap();
+        assert_eq!(preview_calls.get(), 1);
+        assert_eq!(preview_paths.borrow().as_slice(), &[jre_java.clone()]);
+        assert!(preview.contains("-XX:+UseZGC"));
+        assert!(!preview.contains("IgnoreUnrecognizedVMOptions"));
+
+        // Unsupported runtime fails closed with clean error and probes ONLY active runtime.
+        let err_calls = Cell::new(0usize);
+        let err_paths = RefCell::new(Vec::<PathBuf>::new());
+        let err = build_command_preview_with_probe(&inst, "play", None, |p| {
+            err_calls.set(err_calls.get() + 1);
+            err_paths.borrow_mut().push(p.to_path_buf());
+            false
+        })
+        .unwrap_err();
+        assert_eq!(err_calls.get(), 1);
+        assert_eq!(err_paths.borrow().as_slice(), &[jre_java]);
+        assert!(err.contains("21.0.2"));
+        assert!(err.contains("-XX:+UseZGC"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_preset_g1_lowpause_strips_conflicting_collectors_and_respects_user_overrides_with_zero_probes() {
+        use std::cell::Cell;
+
+        let tmp = std::env::temp_dir().join(format!("raja-gc-g1lp-{}", uuid::Uuid::new_v4()));
+        let rt_bin = tmp.join("runtime").join("bin");
+        fs::create_dir_all(&rt_bin).unwrap();
+        let rt_java = rt_bin.join("java.exe");
+        fs::write(&rt_java, b"stub").unwrap();
+        let jar = tmp.join("beatoraja.jar");
+        write_synthetic_jar(&jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+
+        let mut inst = sample_instance(
+            &tmp,
+            "-XX:+UseZGC -XX:+UseParallelGC -XX:MaxDirectMemorySize=1G",
+            vec![],
+        );
+        inst.gc_preset = "g1-lowpause".to_string();
+
+        let probe_calls = Cell::new(0usize);
+        let mut fake_probe = |_: &Path| {
+            probe_calls.set(probe_calls.get() + 1);
+            true
+        };
+
+        let args = build_java_args_for_runtime(
+            &inst,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &rt_java,
+            "17",
+            &mut fake_probe,
+        )
+        .unwrap();
+        assert!(!args.contains(&"-XX:+UseZGC".to_string()));
+        assert!(!args.contains(&"-XX:+UseParallelGC".to_string()));
+        assert!(args.contains(&"-XX:+UseG1GC".to_string()));
+        assert!(args.contains(&"-XX:+ExplicitGCInvokesConcurrent".to_string()));
+        assert!(args.contains(&"-XX:MaxGCPauseMillis=10".to_string()));
+        assert!(args.contains(&"-XX:MaxDirectMemorySize=1G".to_string()));
+        assert!(!args.iter().any(|a| a.contains("IgnoreUnrecognizedVMOptions")));
+
+        let preview =
+            build_command_preview_with_probe(&inst, "play", None, &mut fake_probe).unwrap();
+        assert!(preview.contains("-XX:+UseG1GC"));
+        assert!(preview.contains("-XX:MaxGCPauseMillis=10"));
+        assert!(!preview.contains("IgnoreUnrecognizedVMOptions"));
+
+        // User overrides for MaxGCPauseMillis and DisableExplicitGC must be respected.
+        let mut inst_override = sample_instance(
+            &tmp,
+            "-XX:+UseZGC -XX:MaxGCPauseMillis=5 -XX:+DisableExplicitGC",
+            vec![],
+        );
+        inst_override.gc_preset = "g1-lowpause".to_string();
+        let args_ovr = build_java_args_for_runtime(
+            &inst_override,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &rt_java,
+            "17",
+            &mut fake_probe,
+        )
+        .unwrap();
+        assert!(args_ovr.contains(&"-XX:+UseG1GC".to_string()));
+        assert!(args_ovr.contains(&"-XX:MaxGCPauseMillis=5".to_string()));
+        assert!(!args_ovr.contains(&"-XX:MaxGCPauseMillis=10".to_string()));
+        assert!(args_ovr.contains(&"-XX:+DisableExplicitGC".to_string()));
+        assert!(!args_ovr.contains(&"-XX:+ExplicitGCInvokesConcurrent".to_string()));
+
+        assert_eq!(probe_calls.get(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_preset_is_skipped_in_config_mode_with_zero_probes() {
+        use std::cell::Cell;
+
+        let tmp = std::env::temp_dir().join(format!("raja-gc-cfg-{}", uuid::Uuid::new_v4()));
+        let rt_bin = tmp.join("runtime").join("bin");
+        fs::create_dir_all(&rt_bin).unwrap();
+        let rt_java = rt_bin.join("java.exe");
+        fs::write(&rt_java, b"stub").unwrap();
+        let jar = tmp.join("beatoraja.jar");
+        write_synthetic_jar(&jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+
+        let probe_calls = Cell::new(0usize);
+        let mut fake_probe = |_: &Path| {
+            probe_calls.set(probe_calls.get() + 1);
+            false
+        };
+
+        let mut inst_zgc = sample_instance(&tmp, "-XX:+UseG1GC", vec![]);
+        inst_zgc.gc_preset = "zgc".to_string();
+        let cfg_zgc = build_java_args_for_runtime(
+            &inst_zgc,
+            &tmp,
+            "beatoraja.jar",
+            "config",
+            None,
+            &rt_java,
+            "8",
+            &mut fake_probe,
+        )
+        .unwrap();
+        assert!(cfg_zgc.contains(&"-XX:+UseG1GC".to_string()));
+        assert!(!cfg_zgc.contains(&"-XX:+UseZGC".to_string()));
+        let preview_zgc_cfg =
+            build_command_preview_with_probe(&inst_zgc, "config", None, &mut fake_probe).unwrap();
+        assert!(!preview_zgc_cfg.contains("-XX:+UseZGC"));
+
+        let mut inst_lp = sample_instance(&tmp, "", vec![]);
+        inst_lp.gc_preset = "g1-lowpause".to_string();
+        let cfg_lp = build_java_args_for_runtime(
+            &inst_lp,
+            &tmp,
+            "beatoraja.jar",
+            "config",
+            None,
+            &rt_java,
+            "17",
+            &mut fake_probe,
+        )
+        .unwrap();
+        assert!(!cfg_lp.contains(&"-XX:+UseG1GC".to_string()));
+        assert!(!cfg_lp.contains(&"-XX:+ExplicitGCInvokesConcurrent".to_string()));
+        assert!(!cfg_lp.contains(&"-XX:MaxGCPauseMillis=10".to_string()));
+        assert_eq!(probe_calls.get(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_preset_auto_zgc_play_probes_active_runtime_and_injects_or_falls_back_with_notice() {
+        use std::cell::{Cell, RefCell};
+
+        let tmp = std::env::temp_dir().join(format!("raja-gc-autozgc-{}", uuid::Uuid::new_v4()));
+        let runtime_bin = tmp.join("runtime").join("bin");
+        let jre_bin = tmp.join("jre").join("bin");
+        fs::create_dir_all(&runtime_bin).unwrap();
+        fs::create_dir_all(&jre_bin).unwrap();
+        let runtime_java = runtime_bin.join("java.exe");
+        let jre_java = jre_bin.join("java.exe");
+        fs::write(&runtime_java, b"stub-runtime").unwrap();
+        fs::write(&jre_java, b"stub-jre").unwrap();
+        fs::write(tmp.join("jre").join("release"), b"JAVA_VERSION=\"21.0.2\"\n").unwrap();
+        fs::write(tmp.join("runtime").join("release"), b"JAVA_VERSION=\"1.8.0_402\"\n").unwrap();
+
+        let jar = tmp.join("beatoraja.jar");
+        write_synthetic_jar(&jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+
+        let mut inst = sample_instance(&tmp, "-XX:MaxDirectMemorySize=1G", vec![]);
+        inst.runtime_mode = "game_jre".to_string();
+        inst.gc_preset = "auto-zgc".to_string();
+
+        // probe=true -> injects -XX:+UseZGC, notice.is_none(), probes==1, no IgnoreUnrecognizedVMOptions
+        let ok_calls = Cell::new(0usize);
+        let ok_paths = RefCell::new(Vec::<PathBuf>::new());
+        let (args_ok, notice_ok) = build_java_args_for_runtime_with_notice(
+            &inst,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &jre_java,
+            "21.0.2",
+            |p| {
+                ok_calls.set(ok_calls.get() + 1);
+                ok_paths.borrow_mut().push(p.to_path_buf());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_calls.get(), 1);
+        assert_eq!(ok_paths.borrow().as_slice(), &[jre_java.clone()]);
+        assert!(notice_ok.is_none());
+        assert!(args_ok.contains(&"-XX:+UseZGC".to_string()));
+        assert!(args_ok.contains(&"-XX:MaxDirectMemorySize=1G".to_string()));
+        assert!(!args_ok.iter().any(|a| a.contains("IgnoreUnrecognizedVMOptions")));
+        let cp_pos = args_ok.iter().position(|a| a == "-cp").unwrap();
+        let zgc_pos = args_ok.iter().position(|a| a == "-XX:+UseZGC").unwrap();
+        assert!(zgc_pos < cp_pos, "-XX:+UseZGC must appear before -cp");
+
+        // probe=false -> Ok, omits -XX:+UseZGC, notice.is_some(), probes==1, no IgnoreUnrecognizedVMOptions
+        let fb_calls = Cell::new(0usize);
+        let fb_paths = RefCell::new(Vec::<PathBuf>::new());
+        let (args_fb, notice_fb) = build_java_args_for_runtime_with_notice(
+            &inst,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &jre_java,
+            "1.8.0_402",
+            |p| {
+                fb_calls.set(fb_calls.get() + 1);
+                fb_paths.borrow_mut().push(p.to_path_buf());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(fb_calls.get(), 1);
+        assert_eq!(fb_paths.borrow().as_slice(), &[jre_java]);
+        assert!(!args_fb.contains(&"-XX:+UseZGC".to_string()));
+        assert!(!args_fb.iter().any(|a| a.contains("IgnoreUnrecognizedVMOptions")));
+        let notice = notice_fb.expect("fallback notice should be returned when probe fails");
+        assert!(notice.contains("1.8.0_402"));
+        assert!(notice.contains("-XX:+UseZGC"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_preset_auto_zgc_respects_explicit_user_or_mod_gc_flag_with_zero_probes() {
+        use std::cell::Cell;
+
+        let tmp = std::env::temp_dir().join(format!("raja-gc-autozgc-ovr-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("mod")).unwrap();
+        fs::write(tmp.join("mod").join("agent.jar"), b"dummy").unwrap();
+        let rt_bin = tmp.join("runtime").join("bin");
+        fs::create_dir_all(&rt_bin).unwrap();
+        let rt_java = rt_bin.join("java.exe");
+        fs::write(&rt_java, b"stub").unwrap();
+        let jar = tmp.join("beatoraja.jar");
+        write_synthetic_jar(&jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+
+        let probe_calls = Cell::new(0usize);
+        let mut fake_probe = |_: &Path| {
+            probe_calls.set(probe_calls.get() + 1);
+            true
+        };
+
+        // User explicit -XX:+UseG1GC
+        let mut inst_user = sample_instance(&tmp, "-XX:+UseG1GC -XX:MaxDirectMemorySize=1G", vec![]);
+        inst_user.gc_preset = "auto-zgc".to_string();
+        let (args_user, notice_user) = build_java_args_for_runtime_with_notice(
+            &inst_user,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &rt_java,
+            "21",
+            &mut fake_probe,
+        )
+        .unwrap();
+        assert!(notice_user.is_none());
+        assert!(args_user.contains(&"-XX:+UseG1GC".to_string()));
+        assert!(!args_user.contains(&"-XX:+UseZGC".to_string()));
+
+        // Enabled mod explicit -XX:+UseParallelGC
+        let mod_cfg = ModAgentConfig {
+            id: "auto:mod/agent.jar".to_string(),
+            name: "agent".to_string(),
+            jar_path: "mod/agent.jar".to_string(),
+            enabled: true,
+            agent_args: String::new(),
+            extra_classpath: vec![],
+            extra_jvm_args: vec!["-XX:+UseParallelGC".to_string()],
+            pre_launch_cmd: String::new(),
+            kill_companion_on_exit: true,
+            premain_class: None,
+            version: None,
+            description: String::new(),
+            auto_discovered: true,
+        };
+        let mut inst_mod = sample_instance(&tmp, "", vec![mod_cfg]);
+        inst_mod.gc_preset = "auto-zgc".to_string();
+        let (args_mod, notice_mod) = build_java_args_for_runtime_with_notice(
+            &inst_mod,
+            &tmp,
+            "beatoraja.jar",
+            "play",
+            None,
+            &rt_java,
+            "21",
+            &mut fake_probe,
+        )
+        .unwrap();
+        assert!(notice_mod.is_none());
+        assert!(args_mod.contains(&"-XX:+UseParallelGC".to_string()));
+        assert!(!args_mod.contains(&"-XX:+UseZGC".to_string()));
+
+        assert_eq!(probe_calls.get(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gc_preset_auto_zgc_is_skipped_in_config_mode_with_zero_probes() {
+        use std::cell::Cell;
+
+        let tmp = std::env::temp_dir().join(format!("raja-gc-autozgc-cfg-{}", uuid::Uuid::new_v4()));
+        let rt_bin = tmp.join("runtime").join("bin");
+        fs::create_dir_all(&rt_bin).unwrap();
+        let rt_java = rt_bin.join("java.exe");
+        fs::write(&rt_java, b"stub").unwrap();
+        let jar = tmp.join("beatoraja.jar");
+        write_synthetic_jar(&jar, &[("bms/player/beatoraja/MainLoader.class", b"stub")]);
+
+        let probe_calls = Cell::new(0usize);
+        let mut fake_probe = |_: &Path| {
+            probe_calls.set(probe_calls.get() + 1);
+            true
+        };
+
+        let mut inst = sample_instance(&tmp, "", vec![]);
+        inst.gc_preset = "auto-zgc".to_string();
+        let (cfg_args, cfg_notice) = build_java_args_for_runtime_with_notice(
+            &inst,
+            &tmp,
+            "beatoraja.jar",
+            "config",
+            None,
+            &rt_java,
+            "21",
+            &mut fake_probe,
+        )
+        .unwrap();
+        assert!(cfg_notice.is_none());
+        assert!(!cfg_args.contains(&"-XX:+UseZGC".to_string()));
+        let preview_cfg =
+            build_command_preview_with_probe(&inst, "config", None, &mut fake_probe).unwrap();
+        assert!(!preview_cfg.contains("-XX:+UseZGC"));
+        assert_eq!(probe_calls.get(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn build_synthetic_classfile(
+        major: u16,
+        this_class: &str,
+        super_class: &str,
+        extra_class_refs: &[&str],
+    ) -> Vec<u8> {
+        let mut cp_bytes = Vec::new();
+        let mut next_idx = 1u16;
+
+        fn add_utf8(cp_bytes: &mut Vec<u8>, next_idx: &mut u16, s: &str) -> u16 {
+            push_cp_utf8(cp_bytes, s);
+            let i = *next_idx;
+            *next_idx += 1;
+            i
+        }
+        fn add_class(cp_bytes: &mut Vec<u8>, next_idx: &mut u16, u_idx: u16) -> u16 {
+            push_cp_class(cp_bytes, u_idx);
+            let i = *next_idx;
+            *next_idx += 1;
+            i
+        }
+
+        let u_this = add_utf8(&mut cp_bytes, &mut next_idx, this_class);
+        let c_this = add_class(&mut cp_bytes, &mut next_idx, u_this);
+        let u_super = add_utf8(&mut cp_bytes, &mut next_idx, super_class);
+        let c_super = add_class(&mut cp_bytes, &mut next_idx, u_super);
+        for extra in extra_class_refs {
+            let u_ext = add_utf8(&mut cp_bytes, &mut next_idx, extra);
+            let _ = add_class(&mut cp_bytes, &mut next_idx, u_ext);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&major.to_be_bytes());
+        out.extend_from_slice(&next_idx.to_be_bytes());
+        out.extend_from_slice(&cp_bytes);
+        out.extend_from_slice(&0x0021u16.to_be_bytes());
+        out.extend_from_slice(&c_this.to_be_bytes());
+        out.extend_from_slice(&c_super.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out
+    }
+
+    fn write_fake_jre(home: &Path, version: &str, modules: &str) {
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::write(home.join("bin").join("java.exe"), b"stub-java-exe").unwrap();
+        fs::write(
+            home.join("release"),
+            format!("JAVA_VERSION=\"{}\"\nMODULES=\"{}\"\n", version, modules),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn runtime_compatibility_routing_and_javafx_web_gate_across_preview_and_cli() {
+        let tmp = std::env::temp_dir().join(format!("raja-t244-rt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+
+        let runtime_home = tmp.join("runtime");
+        let jre_home = tmp.join("jre");
+
+        // Core JARs:
+        // 1) ED (major 61 MainLoader extends javafx/application/Application + PlayConfigurationView$1 referencing WebView)
+        let ed_main = build_synthetic_classfile(
+            61,
+            "bms/player/beatoraja/MainLoader",
+            "javafx/application/Application",
+            &[],
+        );
+        let ed_view = build_synthetic_classfile(
+            61,
+            "bms/player/beatoraja/launcher/PlayConfigurationView$1",
+            "java/lang/Object",
+            &["javafx/scene/web/WebView"],
+        );
+        let ed_jar = tmp.join("ed.jar");
+        write_synthetic_jar(
+            &ed_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", &ed_main),
+                ("bms/player/beatoraja/launcher/PlayConfigurationView$1.class", &ed_view),
+            ],
+        );
+
+        // 2) IIDX / Java 21 core (major 65 MainLoader extends javafx/application/Application)
+        let iidx_main = build_synthetic_classfile(
+            65,
+            "bms/player/beatoraja/MainLoader",
+            "javafx/application/Application",
+            &[],
+        );
+        let iidx_jar = tmp.join("iidx21.jar");
+        write_synthetic_jar(&iidx_jar, &[("bms/player/beatoraja/MainLoader.class", &iidx_main)]);
+
+        // 3) 0.9.0 DesktopLauncher (major 61 DesktopLauncher extends Object + major 61 FX MainLoader)
+        let dl_cls = build_synthetic_classfile(
+            61,
+            "bms/player/beatoraja/DesktopLauncher",
+            "java/lang/Object",
+            &[],
+        );
+        let dl_jar = tmp.join("lib").join("beatoraja-0.9.0.jar");
+        write_synthetic_jar(
+            &dl_jar,
+            &[
+                ("bms/player/beatoraja/DesktopLauncher.class", &dl_cls),
+                ("bms/player/beatoraja/MainLoader.class", &ed_main),
+            ],
+        );
+
+        // Scenario A: bundled = 17 (no FX), game_jre = 21 (+FX +Web)
+        write_fake_jre(&runtime_home, "17.0.10", "java.base");
+        write_fake_jre(
+            &jre_home,
+            "21.0.3",
+            "java.base javafx.controls javafx.graphics javafx.web",
+        );
+
+        let mut inst = sample_instance(&tmp, "", vec![]);
+        inst.runtime_mode = "bundled".to_string();
+        inst.selected_core_jar = Some("ed.jar".to_string());
+
+        // ED falls back to game_jre in preview & resolve_compatible_java_exe
+        let ed_target = crate::scanner::inspect_core_launch_target(&ed_jar, "play");
+        assert!(ed_target.requires_javafx);
+        assert!(ed_target.requires_javafx_web);
+        assert_eq!(ed_target.required_java_major, Some(17));
+        let ed_res = crate::runtime::resolve_compatible_java_exe(&tmp, "bundled", None, &ed_target).unwrap();
+        assert_eq!(ed_res.runtime.source, "game_jre");
+        assert!(ed_res.fallback_notice.is_some());
+        let ed_preview = build_command_preview_with_probe(&inst, "play", None, |_| true).unwrap();
+        assert!(ed_preview.contains(&jre_home.join("bin").join("java.exe").to_string_lossy().to_string()));
+
+        // 0.9.0 DesktopLauncher: play uses bundled (no FX required), config falls back to game_jre (FX required)
+        inst.selected_core_jar = Some("lib/beatoraja-0.9.0.jar".to_string());
+        let dl_play_preview = build_command_preview_with_probe(&inst, "play", None, |_| true).unwrap();
+        assert!(dl_play_preview.contains(&runtime_home.join("bin").join("java.exe").to_string_lossy().to_string()));
+        let dl_cfg_preview = build_command_preview_with_probe(&inst, "config", None, |_| true).unwrap();
+        assert!(dl_cfg_preview.contains(&jre_home.join("bin").join("java.exe").to_string_lossy().to_string()));
+
+        // Scenario B: bundled = 17 (+FX controls/graphics, NO javafx.web), game_jre = 21 (+FX +Web)
+        write_fake_jre(
+            &runtime_home,
+            "17.0.10",
+            "java.base javafx.controls javafx.graphics",
+        );
+        inst.selected_core_jar = Some("ed.jar".to_string());
+        let ed_web_fallback = build_command_preview_with_probe(&inst, "play", None, |_| true).unwrap();
+        assert!(ed_web_fallback.contains(&jre_home.join("bin").join("java.exe").to_string_lossy().to_string()));
+
+        // Scenario B2: bundled = 17 (+FX +Web) + IIDX (65+FX) -> falls back to game_jre (21+FX)
+        write_fake_jre(
+            &runtime_home,
+            "17.0.10",
+            "java.base javafx.controls javafx.graphics javafx.web",
+        );
+        inst.selected_core_jar = Some("iidx21.jar".to_string());
+        let iidx_preview = build_command_preview_with_probe(&inst, "play", None, |_| true).unwrap();
+        assert!(iidx_preview.contains(&jre_home.join("bin").join("java.exe").to_string_lossy().to_string()));
+
+        // Scenario C: custom (17, no FX) + ED -> Err across preview AND CLI (never silently overrides)
+        write_fake_jre(&runtime_home, "17.0.10", "java.base");
+        inst.runtime_mode = "custom".to_string();
+        inst.custom_java_path = Some(runtime_home.join("bin").join("java.exe").to_string_lossy().to_string());
+        inst.selected_core_jar = Some("ed.jar".to_string());
+        let custom_preview_err = build_command_preview_with_probe(&inst, "play", None, |_| true).unwrap_err();
+        assert!(custom_preview_err.contains("JavaFX"), "err={}", custom_preview_err);
+        let custom_cli_err = run_cli_direct_launch(&inst, "play", None, &[]).unwrap_err();
+        assert!(custom_cli_err.contains("JavaFX"), "err={}", custom_cli_err);
+
+        // Scenario D: custom (17 +FX, NO javafx.web) + ED (WebView) -> Err naming javafx.web
+        write_fake_jre(
+            &runtime_home,
+            "17.0.10",
+            "java.base javafx.controls javafx.graphics",
+        );
+        let custom_web_err = build_command_preview_with_probe(&inst, "play", None, |_| true).unwrap_err();
+        assert!(custom_web_err.contains("javafx.web"), "err={}", custom_web_err);
+        let custom_web_cli_err = run_cli_direct_launch(&inst, "play", None, &[]).unwrap_err();
+        assert!(custom_web_cli_err.contains("javafx.web"), "err={}", custom_web_cli_err);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_launcher_emits_explicit_ir_classpath_and_strips_stale_tokens() {
+        let tmp = std::env::temp_dir().join(format!("raja-t244-ir-cp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("mod")).unwrap();
+        fs::create_dir_all(tmp.join("ir")).unwrap();
+
+        let dl_jar = tmp.join("lib").join("beatoraja-0.9.0.jar");
+        write_synthetic_jar(
+            &dl_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", b"stub"),
+                ("bms/player/beatoraja/DesktopLauncher.class", b"stub"),
+            ],
+        );
+        let mod_jar = tmp.join("mod").join("agent.jar");
+        write_synthetic_jar(&mod_jar, &[("dummy/Agent.class", b"stub")]);
+        let ir_a = tmp.join("ir").join("ir-a.jar");
+        let ir_b = tmp.join("ir").join("ir-b.jar");
+        write_synthetic_jar(&ir_a, &[("dummy/A.class", b"stub")]);
+        write_synthetic_jar(&ir_b, &[("dummy/B.class", b"stub")]);
+
+        let mod_cfg = ModAgentConfig {
+            id: "auto:mod/agent.jar".to_string(),
+            name: "agent".to_string(),
+            jar_path: "mod/agent.jar".to_string(),
+            enabled: true,
+            agent_args: String::new(),
+            extra_classpath: vec![],
+            extra_jvm_args: vec![
+                "-Dbeatoraja.ir.classpath=stale/mod-ir.jar".to_string(),
+                "-Dbeatoraja.ir.classpath.explicit=false".to_string(),
+                "-Dmod.keep=1".to_string(),
+            ],
+            pre_launch_cmd: String::new(),
+            kill_companion_on_exit: true,
+            premain_class: None,
+            version: None,
+            description: String::new(),
+            auto_discovered: true,
+        };
+
+        // 1. Empty enabled_ir_paths + stale tokens in both mod and instance jvm_extra_args
+        let mut inst = sample_instance(
+            &tmp,
+            "-Dbeatoraja.ir.classpath -Dbeatoraja.ir.classpath=stale/user-ir.jar -Dbeatoraja.ir.classpath.explicit -Dbeatoraja.ir.classpath.explicit=false -Duser.keep=2",
+            vec![mod_cfg],
+        );
+        inst.selected_core_jar = Some("lib/beatoraja-0.9.0.jar".to_string());
+        inst.enabled_ir_paths = vec![];
+
+        let empty_args = build_java_args(&inst, &tmp, "lib/beatoraja-0.9.0.jar", "play", None);
+        assert_eq!(
+            empty_args
+                .iter()
+                .filter(|a| *a == "-Dbeatoraja.ir.classpath" || a.starts_with("-Dbeatoraja.ir.classpath="))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["-Dbeatoraja.ir.classpath=".to_string()]
+        );
+        assert_eq!(
+            empty_args
+                .iter()
+                .filter(|a| *a == "-Dbeatoraja.ir.classpath.explicit"
+                    || a.starts_with("-Dbeatoraja.ir.classpath.explicit="))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["-Dbeatoraja.ir.classpath.explicit=true".to_string()]
+        );
+        assert!(empty_args.contains(&"-Dmod.keep=1".to_string()));
+        assert!(empty_args.contains(&"-Duser.keep=2".to_string()));
+
+        // 2. Non-empty enabled_ir_paths -> semicolon-joined paths + explicit=true + stale stripped
+        inst.enabled_ir_paths = vec!["ir/ir-a.jar".to_string(), "ir/ir-b.jar".to_string()];
+        let non_empty_args = build_java_args(&inst, &tmp, "lib/beatoraja-0.9.0.jar", "play", None);
+        let expected_ir_prop = format!(
+            "-Dbeatoraja.ir.classpath={};{}",
+            resolve_path(&tmp, "ir/ir-a.jar").to_string_lossy(),
+            resolve_path(&tmp, "ir/ir-b.jar").to_string_lossy()
+        );
+        assert_eq!(
+            non_empty_args
+                .iter()
+                .filter(|a| *a == "-Dbeatoraja.ir.classpath" || a.starts_with("-Dbeatoraja.ir.classpath="))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![expected_ir_prop]
+        );
+        assert_eq!(
+            non_empty_args
+                .iter()
+                .filter(|a| *a == "-Dbeatoraja.ir.classpath.explicit"
+                    || a.starts_with("-Dbeatoraja.ir.classpath.explicit="))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["-Dbeatoraja.ir.classpath.explicit=true".to_string()]
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

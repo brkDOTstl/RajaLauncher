@@ -23,7 +23,7 @@ use models::{
     IrLoginTestResult, JavaRuntimeInfo, LaunchRequest, LauncherData, ModAgentConfig,
     PlayerConfigPayload, SkinDetailPayload, SkinListItem, SkinPropertyValues, SkinSlotConfig,
     SongDbStats, SongScanSummary, SysConfigPayload, TableEntryInfo, TableUpdateBatchResult,
-    TableUpdateCheckResult, ToolboxActionResult,
+    TableUpdateCheckResult, ToolboxActionResult, ZgcProbeResult,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -186,6 +186,57 @@ fn inspect_java_path(path: String) -> JavaRuntimeInfo {
 }
 
 #[tauri::command]
+async fn probe_instance_zgc_support(
+    game_dir: String,
+    runtime_mode: String,
+    custom_java_path: Option<String>,
+    selected_core_jar: Option<String>,
+) -> Result<ZgcProbeResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let gd = Path::new(&game_dir);
+        let rt = if let Some(core_rel) = selected_core_jar
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let core_path = Path::new(core_rel);
+            let core_full = if core_path.is_absolute() {
+                core_path.to_path_buf()
+            } else {
+                gd.join(core_path)
+            };
+            let target = scanner::inspect_core_launch_target(&core_full, "play");
+            runtime::resolve_compatible_java_exe(
+                gd,
+                &runtime_mode,
+                custom_java_path.as_deref(),
+                &target,
+            )?
+            .runtime
+        } else {
+            runtime::resolve_java_exe(gd, &runtime_mode, custom_java_path.as_deref())?
+        };
+        let supported = runtime::probe_zgc_support(Path::new(&rt.java_exe));
+        let reason = if supported {
+            None
+        } else {
+            Some(format!(
+                "Selected Java runtime ({}) does not support -XX:+UseZGC. Choose Java 15+ or another GC preset.",
+                rt.version
+            ))
+        };
+        Ok(ZgcProbeResult {
+            supported,
+            java_exe: rt.java_exe,
+            version: rt.version,
+            reason,
+        })
+    })
+    .await
+    .map_err(|e| format!("ZGC probe task failed: {}", e))?
+}
+
+#[tauri::command]
 fn read_sys_config_cmd(game_dir: String) -> Result<SysConfigPayload, String> {
     config::read_sys_config(Path::new(&game_dir))
 }
@@ -232,19 +283,26 @@ fn list_audio_devices_cmd() -> Vec<String> {
 }
 
 #[tauri::command]
-fn get_command_preview(
-    state: State<AppState>,
+async fn get_command_preview(
+    state: State<'_, AppState>,
     instance_id: String,
     mode: String,
     bms_file: Option<String>,
 ) -> Result<String, String> {
-    let guard = state.data.lock().map_err(|_| "State lock error")?;
-    let inst = guard
-        .instances
-        .iter()
-        .find(|i| i.id == instance_id)
-        .ok_or("Instance not found")?;
-    launcher::build_command_preview(inst, &mode, bms_file.as_deref())
+    let inst = {
+        let guard = state.data.lock().map_err(|_| "State lock error")?;
+        guard
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or("Instance not found")?
+    };
+    tokio::task::spawn_blocking(move || {
+        launcher::build_command_preview(&inst, &mode, bms_file.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Command preview task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -808,6 +866,7 @@ pub fn run() {
             scan_instance,
             inspect_mod_jar,
             inspect_java_path,
+            probe_instance_zgc_support,
             read_sys_config_cmd,
             save_sys_config_cmd,
             restore_sys_config_bak,

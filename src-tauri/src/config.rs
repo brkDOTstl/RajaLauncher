@@ -3,7 +3,8 @@ use crate::models::{
     IrAccountEntry, PlayerConfigPayload, PlayerProfileSummary, SysConfigPayload,
 };
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -434,6 +435,330 @@ pub fn save_ir_accounts(
     }
     write_json_atomic(&path, &base)?;
     read_player_config(game_dir, valid_id)
+}
+
+#[derive(Clone)]
+pub struct DisabledIrBackup {
+    pub irname: String,
+    pub cuserid: Option<String>,
+    pub cpassword: Option<String>,
+    pub non_sensitive_settings: Map<String, Value>,
+}
+
+impl fmt::Debug for DisabledIrBackup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self
+            .non_sensitive_settings
+            .keys()
+            .map(String::as_str)
+            .collect();
+        f.debug_struct("DisabledIrBackup")
+            .field("irname", &self.irname)
+            .field("cuserid", &self.cuserid.as_ref().map(|_| "[REDACTED]"))
+            .field("cpassword", &self.cpassword.as_ref().map(|_| "[REDACTED]"))
+            .field("non_sensitive_keys", &keys)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct DisabledIrGuardSnapshot {
+    pub player_id: String,
+    pub player_cfg_path: PathBuf,
+    pub ordered_ir_names: Vec<String>,
+    pub disabled_entries: Vec<DisabledIrBackup>,
+    pub enabled_ir_names: HashSet<String>,
+}
+
+impl fmt::Debug for DisabledIrGuardSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DisabledIrGuardSnapshot")
+            .field("player_id", &self.player_id)
+            .field("player_cfg_path", &self.player_cfg_path)
+            .field("ordered_ir_names", &self.ordered_ir_names)
+            .field("disabled_entries", &self.disabled_entries)
+            .field("enabled_ir_names", &self.enabled_ir_names)
+            .finish()
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::ParentDir | Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
+}
+
+fn entry_irname(entry: &Value) -> Option<&str> {
+    entry
+        .get("irname")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn non_empty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_disabled_ir_backup(irname: &str, entry: &Value) -> DisabledIrBackup {
+    let mut cuserid = None;
+    let mut cpassword = None;
+    let mut non_sensitive_settings = Map::new();
+
+    if let Some(obj) = entry.as_object() {
+        cuserid = non_empty_str_field(obj, "cuserid").map(str::to_string);
+        cpassword = non_empty_str_field(obj, "cpassword").map(str::to_string);
+        for (k, v) in obj {
+            if !matches!(
+                k.as_str(),
+                "irname" | "cuserid" | "cpassword" | "userid" | "password"
+            ) {
+                non_sensitive_settings.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    DisabledIrBackup {
+        irname: irname.to_string(),
+        cuserid,
+        cpassword,
+        non_sensitive_settings,
+    }
+}
+
+fn backfill_disabled_ir_entry(backup: &DisabledIrBackup, post_entry: &mut Value) -> bool {
+    let Some(post_obj) = post_entry.as_object_mut() else {
+        return false;
+    };
+
+    let post_cuid = non_empty_str_field(post_obj, "cuserid").map(str::to_string);
+    let post_cpw = non_empty_str_field(post_obj, "cpassword").map(str::to_string);
+    let post_plain_uid_exists = non_empty_str_field(post_obj, "userid").is_some();
+    let post_plain_pw_exists = non_empty_str_field(post_obj, "password").is_some();
+
+    let post_has_uid = post_cuid.is_some() || post_plain_uid_exists;
+    let post_has_pw = post_cpw.is_some() || post_plain_pw_exists;
+
+    let uid_conflict = match (backup.cuserid.as_deref(), post_cuid.as_deref()) {
+        (Some(b_uid), Some(p_uid)) => b_uid != p_uid,
+        (_, None) => post_plain_uid_exists,
+        (None, Some(_)) => true,
+    };
+    let pw_conflict = match (backup.cpassword.as_deref(), post_cpw.as_deref()) {
+        (Some(b_pw), Some(p_pw)) => b_pw != p_pw,
+        (_, None) => post_plain_pw_exists,
+        (None, Some(_)) => true,
+    };
+
+    let mut modified = false;
+    if !post_has_uid && !pw_conflict {
+        if let Some(ref cuid) = backup.cuserid {
+            post_obj.insert("cuserid".to_string(), Value::String(cuid.clone()));
+            modified = true;
+        }
+    }
+    if !post_has_pw && !uid_conflict {
+        if let Some(ref cpw) = backup.cpassword {
+            post_obj.insert("cpassword".to_string(), Value::String(cpw.clone()));
+            modified = true;
+        }
+    }
+
+    modified
+}
+
+fn reconstruct_disabled_ir_entry(backup: &DisabledIrBackup) -> Value {
+    let mut obj = backup.non_sensitive_settings.clone();
+    obj.insert("irname".to_string(), Value::String(backup.irname.clone()));
+    if let Some(ref cuid) = backup.cuserid {
+        obj.insert("cuserid".to_string(), Value::String(cuid.clone()));
+    }
+    if let Some(ref cpw) = backup.cpassword {
+        obj.insert("cpassword".to_string(), Value::String(cpw.clone()));
+    }
+    Value::Object(obj)
+}
+
+/// Captures sanitized disabled `irconfig` entries and binds the resolved player config path in memory
+/// when at least one stored IR account is disabled for this launch. Never decrypts credentials, never
+/// stores plaintext legacy fields, and never writes extra files to disk.
+pub fn capture_disabled_ir_snapshot(
+    game_dir: &Path,
+    enabled_ir_names: HashSet<String>,
+) -> Result<Option<DisabledIrGuardSnapshot>, String> {
+    let sys_path = game_dir.join("config_sys.json");
+    let Some(sys_val) = load_optional_json_object(&sys_path)? else {
+        return Ok(None);
+    };
+    let Some(raw_player_id) = sys_val
+        .get("playername")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let player_id = validate_player_id(raw_player_id)?.to_string();
+    let raw_cfg_path = resolve_player_dir(game_dir, &player_id)?.join("config_player.json");
+    let Some(player_val) = load_optional_json_object(&raw_cfg_path)? else {
+        return Ok(None);
+    };
+    let player_cfg_path = canonicalize_or_normalize(&raw_cfg_path);
+    let Some(ir_arr) = player_val.get("irconfig").and_then(|v| v.as_array()) else {
+        return Ok(None);
+    };
+
+    let mut ordered_ir_names = Vec::new();
+    let mut disabled_entries = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    for entry in ir_arr {
+        let Some(irname) = entry_irname(entry) else {
+            continue;
+        };
+        if !seen_names.insert(irname.to_string()) {
+            continue;
+        }
+        ordered_ir_names.push(irname.to_string());
+        if !enabled_ir_names.contains(irname) {
+            disabled_entries.push(build_disabled_ir_backup(irname, entry));
+        }
+    }
+
+    if disabled_entries.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(DisabledIrGuardSnapshot {
+        player_id,
+        player_cfg_path,
+        ordered_ir_names,
+        disabled_entries,
+        enabled_ir_names,
+    }))
+}
+
+/// Restores disabled IR accounts in the snapshot-bound `config_player.json` if they were
+/// dropped or had credentials wiped during the game session, preserving relative order, in-session edits,
+/// and never writing across profiles or mixing mismatched identities.
+pub fn restore_disabled_ir_accounts(
+    game_dir: &Path,
+    snapshot: &DisabledIrGuardSnapshot,
+) -> Result<usize, String> {
+    if !snapshot.player_cfg_path.is_file() {
+        return Ok(0);
+    }
+    let sys_path = game_dir.join("config_sys.json");
+    let sys_val = match load_optional_json_object(&sys_path) {
+        Ok(Some(val)) => val,
+        Ok(None) | Err(_) => return Ok(0),
+    };
+    let current_player_id = sys_val
+        .get("playername")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    if current_player_id != Some(snapshot.player_id.as_str()) {
+        return Ok(0);
+    }
+    let Ok(current_player_dir) = resolve_player_dir(game_dir, &snapshot.player_id) else {
+        return Ok(0);
+    };
+    let current_cfg_path = current_player_dir.join("config_player.json");
+    if canonicalize_or_normalize(&current_cfg_path)
+        != canonicalize_or_normalize(&snapshot.player_cfg_path)
+    {
+        return Ok(0);
+    }
+
+    let Some(mut player_val) = load_optional_json_object(&snapshot.player_cfg_path)? else {
+        return Ok(0);
+    };
+    let Some(player_obj) = player_val.as_object_mut() else {
+        return Err(format!(
+            "Invalid JSON object in {}",
+            snapshot.player_cfg_path.display()
+        ));
+    };
+
+    let mut post_irconfig: Vec<Value> = match player_obj.get("irconfig") {
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => {
+            return Err(format!(
+                "Invalid non-array irconfig in {}",
+                snapshot.player_cfg_path.display()
+            ));
+        }
+    };
+
+    let mut pre_index_by_name: HashMap<&str, usize> = HashMap::new();
+    for (idx, name) in snapshot.ordered_ir_names.iter().enumerate() {
+        pre_index_by_name.entry(name.as_str()).or_insert(idx);
+    }
+
+    let mut restored = 0usize;
+    for backup in &snapshot.disabled_entries {
+        let irname = backup.irname.as_str();
+        if snapshot.enabled_ir_names.contains(irname) {
+            continue;
+        }
+
+        if let Some(existing_pos) = post_irconfig
+            .iter()
+            .position(|post_entry| entry_irname(post_entry) == Some(irname))
+        {
+            if backfill_disabled_ir_entry(backup, &mut post_irconfig[existing_pos]) {
+                restored += 1;
+            }
+        } else {
+            let pre_idx = pre_index_by_name
+                .get(irname)
+                .copied()
+                .unwrap_or(usize::MAX);
+            let insert_pos = post_irconfig
+                .iter()
+                .position(|post_entry| {
+                    entry_irname(post_entry)
+                        .and_then(|name| pre_index_by_name.get(name).copied())
+                        .map(|post_pre_idx| post_pre_idx > pre_idx)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(post_irconfig.len());
+            post_irconfig.insert(insert_pos, reconstruct_disabled_ir_entry(backup));
+            restored += 1;
+        }
+    }
+
+    if restored == 0 {
+        return Ok(0);
+    }
+
+    player_obj.insert("irconfig".to_string(), Value::Array(post_irconfig));
+    write_json_atomic(&snapshot.player_cfg_path, &player_val)?;
+    Ok(restored)
 }
 
 /// Switches the active launch player in `config_sys.json` (`playername`) non-destructively and
@@ -1060,6 +1385,571 @@ mod tests {
         assert_eq!(after_true.raw["lnmode"], 0);
         assert_eq!(after_true.raw["name"], "OldRice");
         assert_eq!(fs::read(p_dir.join("score.db")).unwrap(), b"keep-scores");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_ir_guard_restores_dropped_and_wiped_in_order_and_never_resurrects_enabled() {
+        let tmp = std::env::temp_dir().join(format!("raja-ir-guard-{}", uuid::Uuid::new_v4()));
+        let p_active = tmp.join("player").join("ActiveP");
+        let p_other = tmp.join("player").join("OtherP");
+        fs::create_dir_all(&p_active).unwrap();
+        fs::create_dir_all(&p_other).unwrap();
+
+        fs::write(tmp.join("config_sys.json"), r#"{"playername": "ActiveP"}"#).unwrap();
+
+        let active_cfg_path = p_active.join("config_player.json");
+        let other_cfg_path = p_other.join("config_player.json");
+        let other_original = json!({
+            "name": "OtherPlayer",
+            "irconfig": [
+                { "irname": "BMS-IR", "userid": "", "cuserid": "OTHER_ENC", "password": "", "cpassword": "OTHER_PW" }
+            ]
+        });
+        fs::write(&other_cfg_path, serde_json::to_string_pretty(&other_original).unwrap()).unwrap();
+
+        let pre_active = json!({
+            "name": "ActivePlayer",
+            "judgetiming": -3,
+            "irconfig": [
+                { "irname": "BMS-IR", "userid": "", "cuserid": "RAW_CIPHER_USER_1", "password": "", "cpassword": "RAW_CIPHER_PW_1", "irsend": 0, "importscore": true, "importrival": true },
+                { "irname": "MinIR", "userid": "", "cuserid": "MINIR_USER", "password": "", "cpassword": "MINIR_PW", "irsend": 0, "importscore": false, "importrival": true },
+                { "irname": "DreamPro", "userid": "", "cuserid": "DP_USER", "password": "", "cpassword": "DP_PW", "irsend": 1, "importscore": false, "importrival": false }
+            ]
+        });
+        fs::write(&active_cfg_path, serde_json::to_string_pretty(&pre_active).unwrap()).unwrap();
+
+        // Only MinIR is enabled; BMS-IR and DreamPro are disabled.
+        let mut enabled = HashSet::new();
+        enabled.insert("MinIR".to_string());
+
+        let snap = capture_disabled_ir_snapshot(&tmp, enabled.clone())
+            .unwrap()
+            .expect("snapshot must be captured when disabled IR accounts exist");
+        assert_eq!(snap.player_id, "ActiveP");
+        assert_eq!(snap.ordered_ir_names.len(), 3);
+        assert_eq!(snap.disabled_entries.len(), 2);
+        assert_eq!(
+            snap.player_cfg_path,
+            canonicalize_or_normalize(&active_cfg_path)
+        );
+
+        // Case 1: Nothing dropped or wiped -> restore_disabled_ir_accounts returns Ok(0) and skips disk write.
+        let before_bytes = fs::read(&active_cfg_path).unwrap();
+        assert_eq!(restore_disabled_ir_accounts(&tmp, &snap).unwrap(), 0);
+        assert_eq!(fs::read(&active_cfg_path).unwrap(), before_bytes);
+
+        // Case 2: Simulate game session:
+        // - User deleted enabled MinIR in-game (must NOT be resurrected)
+        // - Game dropped disabled BMS-IR completely
+        // - Game kept DreamPro but wiped its credentials empty
+        // - User changed judgetiming to +5 and added LR2IR
+        let post_active = json!({
+            "name": "ActivePlayer",
+            "judgetiming": 5,
+            "irconfig": [
+                { "irname": "LR2IR", "userid": "", "cuserid": "LR2_U", "password": "", "cpassword": "LR2_P" },
+                { "irname": "DreamPro", "userid": "", "cuserid": "", "password": "", "cpassword": "", "irsend": 1 }
+            ]
+        });
+        fs::write(&active_cfg_path, serde_json::to_string_pretty(&post_active).unwrap()).unwrap();
+
+        let restored_count = restore_disabled_ir_accounts(&tmp, &snap).unwrap();
+        assert_eq!(restored_count, 2);
+
+        let final_active: Value = parse_tolerant_json(&active_cfg_path).unwrap();
+        assert_eq!(final_active["judgetiming"], 5);
+        assert_eq!(final_active["name"], "ActivePlayer");
+        let irs = final_active["irconfig"].as_array().unwrap();
+        let names: Vec<&str> = irs.iter().filter_map(|v| v["irname"].as_str()).collect();
+        // BMS-IR was before DreamPro in pre_irconfig; MinIR must NOT be resurrected; LR2IR kept.
+        assert_eq!(names, vec!["LR2IR", "BMS-IR", "DreamPro"]);
+        assert_eq!(irs[1]["cuserid"], "RAW_CIPHER_USER_1");
+        assert_eq!(irs[1]["cpassword"], "RAW_CIPHER_PW_1");
+        assert_eq!(irs[2]["cuserid"], "DP_USER");
+        assert_eq!(irs[2]["cpassword"], "DP_PW");
+
+        // OtherP remained completely untouched
+        let final_other: Value = parse_tolerant_json(&other_cfg_path).unwrap();
+        assert_eq!(final_other, other_original);
+
+        // Case 3: When all stored IRs are enabled, capture_disabled_ir_snapshot returns Ok(None)
+        let mut all_enabled = HashSet::new();
+        all_enabled.insert("LR2IR".to_string());
+        all_enabled.insert("BMS-IR".to_string());
+        all_enabled.insert("DreamPro".to_string());
+        assert!(capture_disabled_ir_snapshot(&tmp, all_enabled).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_ir_guard_binds_resolved_path_and_skips_cross_root_or_missing_config() {
+        let tmp = std::env::temp_dir().join(format!("raja-ir-path-bind-{}", uuid::Uuid::new_v4()));
+        let profiles_dir = tmp.join("profiles").join("PlayerA");
+        let fallback_dir = tmp.join("player").join("PlayerA");
+        fs::create_dir_all(&profiles_dir).unwrap();
+        fs::create_dir_all(&fallback_dir).unwrap();
+
+        let sys_path = tmp.join("config_sys.json");
+        fs::write(
+            &sys_path,
+            serde_json::to_string_pretty(&json!({
+                "playername": "PlayerA",
+                "playerpath": "profiles"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let profiles_cfg_path = profiles_dir.join("config_player.json");
+        let fallback_cfg_path = fallback_dir.join("config_player.json");
+
+        fs::write(
+            &profiles_cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "name": "Player A",
+                "irconfig": [
+                    { "irname": "FakeIR-1", "cuserid": "FAKE_PROFILES_U", "cpassword": "FAKE_PROFILES_P", "irsend": 0 }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Separate profile under default player/ root with wiped FakeIR-1 (must NEVER be written).
+        let fallback_wiped = json!({
+            "name": "Player A Fallback",
+            "irconfig": [
+                { "irname": "FakeIR-1", "cuserid": "", "cpassword": "", "irsend": 0 }
+            ]
+        });
+        fs::write(
+            &fallback_cfg_path,
+            serde_json::to_string_pretty(&fallback_wiped).unwrap(),
+        )
+        .unwrap();
+        let fallback_bytes_before = fs::read(&fallback_cfg_path).unwrap();
+
+        let snap = capture_disabled_ir_snapshot(&tmp, HashSet::new())
+            .unwrap()
+            .expect("snapshot must be captured");
+        assert_eq!(
+            snap.player_cfg_path,
+            canonicalize_or_normalize(&profiles_cfg_path)
+        );
+
+        // Simulate wipe on the captured file too.
+        fs::write(
+            &profiles_cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "name": "Player A",
+                "irconfig": [
+                    { "irname": "FakeIR-1", "cuserid": "", "cpassword": "", "irsend": 0 }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let profiles_wiped_bytes = fs::read(&profiles_cfg_path).unwrap();
+
+        // 1. Switch playerpath to "player" -> bound path mismatches resolved path -> Ok(0), both untouched.
+        fs::write(
+            &sys_path,
+            serde_json::to_string_pretty(&json!({
+                "playername": "PlayerA",
+                "playerpath": "player"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restore_disabled_ir_accounts(&tmp, &snap).unwrap(), 0);
+        assert_eq!(fs::read(&fallback_cfg_path).unwrap(), fallback_bytes_before);
+        assert_eq!(fs::read(&profiles_cfg_path).unwrap(), profiles_wiped_bytes);
+
+        // 2. Switch playername to another player under "profiles" -> Ok(0), untouched.
+        fs::write(
+            &sys_path,
+            serde_json::to_string_pretty(&json!({
+                "playername": "PlayerB",
+                "playerpath": "profiles"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restore_disabled_ir_accounts(&tmp, &snap).unwrap(), 0);
+        assert_eq!(fs::read(&profiles_cfg_path).unwrap(), profiles_wiped_bytes);
+
+        // 3. Corrupt / invalid config_sys.json -> Ok(0), untouched.
+        fs::write(&sys_path, b"{ invalid json").unwrap();
+        assert_eq!(restore_disabled_ir_accounts(&tmp, &snap).unwrap(), 0);
+        assert_eq!(fs::read(&profiles_cfg_path).unwrap(), profiles_wiped_bytes);
+
+        // 4. Missing config_sys.json -> Ok(0), untouched.
+        fs::remove_file(&sys_path).unwrap();
+        assert_eq!(restore_disabled_ir_accounts(&tmp, &snap).unwrap(), 0);
+        assert_eq!(fs::read(&profiles_cfg_path).unwrap(), profiles_wiped_bytes);
+
+        // 5. Valid config_sys.json matching player/path, but bound config_player.json missing -> Ok(0).
+        fs::write(
+            &sys_path,
+            serde_json::to_string_pretty(&json!({
+                "playername": "PlayerA",
+                "playerpath": "profiles"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(&profiles_cfg_path).unwrap();
+        assert_eq!(restore_disabled_ir_accounts(&tmp, &snap).unwrap(), 0);
+        assert_eq!(fs::read(&fallback_cfg_path).unwrap(), fallback_bytes_before);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_ir_guard_sanitizes_snapshot_and_backfills_preserving_session_edits() {
+        let tmp = std::env::temp_dir().join(format!("raja-ir-sanitize-{}", uuid::Uuid::new_v4()));
+        let p_dir = tmp.join("player").join("FakeUser");
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::write(tmp.join("config_sys.json"), r#"{"playername": "FakeUser"}"#).unwrap();
+
+        let cfg_path = p_dir.join("config_player.json");
+        let pre_cfg = json!({
+            "name": "FakeUser",
+            "irconfig": [
+                {
+                    "irname": "FakeIR-Dropped",
+                    "userid": "LEGACY_PLAIN_U1",
+                    "password": "LEGACY_PLAIN_P1",
+                    "cuserid": "FAKE_ENC_U1",
+                    "cpassword": "FAKE_ENC_P1",
+                    "irsend": 0,
+                    "importscore": true,
+                    "customFlag": "keep-me"
+                },
+                {
+                    "irname": "FakeIR-Enabled",
+                    "userid": "",
+                    "password": "",
+                    "cuserid": "FAKE_ENABLED_U",
+                    "cpassword": "FAKE_ENABLED_P"
+                },
+                {
+                    "irname": "FakeIR-Partial",
+                    "userid": "LEGACY_PLAIN_U2",
+                    "password": "LEGACY_PLAIN_P2",
+                    "cuserid": "FAKE_ENC_U2",
+                    "cpassword": "FAKE_ENC_P2",
+                    "irsend": 0,
+                    "importscore": false,
+                    "importrival": true
+                },
+                {
+                    "irname": "FakeIR-BothWiped",
+                    "cuserid": "FAKE_ENC_U3",
+                    "cpassword": "FAKE_ENC_P3",
+                    "irsend": 1
+                }
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&pre_cfg).unwrap()).unwrap();
+
+        let mut enabled = HashSet::new();
+        enabled.insert("FakeIR-Enabled".to_string());
+
+        let snap = capture_disabled_ir_snapshot(&tmp, enabled)
+            .unwrap()
+            .expect("snapshot must be captured");
+
+        assert_eq!(snap.disabled_entries.len(), 3);
+        assert_eq!(
+            snap.ordered_ir_names,
+            vec![
+                "FakeIR-Dropped",
+                "FakeIR-Enabled",
+                "FakeIR-Partial",
+                "FakeIR-BothWiped"
+            ]
+        );
+
+        // Debug output must omit/redact all secrets and legacy plaintext credentials.
+        let debug_str = format!("{:?}", snap);
+        assert!(debug_str.contains("[REDACTED]"));
+        for secret in [
+            "LEGACY_PLAIN_U1",
+            "LEGACY_PLAIN_P1",
+            "LEGACY_PLAIN_U2",
+            "LEGACY_PLAIN_P2",
+            "FAKE_ENC_U1",
+            "FAKE_ENC_P1",
+            "FAKE_ENC_U2",
+            "FAKE_ENC_P2",
+            "FAKE_ENC_U3",
+            "FAKE_ENC_P3",
+            "FAKE_ENABLED_U",
+            "FAKE_ENABLED_P",
+        ] {
+            assert!(
+                !debug_str.contains(secret),
+                "Debug output leaked secret '{}': {}",
+                secret,
+                debug_str
+            );
+        }
+
+        // Simulate session changes:
+        // - FakeIR-Enabled deleted (must NOT resurrect)
+        // - FakeIR-Dropped dropped (must restore in order without legacy plaintext fields)
+        // - FakeIR-Partial kept cuserid, wiped cpassword, edited irsend/importscore, added syncFavorite + unknownExtra
+        // - FakeIR-BothWiped wiped both cuserid and cpassword, edited irsend, added sessionNote
+        let post_cfg = json!({
+            "name": "FakeUser",
+            "irconfig": [
+                {
+                    "irname": "FakeIR-Partial",
+                    "userid": "",
+                    "password": "",
+                    "cuserid": "FAKE_ENC_U2",
+                    "cpassword": "",
+                    "irsend": 2,
+                    "importscore": true,
+                    "importrival": true,
+                    "syncFavorite": true,
+                    "unknownExtra": { "k": 42 }
+                },
+                {
+                    "irname": "FakeIR-BothWiped",
+                    "cuserid": "",
+                    "cpassword": "",
+                    "irsend": 3,
+                    "sessionNote": "edited"
+                }
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&post_cfg).unwrap()).unwrap();
+
+        let restored = restore_disabled_ir_accounts(&tmp, &snap).unwrap();
+        assert_eq!(restored, 3);
+
+        let final_cfg: Value = parse_tolerant_json(&cfg_path).unwrap();
+        let irs = final_cfg["irconfig"].as_array().unwrap();
+        let names: Vec<&str> = irs.iter().filter_map(|v| v["irname"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["FakeIR-Dropped", "FakeIR-Partial", "FakeIR-BothWiped"]
+        );
+
+        // Dropped entry restored without plaintext userid/password
+        assert_eq!(irs[0]["cuserid"], "FAKE_ENC_U1");
+        assert_eq!(irs[0]["cpassword"], "FAKE_ENC_P1");
+        assert_eq!(irs[0]["irsend"], 0);
+        assert_eq!(irs[0]["importscore"], true);
+        assert_eq!(irs[0]["customFlag"], "keep-me");
+        assert!(irs[0].get("userid").is_none());
+        assert!(irs[0].get("password").is_none());
+
+        // Partial backfill preserved all session edits and unknown fields
+        assert_eq!(irs[1]["cuserid"], "FAKE_ENC_U2");
+        assert_eq!(irs[1]["cpassword"], "FAKE_ENC_P2");
+        assert_eq!(irs[1]["irsend"], 2);
+        assert_eq!(irs[1]["importscore"], true);
+        assert_eq!(irs[1]["importrival"], true);
+        assert_eq!(irs[1]["syncFavorite"], true);
+        assert_eq!(irs[1]["unknownExtra"], json!({ "k": 42 }));
+
+        // Both wiped restored while preserving session edits
+        assert_eq!(irs[2]["cuserid"], "FAKE_ENC_U3");
+        assert_eq!(irs[2]["cpassword"], "FAKE_ENC_P3");
+        assert_eq!(irs[2]["irsend"], 3);
+        assert_eq!(irs[2]["sessionNote"], "edited");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_ir_guard_never_mixes_mismatched_identity() {
+        let tmp = std::env::temp_dir().join(format!("raja-ir-mismatch-{}", uuid::Uuid::new_v4()));
+        let p_dir = tmp.join("player").join("FakeUser");
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::write(tmp.join("config_sys.json"), r#"{"playername": "FakeUser"}"#).unwrap();
+
+        let cfg_path = p_dir.join("config_player.json");
+        let pre_cfg = json!({
+            "name": "FakeUser",
+            "irconfig": [
+                {
+                    "irname": "FakeIR-SwitchedUser",
+                    "cuserid": "OLD_ENC_U1",
+                    "cpassword": "OLD_ENC_P1",
+                    "irsend": 0
+                },
+                {
+                    "irname": "FakeIR-SwitchedPass",
+                    "cuserid": "OLD_ENC_U2",
+                    "cpassword": "OLD_ENC_P2",
+                    "irsend": 0
+                },
+                {
+                    "irname": "FakeIR-PlainUser",
+                    "cuserid": "OLD_ENC_U3",
+                    "cpassword": "OLD_ENC_P3",
+                    "irsend": 0
+                }
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&pre_cfg).unwrap()).unwrap();
+
+        let snap = capture_disabled_ir_snapshot(&tmp, HashSet::new())
+            .unwrap()
+            .expect("snapshot must be captured");
+
+        // User switched accounts in-session on all three entries
+        let post_cfg = json!({
+            "name": "FakeUser",
+            "irconfig": [
+                {
+                    "irname": "FakeIR-SwitchedUser",
+                    "cuserid": "NEW_ENC_U1",
+                    "cpassword": "",
+                    "irsend": 2
+                },
+                {
+                    "irname": "FakeIR-SwitchedPass",
+                    "cuserid": "",
+                    "cpassword": "NEW_ENC_P2",
+                    "irsend": 2
+                },
+                {
+                    "irname": "FakeIR-PlainUser",
+                    "userid": "PLAIN_NEW_U3",
+                    "cuserid": "",
+                    "cpassword": "",
+                    "irsend": 2
+                }
+            ]
+        });
+        let post_bytes = serde_json::to_string_pretty(&post_cfg).unwrap();
+        fs::write(&cfg_path, &post_bytes).unwrap();
+
+        let restored = restore_disabled_ir_accounts(&tmp, &snap).unwrap();
+        assert_eq!(restored, 0);
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), post_bytes);
+
+        let final_cfg: Value = parse_tolerant_json(&cfg_path).unwrap();
+        let irs = final_cfg["irconfig"].as_array().unwrap();
+        assert_eq!(irs[0]["cuserid"], "NEW_ENC_U1");
+        assert_eq!(irs[0]["cpassword"], "");
+        assert_eq!(irs[1]["cuserid"], "");
+        assert_eq!(irs[1]["cpassword"], "NEW_ENC_P2");
+        assert_eq!(irs[2]["userid"], "PLAIN_NEW_U3");
+        assert_eq!(irs[2]["cpassword"], "");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_ir_guard_never_backfills_password_when_backup_had_no_userid() {
+        let tmp = std::env::temp_dir().join(format!("raja-ir-only-pw-{}", uuid::Uuid::new_v4()));
+        let p_dir = tmp.join("player").join("FakeUser");
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::write(tmp.join("config_sys.json"), r#"{"playername": "FakeUser"}"#).unwrap();
+
+        let cfg_path = p_dir.join("config_player.json");
+        let pre_cfg = json!({
+            "name": "FakeUser",
+            "irconfig": [
+                {
+                    "irname": "FakeIR-OnlyPw",
+                    "cpassword": "ENC_OLD_PW",
+                    "irsend": 0
+                }
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&pre_cfg).unwrap()).unwrap();
+
+        let snap = capture_disabled_ir_snapshot(&tmp, HashSet::new())
+            .unwrap()
+            .expect("snapshot must be captured");
+
+        let post_cfg = json!({
+            "name": "FakeUser",
+            "irconfig": [
+                {
+                    "irname": "FakeIR-OnlyPw",
+                    "cuserid": "ENC_NEW_USER",
+                    "cpassword": "",
+                    "irsend": 2
+                }
+            ]
+        });
+        let post_bytes = serde_json::to_string_pretty(&post_cfg).unwrap();
+        fs::write(&cfg_path, &post_bytes).unwrap();
+
+        let restored = restore_disabled_ir_accounts(&tmp, &snap).unwrap();
+        assert_eq!(restored, 0);
+        let raw_after = fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(raw_after, post_bytes);
+        assert!(!raw_after.contains("ENC_OLD_PW"));
+
+        let final_cfg: Value = parse_tolerant_json(&cfg_path).unwrap();
+        assert_eq!(final_cfg, post_cfg);
+        let irs = final_cfg["irconfig"].as_array().unwrap();
+        assert_eq!(irs[0]["cuserid"], "ENC_NEW_USER");
+        assert_eq!(irs[0]["cpassword"], "");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_ir_guard_never_backfills_userid_when_backup_had_no_password() {
+        let tmp = std::env::temp_dir().join(format!("raja-ir-only-uid-{}", uuid::Uuid::new_v4()));
+        let p_dir = tmp.join("player").join("FakeUser");
+        fs::create_dir_all(&p_dir).unwrap();
+        fs::write(tmp.join("config_sys.json"), r#"{"playername": "FakeUser"}"#).unwrap();
+
+        let cfg_path = p_dir.join("config_player.json");
+        let pre_cfg = json!({
+            "name": "FakeUser",
+            "irconfig": [
+                {
+                    "irname": "FakeIR-OnlyUid",
+                    "cuserid": "ENC_OLD_USER",
+                    "irsend": 0
+                }
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&pre_cfg).unwrap()).unwrap();
+
+        let snap = capture_disabled_ir_snapshot(&tmp, HashSet::new())
+            .unwrap()
+            .expect("snapshot must be captured");
+
+        let post_cfg = json!({
+            "name": "FakeUser",
+            "irconfig": [
+                {
+                    "irname": "FakeIR-OnlyUid",
+                    "cpassword": "ENC_NEW_PW",
+                    "irsend": 2
+                }
+            ]
+        });
+        let post_bytes = serde_json::to_string_pretty(&post_cfg).unwrap();
+        fs::write(&cfg_path, &post_bytes).unwrap();
+
+        let restored = restore_disabled_ir_accounts(&tmp, &snap).unwrap();
+        assert_eq!(restored, 0);
+        let raw_after = fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(raw_after, post_bytes);
+        assert!(!raw_after.contains("ENC_OLD_USER"));
+
+        let final_cfg: Value = parse_tolerant_json(&cfg_path).unwrap();
+        assert_eq!(final_cfg, post_cfg);
+        let irs = final_cfg["irconfig"].as_array().unwrap();
+        assert!(irs[0].get("cuserid").is_none());
+        assert_eq!(irs[0]["cpassword"], "ENC_NEW_PW");
 
         let _ = fs::remove_dir_all(&tmp);
     }

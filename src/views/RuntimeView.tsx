@@ -24,7 +24,10 @@ import {
 } from "../components/ui";
 import type { Translations } from "../i18n";
 import {
+  applyGcPresetToExtraArgs,
   getPerfFlagOverrides,
+  hasExplicitGcCollectorFlag,
+  normalizeGcPreset,
   normalizeWasapiMode,
   type GameInstance,
   type GameScanResult,
@@ -53,6 +56,45 @@ export const RuntimeView: React.FC<Props> = ({
   notify,
 }) => {
   const wasapiMode = normalizeWasapiMode(instance.wasapiMode);
+  const gcPreset = normalizeGcPreset(instance.gcPreset);
+  const hasManualGcFlag = hasExplicitGcCollectorFlag(instance);
+  const [zgcProbeState, setZgcProbeState] = React.useState<
+    "idle" | "checking" | "supported" | "unsupported"
+  >("idle");
+  React.useEffect(() => {
+    if (gcPreset !== "zgc") {
+      setZgcProbeState("idle");
+      return;
+    }
+    let cancelled = false;
+    setZgcProbeState("checking");
+    api
+      .probeInstanceZgcSupport(
+        instance.gameDir,
+        instance.runtimeMode,
+        instance.customJavaPath,
+        instance.selectedCoreJar ?? null
+      )
+      .then((res) => {
+        if (!cancelled) {
+          setZgcProbeState(res.supported ? "supported" : "unsupported");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setZgcProbeState("unsupported");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    gcPreset,
+    instance.gameDir,
+    instance.runtimeMode,
+    instance.customJavaPath,
+    instance.selectedCoreJar,
+  ]);
   const windowsRawKeyboard = Boolean(instance.windowsRawKeyboard);
   const audioDiagnostics = Boolean(instance.audioDiagnostics);
   const perfOverrides = getPerfFlagOverrides(instance);
@@ -235,6 +277,49 @@ export const RuntimeView: React.FC<Props> = ({
                 <option value="normal">{t.runtime.prioNormal}</option>
                 <option value="above_normal">{t.runtime.prioAbove}</option>
                 <option value="high">{t.runtime.prioHigh}</option>
+              </select>
+            }
+          />
+          <SettingsRow
+            title={
+              <span className="flex items-center gap-2 flex-wrap">
+                <span>{t.runtime.gcPreset}</span>
+                {gcPreset === "zgc" && zgcProbeState === "checking" ? (
+                  <Badge tone="neutral">{t.runtime.zgcChecking}</Badge>
+                ) : gcPreset === "zgc" && zgcProbeState === "unsupported" ? (
+                  <Badge tone="warn">{t.runtime.zgcUnsupported}</Badge>
+                ) : gcPreset === "zgc" && zgcProbeState === "supported" ? (
+                  <Badge tone="accent" className="font-mono text-[10px]">
+                    -XX:+UseZGC
+                  </Badge>
+                ) : gcPreset === "auto-zgc" && hasManualGcFlag ? (
+                  <Badge tone="neutral">{t.runtime.autoZgcManualOverride}</Badge>
+                ) : gcPreset === "g1-lowpause" ? (
+                  <Badge tone="accent" className="font-mono text-[10px]">
+                    G1GC · 10ms
+                  </Badge>
+                ) : null}
+              </span>
+            }
+            control={
+              <select
+                value={gcPreset}
+                aria-label={t.runtime.gcPreset}
+                onChange={(e) => {
+                  const next = normalizeGcPreset(e.target.value);
+                  if (next === gcPreset) return;
+                  onUpdateInstance({
+                    ...instance,
+                    gcPreset: next,
+                    jvmExtraArgs: applyGcPresetToExtraArgs(instance.jvmExtraArgs || "", next),
+                  });
+                }}
+                className="fluent-input h-8 px-2.5 text-[12px] w-72"
+              >
+                <option value="default">{t.runtime.gcDefault}</option>
+                <option value="auto-zgc">{t.runtime.gcAutoZgc}</option>
+                <option value="zgc">{t.runtime.gcZgc}</option>
+                <option value="g1-lowpause">{t.runtime.gcG1LowPause}</option>
               </select>
             }
           />

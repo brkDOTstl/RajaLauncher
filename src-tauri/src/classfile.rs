@@ -10,6 +10,21 @@ pub struct IrClassMetadata {
     pub implements_ir: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassFileHeader {
+    pub major: u16,
+    pub super_class: Option<String>,
+}
+
+/// Converts a JVM class file major version (e.g. 52, 61, 65) to its Java feature version (8, 17, 21).
+pub fn class_major_to_java_version(major: u16) -> u16 {
+    if major >= 45 {
+        major - 44
+    } else {
+        8
+    }
+}
+
 #[derive(Debug, Clone)]
 enum CpEntry {
     Empty,
@@ -59,13 +74,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn parse_constant_pool(c: &mut Cursor<'_>) -> Option<Vec<CpEntry>> {
+fn parse_constant_pool(c: &mut Cursor<'_>) -> Option<(u16, Vec<CpEntry>)> {
     let magic = c.read_u4()?;
     if magic != 0xCAFEBABE {
         return None;
     }
     let _minor = c.read_u2()?;
-    let _major = c.read_u2()?;
+    let major = c.read_u2()?;
     let cp_count = c.read_u2()? as usize;
 
     let mut cp = vec![CpEntry::Empty; cp_count];
@@ -129,7 +144,34 @@ fn parse_constant_pool(c: &mut Cursor<'_>) -> Option<Vec<CpEntry>> {
         }
         idx += 1;
     }
-    Some(cp)
+    Some((major, cp))
+}
+
+/// Reads the class file major version and resolved internal `super_class` name from `.class` bytes.
+pub fn read_class_header(bytes: &[u8]) -> Option<ClassFileHeader> {
+    let mut c = Cursor::new(bytes);
+    let (major, cp) = parse_constant_pool(&mut c)?;
+    let _access_flags = c.read_u2()?;
+    let _this_class = c.read_u2()?;
+    let super_class_idx = c.read_u2()?;
+    let super_class = cp_class_name(&cp, super_class_idx).map(|s| s.to_string());
+    Some(ClassFileHeader { major, super_class })
+}
+
+/// Returns true if the `.class` constant pool references any of `targets`
+/// (either via a `Class` entry or inside a `Utf8` entry such as a field/method descriptor).
+pub fn class_references_any(bytes: &[u8], targets: &[&str]) -> bool {
+    let mut c = Cursor::new(bytes);
+    let Some((_major, cp)) = parse_constant_pool(&mut c) else {
+        return false;
+    };
+    cp.iter().any(|entry| match entry {
+        CpEntry::ClassRef(idx) => cp_utf8(&cp, *idx)
+            .map(|name| targets.contains(&name))
+            .unwrap_or(false),
+        CpEntry::Utf8(s) => targets.iter().any(|t| s.contains(t)),
+        _ => false,
+    })
 }
 
 fn cp_utf8(cp: &[CpEntry], i: u16) -> Option<&str> {
@@ -155,7 +197,7 @@ fn cp_string_literal(cp: &[CpEntry], i: u16) -> Option<&str> {
 
 pub fn parse_ir_class(bytes: &[u8]) -> Option<IrClassMetadata> {
     let mut c = Cursor::new(bytes);
-    let cp = parse_constant_pool(&mut c)?;
+    let (_major, cp) = parse_constant_pool(&mut c)?;
 
     let get_utf8 = |i: u16| -> Option<&str> { cp_utf8(&cp, i) };
     let get_class_name = |i: u16| -> Option<&str> { cp_class_name(&cp, i) };
@@ -246,7 +288,7 @@ const HTTP_DOWNLOAD_SOURCE_META_DESC: &str = "Lbms/tool/mdprocessor/HttpDownload
 /// whose `META: HttpDownloadSourceMeta` static field is referenced by `HttpDownloadProcessor.class`.
 pub fn parse_http_download_source_classes(bytes: &[u8]) -> Option<Vec<String>> {
     let mut c = Cursor::new(bytes);
-    let cp = parse_constant_pool(&mut c)?;
+    let (_major, cp) = parse_constant_pool(&mut c)?;
 
     let mut classes = Vec::new();
     for entry in &cp {
@@ -275,7 +317,7 @@ pub fn parse_http_download_source_classes(bytes: &[u8]) -> Option<Vec<String>> {
 /// static initializer (`new HttpDownloadSourceMeta("<name>", ...)`).
 pub fn parse_download_source_meta_name(bytes: &[u8]) -> Option<String> {
     let mut c = Cursor::new(bytes);
-    let cp = parse_constant_pool(&mut c)?;
+    let (_major, cp) = parse_constant_pool(&mut c)?;
 
     let _access_flags = c.read_u2()?;
     let _this_class = c.read_u2()?;
@@ -347,4 +389,106 @@ pub fn parse_download_source_meta_name(bytes: &[u8]) -> Option<String> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_header_class(major: u16, this_cls: &str, super_cls: Option<&str>, extra_ref: Option<&str>) -> Vec<u8> {
+        let mut cp_bytes = Vec::new();
+        let mut idx = 1u16;
+        let push_utf8 = |buf: &mut Vec<u8>, s: &str, i: &mut u16| -> u16 {
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+            let cur = *i;
+            *i += 1;
+            cur
+        };
+        let push_cls = |buf: &mut Vec<u8>, u: u16, i: &mut u16| -> u16 {
+            buf.push(7);
+            buf.extend_from_slice(&u.to_be_bytes());
+            let cur = *i;
+            *i += 1;
+            cur
+        };
+
+        let u_this = push_utf8(&mut cp_bytes, this_cls, &mut idx);
+        let c_this = push_cls(&mut cp_bytes, u_this, &mut idx);
+        let c_super = if let Some(s) = super_cls {
+            let u_super = push_utf8(&mut cp_bytes, s, &mut idx);
+            push_cls(&mut cp_bytes, u_super, &mut idx)
+        } else {
+            0
+        };
+        if let Some(ext) = extra_ref {
+            let u_ext = push_utf8(&mut cp_bytes, ext, &mut idx);
+            let _ = push_cls(&mut cp_bytes, u_ext, &mut idx);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&major.to_be_bytes());
+        out.extend_from_slice(&idx.to_be_bytes());
+        out.extend_from_slice(&cp_bytes);
+        out.extend_from_slice(&0x0021u16.to_be_bytes()); // access_flags
+        out.extend_from_slice(&c_this.to_be_bytes());
+        out.extend_from_slice(&c_super.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn reads_class_header_and_maps_java_versions() {
+        assert_eq!(class_major_to_java_version(52), 8);
+        assert_eq!(class_major_to_java_version(61), 17);
+        assert_eq!(class_major_to_java_version(65), 21);
+        assert_eq!(class_major_to_java_version(44), 8);
+
+        assert_eq!(read_class_header(b"stub"), None);
+
+        let fx_cls = build_header_class(
+            61,
+            "bms/player/beatoraja/MainLoader",
+            Some("javafx/application/Application"),
+            None,
+        );
+        assert_eq!(
+            read_class_header(&fx_cls),
+            Some(ClassFileHeader {
+                major: 61,
+                super_class: Some("javafx/application/Application".to_string()),
+            })
+        );
+
+        let obj_cls = build_header_class(
+            65,
+            "bms/player/beatoraja/DesktopLauncher",
+            Some("java/lang/Object"),
+            None,
+        );
+        assert_eq!(
+            read_class_header(&obj_cls),
+            Some(ClassFileHeader {
+                major: 65,
+                super_class: Some("java/lang/Object".to_string()),
+            })
+        );
+
+        let web_cls = build_header_class(
+            61,
+            "bms/player/beatoraja/launcher/PlayConfigurationView$1",
+            Some("java/lang/Object"),
+            Some("javafx/scene/web/WebView"),
+        );
+        assert!(class_references_any(
+            &web_cls,
+            &["javafx/scene/web/WebView", "javafx/scene/web/WebEngine"]
+        ));
+        assert!(!class_references_any(
+            &fx_cls,
+            &["javafx/scene/web/WebView", "javafx/scene/web/WebEngine"]
+        ));
+    }
 }

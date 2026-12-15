@@ -1,4 +1,6 @@
-use crate::classfile::parse_ir_class;
+use crate::classfile::{
+    class_major_to_java_version, class_references_any, parse_ir_class, read_class_header,
+};
 use crate::models::{
     BatImportSuggestion, BuiltinIrInfo, CoreJarInfo, GameScanResult, IrPluginInfo, ModAgentConfig,
     PlayerProfileSummary,
@@ -49,6 +51,123 @@ pub fn read_jar_manifest(path: &Path) -> Option<HashMap<String, String>> {
     Some(map)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CoreLaunchTarget {
+    pub has_desktop_launcher: bool,
+    pub requires_javafx: bool,
+    pub requires_javafx_web: bool,
+    pub required_java_major: Option<u16>,
+    pub builtin_ir_names: Vec<String>,
+}
+
+fn collect_builtin_irs_from_archive(archive: &mut ZipArchive<File>) -> Vec<BuiltinIrInfo> {
+    let mut builtin_irs = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        let name = entry.name().to_string();
+        let basename = name.rsplit('/').next().unwrap_or(&name);
+        if name.starts_with("bms/player/beatoraja/ir/")
+            && name.ends_with(".class")
+            && !name.contains('$')
+            && basename != "IRConnection.class"
+            && basename != "IRConnectionManager.class"
+        {
+            let mut buf = Vec::new();
+            if entry.read_to_end(&mut buf).is_ok() {
+                if let Some(ir_meta) = parse_ir_class(&buf) {
+                    if ir_meta.implements_ir {
+                        if let Some(ir_name) = ir_meta.name {
+                            builtin_irs.push(BuiltinIrInfo {
+                                name: ir_name,
+                                home_url: ir_meta.home.unwrap_or_default(),
+                                class_name: ir_meta.class_name,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    builtin_irs
+}
+
+/// Inspects a core JAR's entry class (`DesktopLauncher` or `MainLoader`) and built-in IR classes.
+pub fn inspect_core_launch_target(core_jar: &Path, mode: &str) -> CoreLaunchTarget {
+    let Ok(file) = File::open(core_jar) else {
+        return CoreLaunchTarget::default();
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return CoreLaunchTarget::default();
+    };
+
+    let has_desktop_launcher = archive
+        .by_name("bms/player/beatoraja/DesktopLauncher.class")
+        .is_ok();
+    let entry_name = if has_desktop_launcher && mode != "config" {
+        "bms/player/beatoraja/DesktopLauncher.class"
+    } else {
+        "bms/player/beatoraja/MainLoader.class"
+    };
+
+    let uses_javafx_ui = !has_desktop_launcher || mode == "config";
+    let mut required_java_major = None;
+    let mut requires_javafx = false;
+    if let Ok(mut entry) = archive.by_name(entry_name) {
+        let mut buf = Vec::new();
+        if entry.read_to_end(&mut buf).is_ok() {
+            if let Some(hdr) = read_class_header(&buf) {
+                required_java_major = Some(class_major_to_java_version(hdr.major));
+                if uses_javafx_ui {
+                    requires_javafx = hdr.super_class.as_deref()
+                        == Some("javafx/application/Application")
+                        || mode == "config";
+                } else {
+                    requires_javafx = false;
+                }
+            }
+        }
+    }
+
+    let requires_javafx_web = if uses_javafx_ui {
+        [
+            "bms/player/beatoraja/launcher/PlayConfigurationView$1.class",
+            "bms/player/beatoraja/launcher/PlayConfigurationView.class",
+        ]
+        .iter()
+        .any(|cls_path| {
+            archive
+                .by_name(cls_path)
+                .ok()
+                .and_then(|mut entry| {
+                    let mut buf = Vec::new();
+                    entry.read_to_end(&mut buf).ok()?;
+                    Some(class_references_any(
+                        &buf,
+                        &["javafx/scene/web/WebView", "javafx/scene/web/WebEngine"],
+                    ))
+                })
+                .unwrap_or(false)
+        })
+    } else {
+        false
+    };
+
+    let builtin_ir_names = collect_builtin_irs_from_archive(&mut archive)
+        .into_iter()
+        .map(|ir| ir.name)
+        .collect();
+
+    CoreLaunchTarget {
+        has_desktop_launcher,
+        requires_javafx,
+        requires_javafx_web,
+        required_java_major,
+        builtin_ir_names,
+    }
+}
+
 /// Returns true if the core JAR contains `bms/player/beatoraja/DesktopLauncher.class` (beatoraja 0.9.0+ / beatoraja-perf).
 pub fn jar_has_desktop_launcher(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
@@ -85,34 +204,7 @@ fn inspect_core_jar(path: &Path, rel_path: &str) -> Option<CoreJarInfo> {
     let main_class = manifest.get("Main-Class").cloned();
 
     // Scan for built-in IRConnection classes inside the core jar
-    let mut builtin_irs = Vec::new();
-    for i in 0..archive.len() {
-        let Ok(mut entry) = archive.by_index(i) else {
-            continue;
-        };
-        let name = entry.name().to_string();
-        if name.starts_with("bms/player/beatoraja/ir/")
-            && name.ends_with(".class")
-            && !name.contains('$')
-            && !name.ends_with("IRConnection.class")
-            && !name.ends_with("IRConnectionManager.class")
-        {
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() {
-                if let Some(ir_meta) = parse_ir_class(&buf) {
-                    if ir_meta.implements_ir {
-                        if let Some(ir_name) = ir_meta.name {
-                            builtin_irs.push(BuiltinIrInfo {
-                                name: ir_name,
-                                home_url: ir_meta.home.unwrap_or_default(),
-                                class_name: ir_meta.class_name,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let builtin_irs = collect_builtin_irs_from_archive(&mut archive);
 
     let file_name = path
         .file_name()
@@ -635,5 +727,172 @@ pub fn scan_game_directory(
         runtimes,
         has_config_sys: game_dir.join("config_sys.json").is_file(),
         has_config_backup: game_dir.join("config_sys.json.bak").is_file(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn build_synthetic_ir_class(
+        this_cls: &str,
+        super_cls: &str,
+        interfaces: &[&str],
+        string_fields: &[(&str, &str)],
+    ) -> Vec<u8> {
+        let mut cp_bytes = Vec::new();
+        let mut idx = 1u16;
+
+        let push_utf8 = |buf: &mut Vec<u8>, s: &str, i: &mut u16| -> u16 {
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+            let cur = *i;
+            *i += 1;
+            cur
+        };
+        let push_cls = |buf: &mut Vec<u8>, utf8_idx: u16, i: &mut u16| -> u16 {
+            buf.push(7);
+            buf.extend_from_slice(&utf8_idx.to_be_bytes());
+            let cur = *i;
+            *i += 1;
+            cur
+        };
+        let push_str = |buf: &mut Vec<u8>, utf8_idx: u16, i: &mut u16| -> u16 {
+            buf.push(8);
+            buf.extend_from_slice(&utf8_idx.to_be_bytes());
+            let cur = *i;
+            *i += 1;
+            cur
+        };
+
+        let u_this = push_utf8(&mut cp_bytes, this_cls, &mut idx);
+        let c_this = push_cls(&mut cp_bytes, u_this, &mut idx);
+        let u_super = push_utf8(&mut cp_bytes, super_cls, &mut idx);
+        let c_super = push_cls(&mut cp_bytes, u_super, &mut idx);
+
+        let mut iface_indices = Vec::with_capacity(interfaces.len());
+        for iface in interfaces {
+            let u_if = push_utf8(&mut cp_bytes, iface, &mut idx);
+            iface_indices.push(push_cls(&mut cp_bytes, u_if, &mut idx));
+        }
+
+        let u_const_attr = push_utf8(&mut cp_bytes, "ConstantValue", &mut idx);
+        let u_str_desc = push_utf8(&mut cp_bytes, "Ljava/lang/String;", &mut idx);
+
+        let mut encoded_fields = Vec::with_capacity(string_fields.len());
+        for (fname, fval) in string_fields {
+            let u_fname = push_utf8(&mut cp_bytes, fname, &mut idx);
+            let u_fval = push_utf8(&mut cp_bytes, fval, &mut idx);
+            let s_fval = push_str(&mut cp_bytes, u_fval, &mut idx);
+            encoded_fields.push((u_fname, s_fval));
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // minor
+        out.extend_from_slice(&52u16.to_be_bytes()); // major (Java 8)
+        out.extend_from_slice(&idx.to_be_bytes()); // constant_pool_count
+        out.extend_from_slice(&cp_bytes);
+        out.extend_from_slice(&0x0021u16.to_be_bytes()); // access_flags (public super)
+        out.extend_from_slice(&c_this.to_be_bytes());
+        out.extend_from_slice(&c_super.to_be_bytes());
+
+        out.extend_from_slice(&(iface_indices.len() as u16).to_be_bytes());
+        for c_if in iface_indices {
+            out.extend_from_slice(&c_if.to_be_bytes());
+        }
+
+        out.extend_from_slice(&(encoded_fields.len() as u16).to_be_bytes());
+        for (u_fname, s_fval) in encoded_fields {
+            out.extend_from_slice(&0x0019u16.to_be_bytes()); // public static final
+            out.extend_from_slice(&u_fname.to_be_bytes());
+            out.extend_from_slice(&u_str_desc.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // attributes_count
+            out.extend_from_slice(&u_const_attr.to_be_bytes());
+            out.extend_from_slice(&2u32.to_be_bytes()); // attribute_length
+            out.extend_from_slice(&s_fval.to_be_bytes());
+        }
+
+        out.extend_from_slice(&0u16.to_be_bytes()); // methods_count
+        out.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+        out
+    }
+
+    #[test]
+    fn collect_builtin_irs_includes_mocha_and_excludes_base_and_non_implementing_classes() {
+        let tmp = std::env::temp_dir().join(format!("raja-scanner-ir-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let jar_path = tmp.join("beatoraja.jar");
+
+        let main_loader =
+            build_synthetic_ir_class("bms/player/beatoraja/MainLoader", "java/lang/Object", &[], &[]);
+        let ir_interface = build_synthetic_ir_class(
+            "bms/player/beatoraja/ir/IRConnection",
+            "java/lang/Object",
+            &[],
+            &[],
+        );
+        let ir_manager = build_synthetic_ir_class(
+            "bms/player/beatoraja/ir/IRConnectionManager",
+            "java/lang/Object",
+            &["bms/player/beatoraja/ir/IRConnection"],
+            &[("NAME", "manager-should-be-excluded")],
+        );
+        let mocha_ir = build_synthetic_ir_class(
+            "bms/player/beatoraja/ir/MochaIRConnection",
+            "java/lang/Object",
+            &["bms/player/beatoraja/ir/IRConnection"],
+            &[("NAME", "mocha"), ("HOME", "https://mocha.example.invalid")],
+        );
+        let non_impl_ir = build_synthetic_ir_class(
+            "bms/player/beatoraja/ir/NonImplementingIRConnection",
+            "java/lang/Object",
+            &[],
+            &[("NAME", "non-implementing")],
+        );
+
+        {
+            let file = File::create(&jar_path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+
+            for (entry_name, bytes) in [
+                ("bms/player/beatoraja/MainLoader.class", &main_loader),
+                ("bms/player/beatoraja/ir/IRConnection.class", &ir_interface),
+                (
+                    "bms/player/beatoraja/ir/IRConnectionManager.class",
+                    &ir_manager,
+                ),
+                (
+                    "bms/player/beatoraja/ir/MochaIRConnection.class",
+                    &mocha_ir,
+                ),
+                (
+                    "bms/player/beatoraja/ir/NonImplementingIRConnection.class",
+                    &non_impl_ir,
+                ),
+            ] {
+                zip.start_file(entry_name, opts).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+
+        let target = inspect_core_launch_target(&jar_path, "play");
+        assert_eq!(target.builtin_ir_names, vec!["mocha".to_string()]);
+
+        let jar_info = inspect_core_jar(&jar_path, "beatoraja.jar").expect("core jar must parse");
+        let jar_ir_names: Vec<&str> = jar_info
+            .builtin_irs
+            .iter()
+            .map(|ir| ir.name.as_str())
+            .collect();
+        assert_eq!(jar_ir_names, vec!["mocha"]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -94,13 +94,14 @@ pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> 
         selected_core_jar,
         runtime_mode,
         custom_java_path: None,
-        jvm_max_mem_mb: 2048,
-        jvm_extra_args: "-XX:+UseG1GC".to_string(),
+        jvm_max_mem_mb: 4096,
+        jvm_extra_args: String::new(),
         process_priority: "above_normal".to_string(),
         protect_config: true,
         wasapi_mode: "off".to_string(),
         windows_raw_keyboard: false,
         audio_diagnostics: false,
+        gc_preset: "auto-zgc".to_string(),
         mods: scan.discovered_mods,
         enabled_ir_paths,
         extra_ir_dirs: Vec::new(),
@@ -251,6 +252,7 @@ mod tests {
             wasapi_mode: "off".to_string(),
             windows_raw_keyboard: false,
             audio_diagnostics: false,
+            gc_preset: "default".to_string(),
             mods: vec![
                 ModAgentConfig {
                     id: "auto:mod/deleted.jar".to_string(),
@@ -337,6 +339,7 @@ mod tests {
             wasapi_mode: "off".to_string(),
             windows_raw_keyboard: false,
             audio_diagnostics: false,
+            gc_preset: "default".to_string(),
             mods: vec![ModAgentConfig {
                 id: "auto:mod/alpha/alpha-agent.jar".to_string(),
                 name: "alpha-agent".to_string(),
@@ -398,7 +401,9 @@ mod tests {
 
         assert!(is_embedded_game_dir(&moved_dir));
         let fresh = build_instance_from_dir(&moved_dir, None);
-        assert_eq!(fresh.jvm_extra_args, "-XX:+UseG1GC");
+        assert_eq!(fresh.jvm_max_mem_mb, 4096);
+        assert_eq!(fresh.gc_preset, "auto-zgc");
+        assert_eq!(fresh.jvm_extra_args, "");
 
         let missing_old = tmp.join("old-missing-dir").to_string_lossy().to_string();
         let mut data = LauncherData {
@@ -418,6 +423,7 @@ mod tests {
                 wasapi_mode: "off".to_string(),
                 windows_raw_keyboard: false,
                 audio_diagnostics: false,
+                gc_preset: "default".to_string(),
                 mods: vec![],
                 enabled_ir_paths: vec![],
                 extra_ir_dirs: vec![],
@@ -436,5 +442,110 @@ mod tests {
             data.instances[0].selected_core_jar.as_deref(),
             Some("lib/beatoraja-0.9.0.jar")
         );
+        assert_eq!(data.instances[0].jvm_max_mem_mb, 2048);
+        assert_eq!(data.instances[0].gc_preset, "default");
+        assert_eq!(data.instances[0].jvm_extra_args, "-XX:+UseG1GC");
+    }
+
+    #[test]
+    fn create_default_instance_uses_4096mb_auto_zgc_and_empty_extra_args() {
+        let tmp = std::env::temp_dir().join(format!("raja-default-inst-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let jar = tmp.join("beatoraja.jar");
+        let file = fs::File::create(&jar).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("bms/player/beatoraja/MainLoader.class", opts)
+            .unwrap();
+        zip.finish().unwrap();
+
+        let inst = build_instance_from_dir(&tmp, None);
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(inst.jvm_max_mem_mb, 4096);
+        assert_eq!(inst.gc_preset, "auto-zgc");
+        assert_eq!(inst.jvm_extra_args, "");
+    }
+
+    #[test]
+    fn reconcile_embedded_instance_preserves_existing_jvm_and_gc_settings() {
+        let tmp = std::env::temp_dir().join(format!("raja-reconcile-keep-{}", Uuid::new_v4()));
+        let moved_dir = tmp.join("moved-game");
+        fs::create_dir_all(&moved_dir).unwrap();
+        let jar = moved_dir.join("beatoraja.jar");
+        let file = fs::File::create(&jar).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("bms/player/beatoraja/MainLoader.class", opts)
+            .unwrap();
+        zip.finish().unwrap();
+
+        let missing_old = tmp.join("old-game-dir").to_string_lossy().to_string();
+        let mut data = LauncherData {
+            language: None,
+            active_instance_id: Some("inst-existing".to_string()),
+            instances: vec![GameInstance {
+                id: "inst-existing".to_string(),
+                name: "Existing".to_string(),
+                game_dir: missing_old,
+                selected_core_jar: Some("missing-core.jar".to_string()),
+                runtime_mode: "bundled".to_string(),
+                custom_java_path: None,
+                jvm_max_mem_mb: 2048,
+                jvm_extra_args: "-XX:+UseG1GC".to_string(),
+                process_priority: "above_normal".to_string(),
+                protect_config: true,
+                wasapi_mode: "off".to_string(),
+                windows_raw_keyboard: false,
+                audio_diagnostics: false,
+                gc_preset: "default".to_string(),
+                mods: vec![],
+                enabled_ir_paths: vec![],
+                extra_ir_dirs: vec![],
+                presets: vec![],
+                active_preset_id: None,
+            }],
+            global_custom_java_path: None,
+        };
+
+        let changed = reconcile_embedded_instance(&mut data, &moved_dir);
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert!(changed);
+        assert_eq!(data.instances[0].game_dir, moved_dir.to_string_lossy());
+        assert_eq!(
+            data.instances[0].selected_core_jar.as_deref(),
+            Some("beatoraja.jar")
+        );
+        assert_eq!(data.instances[0].jvm_max_mem_mb, 2048);
+        assert_eq!(data.instances[0].gc_preset, "default");
+        assert_eq!(data.instances[0].jvm_extra_args, "-XX:+UseG1GC");
+    }
+
+    #[test]
+    fn legacy_game_instance_json_without_gc_preset_defaults_to_default() {
+        let json = r#"{
+            "id": "legacy-1",
+            "name": "beatoraja",
+            "gameDir": "D:\\Games\\beatoraja",
+            "selectedCoreJar": "beatoraja.jar",
+            "runtimeMode": "bundled",
+            "customJavaPath": null,
+            "jvmMaxMemMb": 2048,
+            "jvmExtraArgs": "-XX:+UseG1GC -XX:MaxDirectMemorySize=1G",
+            "processPriority": "above_normal",
+            "protectConfig": true,
+            "mods": [],
+            "enabledIrPaths": [],
+            "extraIrDirs": [],
+            "presets": [],
+            "activePresetId": null
+        }"#;
+        let inst: GameInstance = serde_json::from_str(json).expect("legacy GameInstance should deserialize");
+        assert_eq!(inst.gc_preset, "default");
+        assert_eq!(inst.jvm_extra_args, "-XX:+UseG1GC -XX:MaxDirectMemorySize=1G");
+        assert_eq!(inst.wasapi_mode, "off");
+        assert!(!inst.windows_raw_keyboard);
+        assert!(!inst.audio_diagnostics);
     }
 }

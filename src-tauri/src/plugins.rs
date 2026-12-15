@@ -1108,6 +1108,7 @@ mod tests {
             wasapi_mode: "off".to_string(),
             windows_raw_keyboard: false,
             audio_diagnostics: false,
+            gc_preset: "default".to_string(),
             mods,
             enabled_ir_paths: vec![],
             extra_ir_dirs: vec![],
