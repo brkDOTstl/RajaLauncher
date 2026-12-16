@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState, lazy, Suspense, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -41,7 +41,9 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv } from "./api";
 import { BrandMark } from "./components/ui";
-import { DICT, LANGUAGE_LABELS, detectLanguageFromLocale } from "./i18n";
+import { LauncherShell, type LauncherLink } from "./components/LauncherShell";
+import { launcherCopy } from "./i18n/launcher";
+import { DICT, detectLanguageFromLocale } from "./i18n";
 import type {
   GameInstance,
   GameScanResult,
@@ -53,14 +55,14 @@ import type {
   PluginUiDescriptor,
 } from "./types";
 import { PlayView } from "./views/PlayView";
-import { ModsView } from "./views/ModsView";
-import { IrView } from "./views/IrView";
-import { SkinsView } from "./views/SkinsView";
-import { SettingsView } from "./views/SettingsView";
-import { LibraryView } from "./views/LibraryView";
-import { PluginHostView } from "./views/PluginHostView";
-import { RuntimeView } from "./views/RuntimeView";
-import { LogsView } from "./views/LogsView";
+const ModsView = lazy(() => import("./views/ModsView").then(module => ({ default: module.ModsView })));
+const IrView = lazy(() => import("./views/IrView").then(module => ({ default: module.IrView })));
+const SkinsView = lazy(() => import("./views/SkinsView").then(module => ({ default: module.SkinsView })));
+const SettingsView = lazy(() => import("./views/SettingsView").then(module => ({ default: module.SettingsView })));
+const LibraryView = lazy(() => import("./views/LibraryView").then(module => ({ default: module.LibraryView })));
+const PluginHostView = lazy(() => import("./views/PluginHostView").then(module => ({ default: module.PluginHostView })));
+const RuntimeView = lazy(() => import("./views/RuntimeView").then(module => ({ default: module.RuntimeView })));
+const LogsView = lazy(() => import("./views/LogsView").then(module => ({ default: module.LogsView })));
 
 type TabId =
   | "play"
@@ -124,7 +126,7 @@ function renderPluginTabIcon(plugin: PluginUiDescriptor, active: boolean) {
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("raja_theme");
-    return saved === "dark" ? "dark" : "light";
+    return saved === "light" ? "light" : "dark";
   });
   const [data, setData] = useState<LauncherData | null>(null);
   const [sysLocale, setSysLocale] = useState("zh-CN");
@@ -143,6 +145,9 @@ export default function App() {
   });
   const [logs, setLogs] = useState<LogLineEvent[]>([]);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const scanVersion = useRef(0);
   const [scanning, setScanning] = useState(false);
   const [pluginUis, setPluginUis] = useState<PluginUiDescriptor[]>([]);
 
@@ -168,14 +173,18 @@ export default function App() {
 
   // Initial load
   useEffect(() => {
+    let active = true;
+    setLoadError("");
     Promise.all([api.getSystemLocale(), api.getLauncherData(), api.getGameState()])
       .then(([loc, ld, gs]) => {
+        if (!active) return;
         setSysLocale(loc);
         setData(ld);
         setGameState(gs);
       })
-      .catch((e) => notify(String(e), true));
-  }, [notify]);
+      .catch((e) => { if (active) setLoadError(String(e)); });
+    return () => { active = false; };
+  }, [loadAttempt]);
 
   // Listen to backend live events
   useEffect(() => {
@@ -201,6 +210,7 @@ export default function App() {
   }, [data?.language, sysLocale]);
 
   const t = DICT[effectiveLang];
+  const c = launcherCopy[effectiveLang];
 
   const activeInstance: GameInstance | null = useMemo(() => {
     if (!data || data.instances.length === 0) return null;
@@ -210,9 +220,10 @@ export default function App() {
   }, [data]);
 
   const loadSysPlayerName = useCallback(
-    async (gameDir: string, players: PlayerProfileSummary[]) => {
+    async (gameDir: string, players: PlayerProfileSummary[], version = scanVersion.current) => {
       try {
         const sys = await api.readSysConfig(gameDir);
+        if (version !== scanVersion.current) return;
         const sysPlayer = String(sys.raw?.playername || "").trim();
         setLaunchPlayerId(sysPlayer);
         setActivePlayerId((prev) => {
@@ -225,6 +236,7 @@ export default function App() {
           return players[0]?.id || "";
         });
       } catch {
+        if (version !== scanVersion.current) return;
         setLaunchPlayerId("");
         setActivePlayerId((prev) => {
           if (prev && players.some((p) => p.id === prev)) {
@@ -239,30 +251,35 @@ export default function App() {
 
   const runScan = useCallback(
     async (instanceId: string) => {
+      const version = ++scanVersion.current;
       setScanning(true);
       try {
         const res = await api.scanInstance(instanceId);
-        setScan(res);
+        if (version !== scanVersion.current) return;
         const freshData = await api.getLauncherData();
+        if (version !== scanVersion.current) return;
+        setScan(res);
         setData(freshData);
-        await loadSysPlayerName(res.gameDir, res.players);
-        setPlayerReloadKey((k) => k + 1);
+        await loadSysPlayerName(res.gameDir, res.players, version);
+        if (version === scanVersion.current) setPlayerReloadKey((k) => k + 1);
       } catch (e) {
-        notify(String(e), true);
+        if (version === scanVersion.current) notify(String(e), true);
       } finally {
-        setScanning(false);
+        if (version === scanVersion.current) setScanning(false);
       }
     },
     [loadSysPlayerName, notify]
   );
 
   useEffect(() => {
+    setScan(null);
     if (activeInstance?.id) {
       setLaunchPlayerId("");
       setActivePlayerId("");
       runScan(activeInstance.id);
     } else {
-      setScan(null);
+      scanVersion.current++;
+      setScanning(false);
       setLaunchPlayerId("");
       setActivePlayerId("");
       setPluginUis([]);
@@ -350,14 +367,17 @@ export default function App() {
     setData(updated);
   };
 
-  const handleUpdateInstance = async (next: GameInstance) => {
+  const saveInstance = async (next: GameInstance) => {
     try {
       const updated = await api.updateGameInstance(next);
       setData(updated);
+      return true;
     } catch (e) {
       notify(String(e), true);
+      return false;
     }
   };
+  const handleUpdateInstance = async (next: GameInstance) => { await saveInstance(next); };
 
   const handleRemoveInstance = async () => {
     if (!activeInstance) return;
@@ -378,11 +398,13 @@ export default function App() {
   };
 
   const handleLaunch = async (mode: string, bmsFile?: string) => {
-    if (!activeInstance) return;
+    if (!activeInstance) return false;
     try {
       await api.launchGame(activeInstance.id, mode, bmsFile);
+      return true;
     } catch (e) {
       notify(String(e), true);
+      return false;
     }
   };
 
@@ -400,10 +422,10 @@ export default function App() {
       if (sub === "display" || sub === "audio" || sub === "player" || sub === "extra") {
         setSettingsSubTab(sub);
       }
-      setTab("settings");
+      React.startTransition(() => setTab("settings"));
       return;
     }
-    setTab(next as TabId);
+    React.startTransition(() => setTab(next as TabId));
   }, []);
 
   const handleSwitchLaunchPlayer = useCallback(
@@ -479,247 +501,63 @@ export default function App() {
     [activeInstance, notify, t.player.renamedToast]
   );
 
-  const navItems: Array<{
-    id: TabId;
-    label: string;
-    icon: React.ComponentType<any>;
-    badge?: number;
-  }> = [
-    { id: "play", label: t.nav.play, icon: Play },
-    {
-      id: "mods",
-      label: t.nav.mods,
-      icon: Puzzle,
-      badge: activeInstance?.mods.filter((m) => m.enabled).length,
-    },
-    {
-      id: "ir",
-      label: t.nav.ir,
-      icon: Globe,
-      badge: activeInstance?.enabledIrPaths.length,
-    },
-    { id: "skins", label: t.nav.skins, icon: Palette },
-    { id: "settings", label: t.nav.settings, icon: Sliders },
-    { id: "library", label: t.nav.library, icon: FolderKanban },
-    { id: "runtime", label: t.nav.runtime, icon: Cpu },
-    { id: "logs", label: t.nav.logs, icon: Terminal },
+
+  const links: LauncherLink[] = [
+    { id: "play", label: c.home, icon: <Gamepad2/>, group: "game" },
+    { id: "library", label: t.nav.library, icon: <FolderKanban/>, group: "game" },
+    { id: "skins", label: t.nav.skins, icon: <Palette/>, group: "game" },
+    { id: "settings", label: c.settings, icon: <Sliders/>, group: "game" },
+    { id: "mods", label: c.mods, icon: <Puzzle/>, group: "extras",
+      badge: activeInstance?.mods.filter(m => m.enabled).length },
+    { id: "ir", label: c.ir, icon: <Globe/>, group: "extras", badge: activeInstance?.enabledIrPaths.length },
+    { id: "runtime", label: c.runtime, icon: <Cpu/>, group: "system" },
+    { id: "logs", label: c.logs, icon: <Terminal/>, group: "system" },
   ];
+  if (activeInstance) {
+    for (const plugin of enabledPluginUis) {
+      const id = "plugin:" + plugin.modId;
+      links.push({ id, group: "plugins", label: resolvePluginLabel(plugin),
+        detail: plugin.subtitle[effectiveLang] || plugin.subtitle.en,
+        icon: renderPluginTabIcon(plugin, tab === id) });
+    }
+  }
 
+  const waiting = <div role="status" className="desk-wait"><RefreshCw className="animate-spin" size={18}/>{c.loading}</div>;
   return (
-    <div className="flex h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] select-none">
-      {/* Fluent 2 Mica-style Navigation Sidebar */}
-      <aside className="w-[clamp(208px,20vw,236px)] bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] flex flex-col shrink-0">
-        {/* Brand + Instance Selector */}
-        <div className="px-3.5 pt-4 pb-3 space-y-3">
-          <div className="flex items-center gap-2.5 px-1">
-            <BrandMark size={30} />
-            <div className="min-w-0">
-              <div className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--text-primary)] leading-tight">
-                RajaLauncher
-              </div>
-              <div className="text-[11px] text-[var(--text-tertiary)] truncate">
-                {t.app.subtitle}
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            {data && data.instances.length > 0 && (
-              <div className="flex items-center gap-1">
-                <select
-                  value={activeInstance?.id || ""}
-                  onChange={(e) => handleSwitchInstance(e.target.value)}
-                  className="fluent-input flex-1 min-w-0 h-8 px-2.5 text-[12px] font-medium truncate"
-                >
-                  {data.instances.map((inst) => (
-                    <option key={inst.id} value={inst.id}>
-                      {inst.name}
-                    </option>
-                  ))}
-                </select>
-                {activeInstance && (
-                  <button
-                    onClick={() => runScan(activeInstance.id)}
-                    title={t.app.rescan}
-                    className="fluent-btn-secondary w-8 h-8 rounded-[6px] flex items-center justify-center text-[var(--text-secondary)] shrink-0"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
-                  </button>
-                )}
-              </div>
-            )}
-
-            <button
-              onClick={handleAddInstance}
-              className="w-full h-8 px-2.5 rounded-[6px] text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/[0.045] dark:hover:bg-white/[0.06] flex items-center gap-2 transition"
-            >
-              <FolderPlus className="w-3.5 h-3.5 text-[var(--accent)]" />
-              <span>{t.app.addInstance}</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="mx-3.5 border-t border-[var(--border-subtle)]" />
-
-        {/* Navigation Links */}
-        <nav className="flex-1 px-2.5 py-2.5 space-y-0.5 overflow-y-auto">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                disabled={!activeInstance}
-                onClick={() => setTab(item.id)}
-                className={`relative w-full h-9 px-3 rounded-[7px] text-[13px] flex items-center justify-between transition disabled:opacity-40 ${
-                  active
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-nav-active)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.05] font-normal"
-                }`}
-              >
-                {active && (
-                  <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-[var(--accent)]" />
-                )}
-                <span className="flex items-center gap-2.5">
-                  <Icon
-                    className={`w-4 h-4 ${
-                      active ? "text-[var(--accent)]" : "text-[var(--text-tertiary)]"
-                    }`}
-                  />
-                  <span>{item.label}</span>
-                </span>
-                {item.badge !== undefined && item.badge > 0 && (
-                  <span
-                    className={`text-[11px] tabular-nums font-medium px-1.5 py-0.5 rounded-full leading-none ${
-                      active
-                        ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                        : "bg-black/[0.055] dark:bg-white/[0.08] text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-          {activeInstance && enabledPluginUis.length > 0 && (
-            <div className="pt-2.5 mt-2 border-t border-[var(--border-subtle)] space-y-0.5">
-              <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-tertiary)]">
-                {t.nav.pluginsSection}
-              </div>
-              {enabledPluginUis.map((plugin) => {
-                const pluginTabId: TabId = `plugin:${plugin.modId}`;
-                const active = tab === pluginTabId;
-                const label = resolvePluginLabel(plugin);
-                const subtitle =
-                  plugin.subtitle[effectiveLang] || plugin.subtitle.en || undefined;
-                return (
-                  <button
-                    key={pluginTabId}
-                    title={subtitle}
-                    onClick={() => setTab(pluginTabId)}
-                    className={`relative w-full h-9 px-3 rounded-[7px] text-[13px] flex items-center justify-between transition ${
-                      active
-                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-nav-active)]"
-                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.05] font-normal"
-                    }`}
-                  >
-                    {active && (
-                      <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-[var(--accent)]" />
-                    )}
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      {renderPluginTabIcon(plugin, active)}
-                      <span className="truncate">{label}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </nav>
-
-        {/* Sidebar Footer: Status + Language + Light/Dark Switch */}
-        <div className="p-3 border-t border-[var(--border-subtle)] space-y-2">
-          <div className="flex items-center justify-between text-[11px] px-1">
-            <span className="flex items-center gap-1.5 font-medium">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  gameState.running
-                    ? "bg-emerald-500 animate-pulse"
-                    : "bg-slate-400/70"
-                }`}
-              />
-              <span
-                className={
-                  gameState.running
-                    ? "text-[var(--success-text)]"
-                    : "text-[var(--text-tertiary)]"
-                }
-              >
-                {gameState.running ? `${t.app.running} · ${gameState.pid}` : t.app.idle}
-              </span>
-            </span>
-            <span className="text-[var(--text-tertiary)] font-mono text-[10px]">v0.1.0</span>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <div className="fluent-input flex-1 h-8 px-2 flex items-center gap-1.5 min-w-0">
-              <Languages className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
-              <select
-                value={data?.language ?? "auto"}
-                onChange={(e) => handleLanguageChange(e.target.value)}
-                className="flex-1 min-w-0 bg-transparent text-[12px] text-[var(--text-primary)] focus:outline-none truncate"
-              >
-                <option value="auto">
-                  {t.app.languageAuto} ({LANGUAGE_LABELS[detectLanguageFromLocale(sysLocale)]})
-                </option>
-                <option value="zh">{LANGUAGE_LABELS.zh}</option>
-                <option value="ja">{LANGUAGE_LABELS.ja}</option>
-                <option value="en">{LANGUAGE_LABELS.en}</option>
-              </select>
-            </div>
-
-            <button
-              onClick={() => setTheme((prev) => (prev === "light" ? "dark" : "light"))}
-              title={theme === "light" ? t.app.themeDark : t.app.themeLight}
-              className="fluent-btn-secondary w-8 h-8 rounded-[6px] flex items-center justify-center text-[var(--text-secondary)] shrink-0"
-            >
-              {theme === "light" ? (
-                <Moon className="w-3.5 h-3.5" />
+    <LauncherShell
+      data={data} instance={activeInstance} tab={tab} links={links} scanning={scanning}
+      language={effectiveLang} theme={theme} sysLocale={sysLocale}
+      running={gameState.running} onNavigate={handleNavigate} onAdd={handleAddInstance} onSwitch={handleSwitchInstance}
+      onRescan={() => activeInstance && runScan(activeInstance.id)}
+      onChangeLanguage={handleLanguageChange}
+      onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
+      notify={notify}
+    >
+      <Suspense fallback={waiting}>
+        {!data && !loadError ? waiting : !activeInstance ? (
+          <div className="desk-empty">
+            <div className="surface-card">
+              <BrandMark size={48}/>
+              <h1>{loadError ? t.app.error : t.app.noInstanceTitle}</h1>
+              <p>{loadError || c.noInstance}</p>
+              {loadError ? (
+                <button type="button" className="desk-button fluent-btn-primary" onClick={() => setLoadAttempt(a => a + 1)}>
+                  <RefreshCw size={16}/>{c.retry}
+                </button>
               ) : (
-                <Sun className="w-3.5 h-3.5" />
+                <button type="button" className="desk-button fluent-btn-primary" onClick={handleAddInstance}>
+                  <FolderPlus size={16}/>{t.app.chooseFolder}
+                </button>
               )}
-            </button>
-          </div>
-        </div>
-      </aside>
-
-      {/* Main Workspace */}
-      <main className="flex-1 min-w-0 relative overflow-hidden bg-[var(--bg-canvas)]">
-        {!activeInstance ? (
-          <div className="h-full flex flex-col items-center justify-center p-8 text-center">
-            <div className="surface-card max-w-md w-full p-8 flex flex-col items-center">
-              <BrandMark size={52} />
-              <h1 className="text-[20px] font-semibold text-[var(--text-primary)] mt-5 mb-2">
-                {t.app.noInstanceTitle}
-              </h1>
-              <p className="text-[13px] text-[var(--text-secondary)] mb-6 leading-relaxed">
-                {t.app.noInstanceDesc}
-              </p>
-              <button
-                onClick={handleAddInstance}
-                className="fluent-btn-primary h-10 px-5 rounded-[8px] font-medium text-[13px] flex items-center gap-2"
-              >
-                <FolderPlus className="w-4 h-4" />
-                {t.app.chooseFolder}
-              </button>
             </div>
           </div>
         ) : (
           <>
             {tab === "play" && (
               <PlayView
+                key={activeInstance.id}
+                language={effectiveLang}
+                scanning={scanning}
                 t={t}
                 instance={activeInstance}
                 scan={scan}
@@ -729,7 +567,7 @@ export default function App() {
                 onSwitchLaunchPlayer={handleSwitchLaunchPlayer}
                 onCreatePlayerProfile={handleCreatePlayerProfile}
                 onRenamePlayerDisplayName={handleRenamePlayerDisplayName}
-                onUpdateInstance={handleUpdateInstance}
+                onUpdateInstance={saveInstance}
                 onLaunch={handleLaunch}
                 onStop={handleStop}
                 onNavigate={handleNavigate}
@@ -829,26 +667,18 @@ export default function App() {
             )}
           </>
         )}
-
-        {/* Refined Floating Toast */}
-        {toast && (
-          <div
-            style={{ boxShadow: "var(--shadow-popover)" }}
-            className={`fixed top-4 right-5 z-50 px-3.5 py-2.5 rounded-[8px] border text-[12px] font-medium flex items-center gap-2 ${
-              toast.isError
-                ? "bg-[var(--danger-bg)] border-[var(--danger-border)] text-[var(--danger-text)]"
-                : "bg-[var(--bg-surface)] border-[var(--border-default)] text-[var(--text-primary)]"
-            }`}
-          >
-            {toast.isError ? (
-              <AlertCircle className="w-4 h-4 shrink-0" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 text-[var(--success-text)] shrink-0" />
-            )}
-            <span>{toast.msg}</span>
-          </div>
-        )}
-      </main>
-    </div>
+      </Suspense>
+      {toast && (
+        <div role={toast.isError ? "alert" : "status"} className={"desk-toast" + (toast.isError ? " is-error" : "")}
+          popover="manual" ref={element => {
+            if (element && element.isConnected && element.showPopover && !element.matches(":popover-open")) {
+              element.showPopover();
+            }
+          }}>
+          {toast.isError ? <AlertCircle size={17}/> : <CheckCircle2 size={17}/>}
+          <span>{toast.msg}</span>
+        </div>
+      )}
+    </LauncherShell>
   );
 }

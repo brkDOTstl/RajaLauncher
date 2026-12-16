@@ -243,7 +243,7 @@ export const IrView: React.FC<Props> = ({
                 return (
                   <div
                     key={ir.relPath}
-                    className="px-4 py-3 flex items-center justify-between gap-4 hover:bg-[var(--bg-surface-subtle)]/60 transition-colors"
+                    className="ir-plugin-row px-4 py-3 flex items-center justify-between gap-4 hover:bg-[var(--bg-surface-subtle)]/60 transition-colors"
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <div className="w-8 h-8 rounded-lg bg-[var(--bg-surface-subtle)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0">

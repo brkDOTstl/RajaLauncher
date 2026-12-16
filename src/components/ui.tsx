@@ -1,36 +1,16 @@
 import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
-/** Custom geometric BMS 7-key + turntable app emblem (crisp vector at any DPI) */
-export const BrandMark: React.FC<{ size?: number }> = ({ size = 30 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 36 36"
-    fill="none"
-    xmlns="http://www.w3.org/2000/svg"
-    className="shrink-0"
-  >
-    <rect width="36" height="36" rx="9" fill="var(--accent)" />
-    <rect
-      x="0.5"
-      y="0.5"
-      width="35"
-      height="35"
-      rx="8.5"
-      stroke="white"
-      strokeOpacity="0.2"
-    />
-    {/* Turntable mark */}
-    <rect x="6" y="15" width="4.5" height="6" rx="1.5" fill="#FF7A7A" />
-    {/* 7-key stepped BMS notes */}
-    <rect x="12.5" y="10" width="2.4" height="5.5" rx="1" fill="white" />
-    <rect x="15.8" y="13.5" width="2.4" height="5.5" rx="1" fill="#A5D8FF" />
-    <rect x="19.1" y="17" width="2.4" height="5.5" rx="1" fill="white" />
-    <rect x="22.4" y="13.5" width="2.4" height="5.5" rx="1" fill="#A5D8FF" />
-    <rect x="25.7" y="10" width="2.4" height="5.5" rx="1" fill="white" />
-    {/* Judgement line */}
-    <rect x="6" y="25.5" width="24" height="2" rx="1" fill="white" fillOpacity="0.88" />
+/** Slanted note lanes echo the independent platter mark on the launch screen. */
+export const BrandMark: React.FC<{ size?: number }> = ({ size = 34 }) => (
+  <svg aria-hidden="true" width={size} height={size} viewBox="0 0 36 36" fill="none" className="shrink-0">
+    <rect width="36" height="36" rx="10" fill="var(--accent)"/>
+    <g transform="translate(18 18) skewX(-12) translate(-18 -18)" fill="var(--brand-ink)">
+      <rect x="7" y="15" width="3.5" height="10" rx="1.5"/>
+      <rect x="13" y="9" width="3.5" height="18" rx="1.5"/>
+      <rect x="19" y="13" width="3.5" height="14" rx="1.5"/>
+      <rect x="25" y="9" width="3.5" height="10" rx="1.5"/>
+    </g>
   </svg>
 );
 
@@ -39,7 +19,7 @@ export const PageHeader: React.FC<{
   subtitle?: string;
   actions?: React.ReactNode;
 }> = ({ title, subtitle, actions }) => (
-  <div className="flex flex-wrap items-start justify-between gap-4 pb-1">
+  <div className="desk-page-header flex flex-wrap items-start justify-between gap-4 pb-1">
     <div className="min-w-0">
       <h1 className="text-[20px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] leading-snug">
         {title}
@@ -58,7 +38,7 @@ export const SectionTitle: React.FC<{
   children: React.ReactNode;
   right?: React.ReactNode;
 }> = ({ children, right }) => (
-  <div className="flex items-center justify-between gap-2 mb-2">
+  <div className="desk-section-title flex items-center justify-between gap-2 mb-2">
     <h2 className="text-[12px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
       {children}
     </h2>
@@ -80,7 +60,7 @@ export const ToggleSwitch: React.FC<{
     aria-label={label}
     disabled={disabled}
     onClick={() => onChange(!checked)}
-    className={`relative inline-flex h-[20px] w-[38px] shrink-0 items-center rounded-full border transition-colors duration-150 disabled:opacity-40 ${
+    className={`desk-toggle relative inline-flex h-[20px] w-[38px] shrink-0 items-center rounded-full border transition-colors duration-150 disabled:opacity-40 ${
       checked
         ? "bg-[var(--accent)] border-transparent"
         : "bg-[var(--bg-control)] border-[var(--border-strong)] hover:bg-[var(--bg-surface-hover)]"
@@ -133,7 +113,7 @@ export const SettingsRow: React.FC<{
   className?: string;
 }> = ({ icon, title, description, control, className = "" }) => (
   <div
-    className={`surface-card px-4 py-3 flex items-center justify-between gap-4 ${className}`}
+    className={`setting-row surface-card px-4 py-3 flex items-center justify-between gap-4 ${className}`}
   >
     <div className="flex items-center gap-3 min-w-0">
       {icon && (
@@ -165,48 +145,54 @@ export const ExpanderCard: React.FC<{
   open: boolean;
   onToggle: () => void;
   children: React.ReactNode;
-}> = ({ icon, title, subtitle, right, open, onToggle, children }) => (
-  <div className="surface-card overflow-hidden">
-    <div className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--bg-surface-subtle)]/60 transition-colors">
-      <button
-        type="button"
-        onClick={onToggle}
-        className="flex-1 flex items-center gap-3 min-w-0 text-left"
-      >
-        {icon && (
-          <div className="w-8 h-8 rounded-lg bg-[var(--bg-surface-subtle)] border border-[var(--border-subtle)] text-[var(--text-secondary)] flex items-center justify-center shrink-0">
-            {icon}
-          </div>
-        )}
-        <div className="min-w-0">
-          <div className="text-[13px] font-medium text-[var(--text-primary)] flex items-center gap-2 flex-wrap">
-            {title}
-          </div>
-          {subtitle && (
-            <div className="text-[12px] text-[var(--text-tertiary)] truncate mt-0.5">
-              {subtitle}
-            </div>
-          )}
-        </div>
-      </button>
-      <div className="flex items-center gap-2 shrink-0">
-        {right}
+}> = ({ icon, title, subtitle, right, open, onToggle, children }) => {
+  const titleId = React.useId();
+  return (
+    <div className="surface-card desk-expander overflow-hidden">
+      <div className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--bg-surface-subtle)]/60 transition-colors">
         <button
           type="button"
+          aria-expanded={open}
           onClick={onToggle}
-          className="p-1.5 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition"
+          className="flex-1 flex items-center gap-3 min-w-0 text-left"
         >
-          {open ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+          {icon && (
+            <div className="w-8 h-8 rounded-lg bg-[var(--bg-surface-subtle)] border border-[var(--border-subtle)] text-[var(--text-secondary)] flex items-center justify-center shrink-0">
+              {icon}
+            </div>
+          )}
+          <div className="min-w-0">
+            <div id={titleId} className="text-[13px] font-medium text-[var(--text-primary)] flex items-center gap-2 flex-wrap">
+              {title}
+            </div>
+            {subtitle && (
+              <div className="text-[12px] text-[var(--text-tertiary)] truncate mt-0.5">
+                {subtitle}
+              </div>
+            )}
+          </div>
         </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {right}
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={onToggle}
+            aria-labelledby={titleId}
+            className="p-1.5 rounded-md text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-hover)] transition"
+          >
+            {open ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+          </button>
+        </div>
       </div>
+      {open && (
+        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/55 px-4 py-3.5">
+          {children}
+        </div>
+      )}
     </div>
-    {open && (
-      <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)]/55 px-4 py-3.5">
-        {children}
-      </div>
-    )}
-  </div>
-);
+  );
+};
 
 /**
  * Signed integer input that allows freely typing "-", clearing the box, and using Up/Down arrows

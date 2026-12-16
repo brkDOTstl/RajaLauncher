@@ -16,7 +16,7 @@ import {
   Sparkles,
   LayoutGrid,
 } from "lucide-react";
-import { api } from "../api";
+import { api, isTauriEnv } from "../api";
 import { Badge, PageHeader, SignedIntInput } from "../components/ui";
 import { SkinPartPreview, type PreviewTarget } from "../components/SkinPartPreview";
 import type { Translations } from "../i18n";
@@ -287,6 +287,7 @@ export const SkinsView: React.FC<Props> = ({
 
   // Initial scan of all skins + player's configured skin slots
   const refreshAll = useCallback(async () => {
+    if (!isTauriEnv()) return;
     setScanningList(true);
     try {
       const [skinsRes, slotsRes, pcfgRes] = await Promise.all([
@@ -573,6 +574,7 @@ export const SkinsView: React.FC<Props> = ({
                 <div className="fluent-input h-9 px-2.5 flex items-center gap-1.5">
                   <User className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" />
                   <select
+                    aria-label={t.player.editingPlayerLabel}
                     value={activePlayerId}
                     onChange={(e) => onSelectPlayer(e.target.value)}
                     className="bg-transparent text-[12px] font-medium text-[var(--text-primary)] focus:outline-none"
@@ -588,7 +590,7 @@ export const SkinsView: React.FC<Props> = ({
 
               <button
                 onClick={refreshAll}
-                disabled={scanningList}
+                disabled={scanningList || !isTauriEnv()}
                 className="fluent-btn-secondary h-9 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${scanningList ? "animate-spin" : ""}`} />
@@ -699,7 +701,7 @@ export const SkinsView: React.FC<Props> = ({
                   {slotSkins.length === 0 ? t.skins.noSkinsForSlot : t.skins.selectSkinHint}
                 </div>
                 <p className="text-[12px] text-[var(--text-tertiary)] mt-1 max-w-md">
-                  {t.skins.clickToPreview}
+                  {isTauriEnv() ? t.skins.clickToPreview : t.skins.desktopHint}
                 </p>
               </>
             )}

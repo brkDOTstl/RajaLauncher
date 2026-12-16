@@ -519,7 +519,7 @@ export const SettingsView: React.FC<Props> = ({
                 <select
                   value={sysRaw.bgaExpand ?? 1}
                   onChange={(e) => setSysField("bgaExpand", Number(e.target.value))}
-                  className="fluent-input h-8 px-2.5 text-[12px] w-52"
+                  className="fluent-input h-8 px-2.5 text-[12px] w-72"
                 >
                   <option value={0}>{t.settings.bgaExpandFull}</option>
                   <option value={1}>{t.settings.bgaExpandAspect}</option>
@@ -575,7 +575,7 @@ export const SettingsView: React.FC<Props> = ({
                 <select
                   value={audio.driver ?? "PortAudio"}
                   onChange={(e) => setAudioField("driver", e.target.value)}
-                  className="fluent-input h-8 px-2.5 text-[12px] w-64"
+                  className="fluent-input h-8 px-2.5 text-[12px] w-80"
                 >
                   <option value="PortAudio">PortAudio (WASAPI / ASIO / DirectSound)</option>
                   <option value="OpenAL">OpenAL</option>

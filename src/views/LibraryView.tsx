@@ -716,7 +716,7 @@ export const LibraryView: React.FC<Props> = ({ t, instance, notify }) => {
                 </div>
 
                 {/* Filter + Search */}
-                <div className="flex items-center gap-2">
+                <div className="table-filters flex flex-wrap items-center gap-2">
                   <div className="inline-flex p-0.5 rounded-[7px] bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] text-[11px]">
                     {(
                       [
@@ -744,7 +744,8 @@ export const LibraryView: React.FC<Props> = ({ t, instance, notify }) => {
                     <input
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
-                      placeholder={t.library.searchTable}
+                      aria-label={t.library.searchTable}
+                        placeholder={t.library.searchTable}
                       className="fluent-input w-full h-8 pl-8 pr-2.5 text-[12px]"
                     />
                   </div>
