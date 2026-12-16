@@ -1,0 +1,1382 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  DownloadCloud,
+  ExternalLink,
+  FolderOpen,
+  History,
+  Loader2,
+  PackageCheck,
+  RefreshCw,
+  RotateCcw,
+  Settings2,
+  ShieldAlert,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
+import { api } from "../api";
+import {
+  Badge,
+  ExpanderCard,
+  PageHeader,
+  SectionTitle,
+  SettingsRow,
+  ToggleSwitch,
+  type BadgeTone,
+} from "../components/ui";
+import type { Translations } from "../i18n";
+import type {
+  EnhancedApplyResult,
+  EnhancedManifest,
+  EnhancedUpdateCheckResult,
+  EnhancedUpdatePlan,
+  GameInstance,
+  InstalledEnhancedState,
+  LauncherUpdateCheckResult,
+  UpdaterProgressEvent,
+} from "../types";
+
+interface Props {
+  t: Translations;
+  activeInstance: GameInstance | null;
+  gameRunning: boolean;
+  launcherVersion: string;
+  enhancedProgress: UpdaterProgressEvent | null;
+  launcherProgress: UpdaterProgressEvent | null;
+  onClearEnhancedProgress: () => void;
+  onClearLauncherProgress: () => void;
+  onEnhancedApplied: (result: EnhancedApplyResult) => Promise<void>;
+  onEnhancedRolledBack: (gameDir: string) => Promise<void>;
+  onGoToPlay?: () => void;
+  notify: (msg: string, isError?: boolean) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
+
+function shortSha(sha?: string | null, len = 12): string {
+  if (!sha) return "—";
+  return sha.length > len ? sha.slice(0, len) : sha;
+}
+
+function joinWinPath(dir: string, file: string): string {
+  const trimmed = dir.replace(/[\\/]+$/, "");
+  return `${trimmed}\\${file}`;
+}
+
+function normalizeDirPath(dir: string): string {
+  return dir.trim().replace(/[\\/]+$/, "").toLowerCase();
+}
+
+function normalizeRelJarPath(relPath?: string | null): string {
+  return (relPath ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+}
+
+function resolveTargetCoreJarPath(manifest?: EnhancedManifest | null): string {
+  const raw = manifest?.components?.core?.coreJarPath?.trim();
+  if (raw) {
+    const norm = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+    const matched = manifest?.components?.core?.managedFiles?.find(
+      (f) => f.path.toLowerCase() === norm.toLowerCase()
+    );
+    if (matched) return matched.path;
+    return norm;
+  }
+  return "lib/beatoraja-0.9.0.jar";
+}
+
+function getPlanModeMeta(
+  mode: string,
+  t: Translations
+): { label: string; tone: BadgeTone } {
+  switch (mode) {
+    case "fresh_install":
+      return { label: t.updates.modeFreshInstall, tone: "accent" };
+    case "up_to_date":
+      return { label: t.updates.modeUpToDate, tone: "success" };
+    case "upgrade":
+      return { label: t.updates.modeUpgrade, tone: "accent" };
+    case "first_adoption_exact":
+      return { label: t.updates.modeFirstAdoptExact, tone: "success" };
+    case "first_adoption_needs_confirm":
+      return { label: t.updates.modeFirstAdoptConfirm, tone: "warn" };
+    default:
+      return { label: mode, tone: "neutral" };
+  }
+}
+
+const ProgressPanel: React.FC<{
+  progress: UpdaterProgressEvent | null;
+  stageLabel: string;
+  active: boolean;
+}> = ({ progress, stageLabel, active }) => {
+  if (!progress && !active) return null;
+  const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
+  const total = progress?.totalBytes ?? 0;
+  const current = progress?.currentBytes ?? 0;
+
+  return (
+    <div className="rounded-[8px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/55 px-3.5 py-2.5 space-y-2">
+      <div className="flex items-center justify-between gap-2 text-[12px]">
+        <div className="flex items-center gap-2 min-w-0">
+          {active && (
+            <Loader2 className="w-3.5 h-3.5 text-[var(--accent)] animate-spin shrink-0" />
+          )}
+          <Badge tone="accent" className="shrink-0">
+            {stageLabel}: {progress?.stage || "working"}
+          </Badge>
+          <span className="text-[var(--text-primary)] truncate">
+            {progress?.message || "..."}
+          </span>
+        </div>
+        <span className="text-[var(--text-secondary)] font-mono text-[11px] tabular-nums shrink-0">
+          {total > 0
+            ? `${formatBytes(current)} / ${formatBytes(total)} (${pct.toFixed(0)}%)`
+            : `${pct.toFixed(0)}%`}
+        </span>
+      </div>
+      <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+        <div
+          className="h-full rounded-full bg-[var(--accent)] transition-all duration-150"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
+  );
+};
+
+export const UpdatesView: React.FC<Props> = ({
+  t,
+  activeInstance,
+  gameRunning,
+  launcherVersion,
+  enhancedProgress,
+  launcherProgress,
+  onClearEnhancedProgress,
+  onClearLauncherProgress,
+  onEnhancedApplied,
+  onEnhancedRolledBack,
+  onGoToPlay,
+  notify,
+}) => {
+  // === Section A: beatoraja Enhanced state ===
+  const [targetDir, setTargetDir] = useState<string>(
+    activeInstance?.gameDir ?? ""
+  );
+  const manualDirEditedRef = useRef(false);
+
+  const [installedState, setInstalledState] =
+    useState<InstalledEnhancedState | null>(null);
+  const [hasRollback, setHasRollback] = useState(false);
+  const [allInstances, setAllInstances] = useState<GameInstance[]>(
+    activeInstance ? [activeInstance] : []
+  );
+  const [loadingDirInfo, setLoadingDirInfo] = useState(false);
+
+  const [includePrerelease, setIncludePrerelease] = useState(false);
+  const [mirrorBaseUrl, setMirrorBaseUrl] = useState("");
+  const [customInstanceName, setCustomInstanceName] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const [checkingEnhanced, setCheckingEnhanced] = useState(false);
+  const [planningEnhanced, setPlanningEnhanced] = useState(false);
+  const [applyingEnhanced, setApplyingEnhanced] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+  const [recoveringTx, setRecoveringTx] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+
+  const [enhancedCheck, setEnhancedCheck] =
+    useState<EnhancedUpdateCheckResult | null>(null);
+  const [enhancedPlan, setEnhancedPlan] = useState<EnhancedUpdatePlan | null>(
+    null
+  );
+  const [confirmGateChecked, setConfirmGateChecked] = useState(false);
+  const [bindEnhancedCore, setBindEnhancedCore] = useState(false);
+  const [rollbackConfirmOpen, setRollbackConfirmOpen] = useState(false);
+  const [lastApplyResult, setLastApplyResult] =
+    useState<EnhancedApplyResult | null>(null);
+
+  // === Section B: RajaLauncher self-update state ===
+  const [checkingLauncher, setCheckingLauncher] = useState(false);
+  const [updatingLauncher, setUpdatingLauncher] = useState(false);
+  const [launcherCheck, setLauncherCheck] =
+    useState<LauncherUpdateCheckResult | null>(null);
+
+  const enhancedBusy =
+    checkingEnhanced ||
+    planningEnhanced ||
+    applyingEnhanced ||
+    rollingBack ||
+    recoveringTx;
+  const anyUpdaterBusy = enhancedBusy || updatingLauncher;
+
+  // Sync default targetDir with activeInstance when user hasn't manually overridden it
+  useEffect(() => {
+    if (!manualDirEditedRef.current && activeInstance?.gameDir) {
+      setTargetDir(activeInstance.gameDir);
+    }
+  }, [activeInstance?.gameDir]);
+
+  const refreshInstancesList = useCallback(async () => {
+    try {
+      const data = await api.getLauncherData();
+      setAllInstances(data.instances);
+    } catch {
+      if (activeInstance) {
+        setAllInstances((prev) =>
+          prev.some((i) => i.id === activeInstance.id)
+            ? prev.map((i) => (i.id === activeInstance.id ? activeInstance : i))
+            : [...prev, activeInstance]
+        );
+      }
+    }
+  }, [activeInstance]);
+
+  useEffect(() => {
+    refreshInstancesList();
+  }, [refreshInstancesList]);
+
+  const refreshDirInspection = useCallback(
+    async (dir: string) => {
+      const trimmed = dir.trim();
+      if (!trimmed) {
+        setInstalledState(null);
+        setHasRollback(false);
+        return;
+      }
+      setLoadingDirInfo(true);
+      try {
+        const [st, rbExists] = await Promise.all([
+          api.getEnhancedInstallState(trimmed),
+          api.pathExists(joinWinPath(trimmed, ".raja-enhanced-rollback.json")),
+        ]);
+        setInstalledState(st);
+        setHasRollback(rbExists);
+      } catch {
+        setInstalledState(null);
+        setHasRollback(false);
+      } finally {
+        setLoadingDirInfo(false);
+      }
+      await refreshInstancesList();
+    },
+    [refreshInstancesList]
+  );
+
+  useEffect(() => {
+    refreshDirInspection(targetDir);
+  }, [targetDir, refreshDirInspection]);
+
+  const matchingInstance = useMemo(() => {
+    const normTarget = normalizeDirPath(targetDir);
+    if (!normTarget) return null;
+    if (
+      activeInstance &&
+      normalizeDirPath(activeInstance.gameDir) === normTarget
+    ) {
+      return activeInstance;
+    }
+    return (
+      allInstances.find(
+        (inst) => normalizeDirPath(inst.gameDir) === normTarget
+      ) ?? null
+    );
+  }, [targetDir, activeInstance, allInstances]);
+
+  const targetCoreJarPath = useMemo(
+    () => resolveTargetCoreJarPath(enhancedCheck?.manifest),
+    [enhancedCheck?.manifest]
+  );
+
+  const coreDiffersFromTarget = useMemo(() => {
+    if (!matchingInstance) return false;
+    return (
+      normalizeRelJarPath(matchingInstance.selectedCoreJar) !==
+      normalizeRelJarPath(targetCoreJarPath)
+    );
+  }, [matchingInstance, targetCoreJarPath]);
+
+  const hasCustomRuntime = useMemo(() => {
+    if (!matchingInstance) return false;
+    return (
+      matchingInstance.runtimeMode === "custom" ||
+      Boolean(matchingInstance.customJavaPath?.trim())
+    );
+  }, [matchingInstance]);
+
+  const showBindCoreOptIn = Boolean(
+    matchingInstance && (coreDiffersFromTarget || hasCustomRuntime)
+  );
+
+  // Keep bindEnhancedCore unchecked by default whenever the target dir, matching instance, or target core changes
+  useEffect(() => {
+    setBindEnhancedCore(false);
+  }, [targetDir, matchingInstance?.id, targetCoreJarPath]);
+
+  const runPlanForDir = useCallback(
+    async (dir: string, checkRes: EnhancedUpdateCheckResult) => {
+      const trimmed = dir.trim();
+      if (!trimmed) {
+        setEnhancedPlan(null);
+        return;
+      }
+      setPlanningEnhanced(true);
+      try {
+        const plan = await api.planEnhancedUpdate(trimmed, checkRes.manifest);
+        setEnhancedPlan(plan);
+        setConfirmGateChecked(false);
+      } catch (e) {
+        setEnhancedPlan(null);
+        notify(String(e), true);
+      } finally {
+        setPlanningEnhanced(false);
+      }
+    },
+    [notify]
+  );
+
+  const handleChooseFolder = async () => {
+    const selected = await openDialog({
+      directory: true,
+      multiple: false,
+      title: t.updates.chooseNewFolder,
+    });
+    if (typeof selected !== "string") return;
+    manualDirEditedRef.current = true;
+    setTargetDir(selected);
+    setConfirmGateChecked(false);
+    setRollbackConfirmOpen(false);
+    setLastApplyResult(null);
+    if (enhancedCheck) {
+      await runPlanForDir(selected, enhancedCheck);
+    }
+  };
+
+  const handleUseActiveInstance = async () => {
+    if (!activeInstance?.gameDir) return;
+    manualDirEditedRef.current = false;
+    setTargetDir(activeInstance.gameDir);
+    setConfirmGateChecked(false);
+    setRollbackConfirmOpen(false);
+    if (enhancedCheck) {
+      await runPlanForDir(activeInstance.gameDir, enhancedCheck);
+    }
+  };
+
+  const handleCheckEnhanced = async () => {
+    const trimmed = targetDir.trim();
+    setCheckingEnhanced(true);
+    setLastApplyResult(null);
+    setRollbackConfirmOpen(false);
+    onClearEnhancedProgress();
+    try {
+      const res = await api.checkEnhancedUpdate(
+        trimmed ? trimmed : null,
+        includePrerelease
+      );
+      setEnhancedCheck(res);
+      setInstalledState(res.installedState);
+      if (trimmed) {
+        await runPlanForDir(trimmed, res);
+      } else {
+        setEnhancedPlan(null);
+      }
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setCheckingEnhanced(false);
+    }
+  };
+
+  const trimmedMirror = mirrorBaseUrl.trim();
+  const mirrorInvalid =
+    trimmedMirror.length > 0 && !trimmedMirror.startsWith("https://");
+
+  const needsConfirmGate = useMemo(() => {
+    if (!enhancedPlan) return false;
+    return (
+      enhancedPlan.conflicts.length > 0 ||
+      enhancedPlan.mode === "first_adoption_needs_confirm"
+    );
+  }, [enhancedPlan]);
+
+  const canApplyEnhanced = useMemo(() => {
+    if (
+      gameRunning ||
+      applyingEnhanced ||
+      checkingEnhanced ||
+      planningEnhanced ||
+      rollingBack ||
+      recoveringTx ||
+      updatingLauncher
+    ) {
+      return false;
+    }
+    if (!targetDir.trim() || !enhancedCheck || !enhancedPlan) return false;
+    if (enhancedPlan.launcherTooOld || enhancedPlan.downgradeBlocked) {
+      return false;
+    }
+    if (enhancedPlan.mode === "up_to_date") return false;
+    if (mirrorInvalid) return false;
+    if (needsConfirmGate && !confirmGateChecked) return false;
+    return true;
+  }, [
+    gameRunning,
+    applyingEnhanced,
+    checkingEnhanced,
+    planningEnhanced,
+    rollingBack,
+    recoveringTx,
+    updatingLauncher,
+    targetDir,
+    enhancedCheck,
+    enhancedPlan,
+    mirrorInvalid,
+    needsConfirmGate,
+    confirmGateChecked,
+  ]);
+
+  const handleApplyEnhanced = async () => {
+    if (!enhancedCheck || !enhancedPlan || !canApplyEnhanced) return;
+    const trimmedDir = targetDir.trim();
+    setApplyingEnhanced(true);
+    setCancelling(false);
+    setRollbackConfirmOpen(false);
+    onClearEnhancedProgress();
+    try {
+      const allowInPlaceAdopt =
+        enhancedPlan.mode === "first_adoption_needs_confirm"
+          ? confirmGateChecked
+          : enhancedPlan.mode === "first_adoption_exact";
+      const allowModifiedOverwrite =
+        enhancedPlan.conflicts.length > 0 ? confirmGateChecked : false;
+
+      const res = await api.applyEnhancedUpdate({
+        gameDir: trimmedDir,
+        manifest: enhancedCheck.manifest,
+        assetUrls: enhancedCheck.assetUrls,
+        allowInPlaceAdopt,
+        allowModifiedOverwrite,
+        mirrorBaseUrl: trimmedMirror || null,
+        customInstanceName: customInstanceName.trim() || null,
+        targetInstanceId: matchingInstance?.id ?? null,
+        bindEnhancedCore: matchingInstance ? bindEnhancedCore : false,
+      });
+
+      setLastApplyResult(res);
+      setInstalledState(res.installedState);
+      setHasRollback(res.rollbackAvailable);
+      setAllInstances(res.launcherData.instances);
+      setConfirmGateChecked(false);
+      setBindEnhancedCore(false);
+      notify(`${t.updates.applyDoneToast} (${res.appliedTag})`);
+      await onEnhancedApplied(res);
+      await runPlanForDir(trimmedDir, enhancedCheck);
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setApplyingEnhanced(false);
+      setCancelling(false);
+    }
+  };
+
+  const handleRecoverTransaction = async () => {
+    const trimmedDir = targetDir.trim();
+    if (!trimmedDir || gameRunning || anyUpdaterBusy) return;
+    setRecoveringTx(true);
+    setRollbackConfirmOpen(false);
+    try {
+      const recovered = await api.recoverEnhancedTransaction(trimmedDir);
+      notify(
+        recovered ? t.updates.recoverTxDoneToast : t.updates.recoverTxNoneToast
+      );
+      await refreshDirInspection(trimmedDir);
+      if (enhancedCheck) {
+        await runPlanForDir(trimmedDir, enhancedCheck);
+      }
+      await onEnhancedRolledBack(trimmedDir);
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setRecoveringTx(false);
+    }
+  };
+
+  const handleCancelUpdater = async () => {
+    setCancelling(true);
+    try {
+      await api.cancelUpdater();
+    } catch (e) {
+      notify(String(e), true);
+    }
+  };
+
+  const handleRollback = async () => {
+    const trimmedDir = targetDir.trim();
+    if (!trimmedDir || gameRunning || anyUpdaterBusy) return;
+    setRollingBack(true);
+    setRollbackConfirmOpen(false);
+    try {
+      const res = await api.rollbackEnhancedUpdate(trimmedDir);
+      notify(
+        `${t.updates.rollbackDoneToast}${
+          res.restoredTag ? ` → ${res.restoredTag}` : ""
+        }`
+      );
+      await refreshDirInspection(trimmedDir);
+      if (enhancedCheck) {
+        await runPlanForDir(trimmedDir, enhancedCheck);
+      }
+      await onEnhancedRolledBack(trimmedDir);
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setRollingBack(false);
+    }
+  };
+
+  const handleCheckLauncherUpdate = async () => {
+    if (checkingLauncher || anyUpdaterBusy) return;
+    setCheckingLauncher(true);
+    onClearLauncherProgress();
+    try {
+      const res = await api.checkLauncherUpdate(includePrerelease);
+      setLauncherCheck(res);
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setCheckingLauncher(false);
+    }
+  };
+
+  const handleApplyLauncherUpdate = async () => {
+    if (
+      !launcherCheck ||
+      !launcherCheck.updateAvailable ||
+      mirrorInvalid ||
+      gameRunning ||
+      anyUpdaterBusy
+    ) {
+      return;
+    }
+    setUpdatingLauncher(true);
+    setCancelling(false);
+    onClearLauncherProgress();
+    try {
+      await api.applyLauncherSelfUpdate({
+        manifest: launcherCheck.manifest,
+        assetUrl: launcherCheck.assetUrl,
+        mirrorBaseUrl: trimmedMirror || null,
+      });
+    } catch (e) {
+      notify(String(e), true);
+      setUpdatingLauncher(false);
+      setCancelling(false);
+    }
+  };
+
+  const planModeMeta = enhancedPlan
+    ? getPlanModeMeta(enhancedPlan.mode, t)
+    : null;
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="max-w-[920px] mx-auto px-6 py-5 space-y-6">
+        <PageHeader title={t.updates.title} subtitle={t.updates.subtitle} />
+
+        {/* =====================================================================
+            SECTION A: beatoraja Enhanced Online Installer & Incremental Updater
+           ===================================================================== */}
+        <section className="space-y-3">
+          <SectionTitle
+            right={
+              <span className="text-[11px] font-mono text-[var(--text-tertiary)]">
+                {t.updates.enhancedRepoHint}
+              </span>
+            }
+          >
+            {t.updates.enhancedSection}
+          </SectionTitle>
+
+          {/* Target Directory Picker Card */}
+          <div className="surface-card p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-[12px] font-medium text-[var(--text-secondary)]">
+                {t.updates.targetDirLabel}
+              </label>
+              {activeInstance &&
+                targetDir.trim().toLowerCase() !==
+                  activeInstance.gameDir.trim().toLowerCase() && (
+                  <button
+                    type="button"
+                    disabled={anyUpdaterBusy}
+                    onClick={handleUseActiveInstance}
+                    className="text-[11px] font-medium text-[var(--accent-text)] hover:underline disabled:opacity-40"
+                  >
+                    {t.updates.useActiveInstance} ({activeInstance.name})
+                  </button>
+                )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={targetDir}
+                disabled={anyUpdaterBusy}
+                onChange={(e) => {
+                  manualDirEditedRef.current = true;
+                  setTargetDir(e.target.value);
+                  setEnhancedPlan(null);
+                  setConfirmGateChecked(false);
+                  setRollbackConfirmOpen(false);
+                }}
+                placeholder={t.updates.targetDirPlaceholder}
+                className="fluent-input flex-1 min-w-[240px] h-9 px-3 text-[12px] font-mono disabled:opacity-60"
+              />
+              <button
+                type="button"
+                disabled={anyUpdaterBusy}
+                onClick={handleChooseFolder}
+                className="fluent-btn-secondary h-9 px-3.5 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-40"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
+                {t.updates.chooseNewFolder}
+              </button>
+            </div>
+
+            {/* Directory Installed State */}
+            <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
+                  {t.updates.installedStateTitle}
+                </span>
+                {loadingDirInfo && (
+                  <Loader2 className="w-3.5 h-3.5 text-[var(--text-tertiary)] animate-spin" />
+                )}
+              </div>
+
+              {!targetDir.trim() ? (
+                <div className="text-[12px] text-[var(--text-tertiary)]">
+                  {t.updates.noDirSelected}
+                </div>
+              ) : installedState ? (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <Badge tone="success">
+                      <PackageCheck className="w-3 h-3" />
+                      {installedState.tag}
+                    </Badge>
+                    <Badge tone="neutral">
+                      {t.updates.installedBuild} #{installedState.buildId}
+                    </Badge>
+                    <Badge tone="neutral">
+                      {t.updates.installedGameVer}: {installedState.gameVersion}
+                    </Badge>
+                    <span className="text-[11px] font-mono text-[var(--text-tertiary)]">
+                      {shortSha(installedState.commitSha, 7)}
+                    </span>
+                    <span className="text-[11px] text-[var(--text-tertiary)] ml-auto">
+                      {t.updates.installedAt}: {installedState.installedAt}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                    <div className="rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">
+                        {t.updates.componentCore}
+                      </span>
+                      <span className="font-mono text-[var(--text-primary)] truncate">
+                        {installedState.components.core.version}
+                      </span>
+                    </div>
+                    <div className="rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">
+                        {t.updates.componentDeps}
+                      </span>
+                      <span className="font-mono text-[var(--text-primary)] truncate">
+                        {installedState.components.deps.version}
+                      </span>
+                    </div>
+                    <div className="rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">
+                        {t.updates.componentRuntime}
+                      </span>
+                      <span className="font-mono text-[var(--text-primary)] truncate">
+                        {installedState.components.runtime.version}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  {t.updates.unmanagedDir}
+                </div>
+              )}
+            </div>
+
+            {/* Game running block warning */}
+            {gameRunning && (
+              <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-3 py-2 text-[12px] flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{t.updates.gameRunningWarn}</span>
+              </div>
+            )}
+
+            {/* Primary Action Bar */}
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                disabled={anyUpdaterBusy}
+                onClick={handleCheckEnhanced}
+                className="fluent-btn-secondary h-9 px-3.5 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    checkingEnhanced || planningEnhanced ? "animate-spin" : ""
+                  }`}
+                />
+                {checkingEnhanced ? t.updates.checking : t.updates.checkRelease}
+              </button>
+
+              <button
+                type="button"
+                disabled={!canApplyEnhanced}
+                onClick={handleApplyEnhanced}
+                className="fluent-btn-primary h-9 px-4 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
+              >
+                {applyingEnhanced ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <DownloadCloud className="w-3.5 h-3.5" />
+                )}
+                {applyingEnhanced ? t.updates.applying : t.updates.installApply}
+              </button>
+
+              {applyingEnhanced && (
+                <button
+                  type="button"
+                  disabled={cancelling}
+                  onClick={handleCancelUpdater}
+                  className="h-9 px-3 rounded-[7px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  {cancelling ? t.updates.cancelling : t.updates.cancelAction}
+                </button>
+              )}
+
+              {hasRollback && targetDir.trim() && (
+                <button
+                  type="button"
+                  disabled={anyUpdaterBusy || gameRunning}
+                  onClick={() => setRollbackConfirmOpen((v) => !v)}
+                  className="fluent-btn-secondary h-9 px-3 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5 ml-auto disabled:opacity-40"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-[var(--warn-text)]" />
+                  {t.updates.rollbackBtn}
+                </button>
+              )}
+            </div>
+
+            {/* Inline Rollback Confirmation */}
+            {rollbackConfirmOpen && (
+              <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <span className="text-[var(--warn-text)] font-medium flex items-center gap-2">
+                  <History className="w-4 h-4 shrink-0" />
+                  {t.updates.rollbackConfirmPrompt}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={anyUpdaterBusy}
+                    onClick={() => setRollbackConfirmOpen(false)}
+                    className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[11px] font-medium disabled:opacity-40"
+                  >
+                    {t.updates.cancelAction}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={anyUpdaterBusy || gameRunning}
+                    onClick={handleRollback}
+                    className="h-7 px-3 rounded-[6px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-[11px] font-medium disabled:opacity-40"
+                  >
+                    {t.updates.rollbackConfirmYes}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Enhanced Progress Bar */}
+            <ProgressPanel
+              progress={enhancedProgress}
+              stageLabel={t.updates.progressStage}
+              active={applyingEnhanced}
+            />
+
+            {/* Apply Completed Banner */}
+            {lastApplyResult && !applyingEnhanced && (
+              <div className="rounded-[8px] border border-[var(--success-border)] bg-[var(--success-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <div className="flex items-center gap-2 text-[var(--success-text)] font-medium">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    {t.updates.applyDoneToast}: {lastApplyResult.appliedTag} (#
+                    {lastApplyResult.appliedBuildId}) ·{" "}
+                    {lastApplyResult.filesWritten} {t.updates.filesReplace}/
+                    {t.updates.filesCreate}
+                  </span>
+                </div>
+                {onGoToPlay && (
+                  <button
+                    type="button"
+                    onClick={onGoToPlay}
+                    className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[11px] font-medium flex items-center gap-1"
+                  >
+                    {t.updates.goToPlay}
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Preflight Summary & Conflict Gate */}
+          {enhancedCheck && (
+            <div className="surface-card p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    {t.updates.latestReleaseTitle}
+                  </span>
+                  <Badge tone="accent">{enhancedCheck.manifest.tag}</Badge>
+                  <Badge tone="neutral">
+                    {t.updates.installedBuild} #{enhancedCheck.manifest.buildId}
+                  </Badge>
+                  <Badge tone="neutral">
+                    {enhancedCheck.manifest.gameVersion}
+                  </Badge>
+                  {planModeMeta && (
+                    <Badge tone={planModeMeta.tone}>{planModeMeta.label}</Badge>
+                  )}
+                </div>
+
+                {enhancedCheck.releaseHtmlUrl && (
+                  <button
+                    type="button"
+                    onClick={() => openUrl(enhancedCheck.releaseHtmlUrl)}
+                    className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[11px] font-medium flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    {t.updates.openReleasePage}
+                  </button>
+                )}
+              </div>
+
+              {/* Blocking version / downgrade checks */}
+              {(enhancedPlan?.launcherTooOld || enhancedCheck.launcherTooOld) && (
+                <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3.5 py-2.5 text-[12px] flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>
+                    {t.updates.launcherTooOldWarn} (v
+                    {enhancedPlan?.currentLauncherVersion ??
+                      enhancedCheck.currentLauncherVersion}{" "}
+                    &lt; min v{enhancedCheck.manifest.minLauncherVersion})
+                  </span>
+                </div>
+              )}
+
+              {(enhancedPlan?.downgradeBlocked ||
+                enhancedCheck.downgradeBlocked) && (
+                <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3.5 py-2.5 text-[12px] flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>
+                    {t.updates.downgradeBlockedWarn} (
+                    {enhancedPlan?.installedBuildId ??
+                      enhancedCheck.installedState?.buildId}{" "}
+                    → {enhancedCheck.manifest.buildId})
+                  </span>
+                </div>
+              )}
+
+              {enhancedPlan?.pendingRecovery && (
+                <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px]">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="font-semibold text-[var(--warn-text)] flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>{t.updates.pendingRecoveryTitle}</span>
+                    </div>
+                    <p className="text-[var(--text-secondary)] leading-relaxed">
+                      {t.updates.pendingRecoveryDesc}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={anyUpdaterBusy || gameRunning}
+                    onClick={handleRecoverTransaction}
+                    className="fluent-btn-secondary h-8 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-40"
+                  >
+                    {recoveringTx ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5 text-[var(--warn-text)]" />
+                    )}
+                    {recoveringTx
+                      ? t.updates.recoveringTxBtn
+                      : t.updates.recoverTxBtn}
+                  </button>
+                </div>
+              )}
+
+              {enhancedPlan && (
+                <div className="space-y-3">
+                  {/* Components & Download size */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[12px]">
+                    <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-secondary)]">
+                        {t.updates.componentsToDownload}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {enhancedPlan.componentsToDownload.length === 0 ? (
+                          <span className="text-[var(--text-tertiary)] text-[11px]">
+                            {t.updates.noneToDownload}
+                          </span>
+                        ) : (
+                          enhancedPlan.componentsToDownload.map((comp) => (
+                            <Badge key={comp} tone="accent">
+                              {comp}
+                            </Badge>
+                          ))
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-secondary)]">
+                        {t.updates.downloadSize}
+                      </span>
+                      <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {formatBytes(enhancedPlan.totalDownloadBytes)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* File counts */}
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+                    <div className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 flex items-center justify-between">
+                      <span className="text-[var(--text-tertiary)]">
+                        {t.updates.filesReplace}
+                      </span>
+                      <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {enhancedPlan.filesToReplace.length}
+                      </span>
+                    </div>
+                    <div className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 flex items-center justify-between">
+                      <span className="text-[var(--text-tertiary)]">
+                        {t.updates.filesCreate}
+                      </span>
+                      <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {enhancedPlan.filesToCreate.length}
+                      </span>
+                    </div>
+                    <div className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 flex items-center justify-between">
+                      <span className="text-[var(--text-tertiary)]">
+                        {t.updates.filesDelete}
+                      </span>
+                      <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {enhancedPlan.filesToDelete.length}
+                      </span>
+                    </div>
+                    <div className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 flex items-center justify-between">
+                      <span className="text-[var(--text-tertiary)]">
+                        {t.updates.seedsCreate}
+                      </span>
+                      <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {enhancedPlan.seedFilesToCreate.length}
+                      </span>
+                    </div>
+                    <div className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 flex items-center justify-between">
+                      <span className="text-[var(--text-tertiary)]">
+                        {t.updates.seedsPreserved}
+                      </span>
+                      <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                        {enhancedPlan.seedFilesPreserved.length}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Preserved legacy core JARs */}
+                  {enhancedPlan.preservedLegacyCores.length > 0 && (
+                    <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-[var(--text-secondary)] font-medium mr-1">
+                        {t.updates.legacyCoresTitle}:
+                      </span>
+                      {enhancedPlan.preservedLegacyCores.map((jar) => (
+                        <Badge key={jar} tone="neutral" className="font-mono">
+                          {jar}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Existing Matching Instance Core Binding Opt-In */}
+                  {matchingInstance && showBindCoreOptIn && (
+                    <div className="rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-surface-subtle)] p-3.5 space-y-2.5 text-[12px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {t.updates.existingInstanceTitle}:
+                          </span>
+                          <Badge tone="neutral">{matchingInstance.name}</Badge>
+                          {hasCustomRuntime && (
+                            <Badge tone="warn">
+                              {t.updates.runtimeModeCustomLabel}
+                            </Badge>
+                          )}
+                        </div>
+                        <span className="text-[11px] text-[var(--text-tertiary)] font-mono">
+                          {t.updates.existingInstanceCurrentCore}:{" "}
+                          {matchingInstance.selectedCoreJar || "—"}
+                        </span>
+                      </div>
+
+                      <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                        {t.updates.existingInstanceCustomRuntimeHint}
+                      </p>
+
+                      <label className="flex items-start gap-2.5 text-[12px] text-[var(--text-primary)] select-none cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={bindEnhancedCore}
+                          disabled={
+                            anyUpdaterBusy || enhancedPlan.mode === "up_to_date"
+                          }
+                          onChange={(e) =>
+                            setBindEnhancedCore(e.target.checked)
+                          }
+                          className="mt-0.5 accent-[var(--accent)]"
+                        />
+                        <span className="leading-snug">
+                          {t.updates.bindEnhancedCoreLabel} (
+                          <code className="font-mono text-[11px] px-1 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                            {targetCoreJarPath}
+                          </code>
+                          )
+                        </span>
+                      </label>
+                    </div>
+                  )}
+
+                  {/* Conflict / First-Time Adoption Gate */}
+                  {needsConfirmGate && (
+                    <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)]/70 p-3.5 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="text-[12px] font-semibold text-[var(--warn-text)] flex items-center gap-1.5">
+                            <AlertTriangle className="w-4 h-4 shrink-0" />
+                            <span>
+                              {t.updates.conflictGateTitle} (
+                              {enhancedPlan.conflicts.length})
+                            </span>
+                          </div>
+                          <p className="text-[12px] text-[var(--text-secondary)] leading-relaxed">
+                            {t.updates.conflictGateDesc}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={anyUpdaterBusy}
+                          onClick={handleChooseFolder}
+                          className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[11px] font-medium flex items-center gap-1 shrink-0 disabled:opacity-40"
+                        >
+                          <FolderOpen className="w-3 h-3 text-[var(--accent)]" />
+                          {t.updates.chooseNewFolder}
+                        </button>
+                      </div>
+
+                      {enhancedPlan.conflicts.length > 0 && (
+                        <div className="max-h-44 overflow-y-auto rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] divide-y divide-[var(--border-subtle)] text-[11px]">
+                          <div className="grid grid-cols-12 gap-2 px-2.5 py-1.5 font-semibold text-[var(--text-tertiary)] bg-[var(--bg-surface-subtle)] sticky top-0">
+                            <span className="col-span-5">
+                              {t.updates.conflictColPath}
+                            </span>
+                            <span className="col-span-3">
+                              {t.updates.conflictColReason}
+                            </span>
+                            <span className="col-span-2">
+                              {t.updates.conflictColLocal}
+                            </span>
+                            <span className="col-span-2">
+                              {t.updates.conflictColTarget}
+                            </span>
+                          </div>
+                          {enhancedPlan.conflicts.map((c) => (
+                            <div
+                              key={`${c.path}:${c.reason}`}
+                              className="grid grid-cols-12 gap-2 px-2.5 py-1.5 items-center font-mono"
+                            >
+                              <span
+                                className="col-span-5 text-[var(--text-primary)] truncate"
+                                title={c.path}
+                              >
+                                {c.path}
+                              </span>
+                              <span
+                                className="col-span-3 text-[var(--warn-text)] truncate font-sans"
+                                title={c.reason}
+                              >
+                                {c.reason}
+                              </span>
+                              <span
+                                className="col-span-2 text-[var(--text-tertiary)] truncate"
+                                title={c.localSha256 ?? ""}
+                              >
+                                {shortSha(c.localSha256)}
+                              </span>
+                              <span
+                                className="col-span-2 text-[var(--text-secondary)] truncate"
+                                title={c.targetSha256 ?? ""}
+                              >
+                                {shortSha(c.targetSha256)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <label className="flex items-start gap-2.5 text-[12px] text-[var(--text-primary)] select-none">
+                        <input
+                          type="checkbox"
+                          checked={confirmGateChecked}
+                          disabled={anyUpdaterBusy}
+                          onChange={(e) =>
+                            setConfirmGateChecked(e.target.checked)
+                          }
+                          className="mt-0.5 accent-[var(--accent)]"
+                        />
+                        <span className="leading-snug">
+                          {t.updates.confirmGateLabel}
+                        </span>
+                      </label>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Release Notes */}
+              {(enhancedCheck.releaseNotes || enhancedCheck.manifest.notes) && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
+                    {t.updates.releaseNotesLabel}
+                  </div>
+                  <pre className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-[11.5px] text-[var(--text-secondary)] whitespace-pre-wrap max-h-40 overflow-y-auto font-sans leading-relaxed">
+                    {enhancedCheck.releaseNotes || enhancedCheck.manifest.notes}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Collapsible Advanced Section */}
+          <ExpanderCard
+            icon={<Settings2 className="w-4 h-4" />}
+            title={t.updates.advancedTitle}
+            subtitle={t.updates.advancedSubtitle}
+            open={advancedOpen}
+            onToggle={() => setAdvancedOpen((v) => !v)}
+          >
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {t.updates.mirrorUrlLabel}
+                </label>
+                <input
+                  type="url"
+                  value={mirrorBaseUrl}
+                  onChange={(e) => setMirrorBaseUrl(e.target.value)}
+                  placeholder={t.updates.mirrorUrlPlaceholder}
+                  className="fluent-input w-full h-8 px-2.5 text-[12px] font-mono"
+                />
+                {mirrorInvalid ? (
+                  <p className="text-[11px] text-[var(--danger-text)]">
+                    {t.updates.mirrorInvalidHttps}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-[var(--text-tertiary)]">
+                    {t.updates.mirrorUrlNote}
+                  </p>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {t.updates.customInstanceNameLabel}
+                </label>
+                <input
+                  type="text"
+                  value={customInstanceName}
+                  onChange={(e) => setCustomInstanceName(e.target.value)}
+                  placeholder={t.updates.customInstanceNamePlaceholder}
+                  className="fluent-input w-full h-8 px-2.5 text-[12px]"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-4 pt-1">
+                <div>
+                  <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                    {t.updates.includePrereleaseLabel}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-tertiary)]">
+                    {t.updates.includePrereleaseDesc}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={includePrerelease}
+                  onChange={setIncludePrerelease}
+                  label={t.updates.includePrereleaseLabel}
+                />
+              </div>
+            </div>
+          </ExpanderCard>
+        </section>
+
+        {/* =====================================================================
+            SECTION B: RajaLauncher Independent Self-Updater
+           ===================================================================== */}
+        <section className="space-y-3 pb-4">
+          <SectionTitle
+            right={
+              <span className="text-[11px] font-mono text-[var(--text-tertiary)]">
+                {t.updates.launcherRepoHint}
+              </span>
+            }
+          >
+            {t.updates.launcherSection}
+          </SectionTitle>
+
+          <SettingsRow
+            icon={<Sparkles className="w-4 h-4 text-[var(--accent)]" />}
+            title={
+              <div className="flex items-center gap-2">
+                <span>{t.updates.currentLauncherVer}</span>
+                <Badge tone="neutral" className="font-mono">
+                  v{launcherVersion}
+                </Badge>
+              </div>
+            }
+            description={t.updates.launcherRestartNotice}
+            control={
+              <button
+                type="button"
+                disabled={checkingLauncher || anyUpdaterBusy}
+                onClick={handleCheckLauncherUpdate}
+                className="fluent-btn-secondary h-8 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    checkingLauncher ? "animate-spin" : ""
+                  }`}
+                />
+                {checkingLauncher
+                  ? t.updates.checking
+                  : t.updates.checkLauncherUpdate}
+              </button>
+            }
+          />
+
+          {launcherCheck && (
+            <div className="surface-card p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {launcherCheck.updateAvailable ? (
+                    <Badge tone="accent">
+                      {t.updates.launcherUpdateAvailable}: v
+                      {launcherCheck.manifest.version}
+                    </Badge>
+                  ) : (
+                    <Badge tone="success">
+                      <CheckCircle2 className="w-3 h-3" />
+                      {t.updates.launcherUpToDate}
+                    </Badge>
+                  )}
+                  <Badge tone="neutral" className="font-mono">
+                    {launcherCheck.manifest.tag}
+                  </Badge>
+                  <span className="text-[11px] font-mono text-[var(--text-tertiary)]">
+                    {launcherCheck.manifest.asset} ·{" "}
+                    {formatBytes(launcherCheck.manifest.size)} · SHA-256{" "}
+                    {shortSha(launcherCheck.manifest.sha256)}
+                  </span>
+                </div>
+
+                {launcherCheck.releaseHtmlUrl && (
+                  <button
+                    type="button"
+                    onClick={() => openUrl(launcherCheck.releaseHtmlUrl)}
+                    className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[11px] font-medium flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    {t.updates.openReleasePage}
+                  </button>
+                )}
+              </div>
+
+              {launcherCheck.manifest.notes && (
+                <pre className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-[11.5px] text-[var(--text-secondary)] whitespace-pre-wrap max-h-36 overflow-y-auto font-sans leading-relaxed">
+                  {launcherCheck.manifest.notes}
+                </pre>
+              )}
+
+              <ProgressPanel
+                progress={launcherProgress}
+                stageLabel={t.updates.progressStage}
+                active={updatingLauncher}
+              />
+
+              {launcherCheck.updateAvailable && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={anyUpdaterBusy || gameRunning || mirrorInvalid}
+                    onClick={handleApplyLauncherUpdate}
+                    className="fluent-btn-primary h-9 px-4 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
+                  >
+                    {updatingLauncher ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <DownloadCloud className="w-3.5 h-3.5" />
+                    )}
+                    {updatingLauncher
+                      ? t.updates.launcherUpdating
+                      : t.updates.downloadAndRestart}
+                  </button>
+
+                  {updatingLauncher && (
+                    <button
+                      type="button"
+                      disabled={cancelling}
+                      onClick={handleCancelUpdater}
+                      className="h-9 px-3 rounded-[7px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <XCircle className="w-3.5 h-3.5" />
+                      {cancelling
+                        ? t.updates.cancelling
+                        : t.updates.cancelAction}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+};

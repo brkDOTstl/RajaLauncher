@@ -1,0 +1,167 @@
+name: Release RajaLauncher
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag label for dry-run staging (e.g. v0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag reachability from main and version match
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git fetch origin main
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tag commit $env:GITHUB_SHA is not reachable from origin/main."
+          }
+
+          $tag = $env:GITHUB_REF_NAME
+          if (-not $tag.StartsWith("v")) {
+            throw "Release tag '$tag' must start with 'v'."
+          }
+          $tagVersion = $tag.Substring(1)
+
+          $cargoToml = Get-Content -Raw "src-tauri/Cargo.toml"
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1]
+          } else {
+            throw "Could not parse version from src-tauri/Cargo.toml"
+          }
+          if ($tagVersion -ne $cargoVersion) {
+            throw "Tag version '$tagVersion' does not match src-tauri/Cargo.toml version '$cargoVersion'."
+          }
+          Write-Host "Verified tag '$tag' (version $tagVersion) is reachable from main."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build Tauri executable (no-bundle)
+        run: npm run tauri build -- --no-bundle
+
+      - name: Stage RajaLauncher.exe, launcher-manifest.json, and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $srcExe = "src-tauri/target/release/raja-launcher.exe"
+          if (-not (Test-Path -LiteralPath $srcExe)) {
+            throw "Built executable not found at $srcExe"
+          }
+
+          $cargoToml = Get-Content -Raw "src-tauri/Cargo.toml"
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1]
+          } else {
+            throw "Could not parse version from src-tauri/Cargo.toml"
+          }
+
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            "${{ inputs.tag }}"
+          } else {
+            "v$cargoVersion"
+          }
+          if (-not $tag.StartsWith("v")) {
+            throw "Tag '$tag' must start with 'v'."
+          }
+          $version = $tag.Substring(1)
+
+          $stageDir = "release-stage"
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageDir | Out-Null
+
+          $stagedExe = Join-Path $stageDir "RajaLauncher.exe"
+          Copy-Item -LiteralPath $srcExe -Destination $stagedExe -Force
+
+          $exeItem = Get-Item -LiteralPath $stagedExe
+          $exeSize = [uint64]$exeItem.Length
+          $exeSha256 = (Get-FileHash -LiteralPath $stagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+          $manifest = [ordered]@{
+            schemaVersion = 1
+            repo          = "brkDOTstl/RajaLauncher"
+            channel       = "stable"
+            platform      = "windows-x64"
+            tag           = $tag
+            version       = $version
+            commitSha     = $env:GITHUB_SHA
+            publishedAt   = $publishedAt
+            asset         = "RajaLauncher.exe"
+            size          = $exeSize
+            sha256        = $exeSha256
+            notes         = "RajaLauncher $tag"
+          }
+
+          $manifestPath = Join-Path $stageDir "launcher-manifest.json"
+          $manifestJson = $manifest | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText($manifestPath, $manifestJson + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          $manifestSha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $stageDir "SHA256SUMS.txt"
+          $sumsContent = "$exeSha256  RajaLauncher.exe`n$manifestSha256  launcher-manifest.json`n"
+          [System.IO.File]::WriteAllText($sumsPath, $sumsContent, [System.Text.UTF8Encoding]::new($false))
+
+          Write-Host "Staged release assets:"
+          Get-ChildItem -LiteralPath $stageDir | Format-Table Name, Length
+          Get-Content -LiteralPath $manifestPath
+
+      - name: Upload staged release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rajalauncher-windows-x64
+          path: |
+            release-stage/RajaLauncher.exe
+            release-stage/launcher-manifest.json
+            release-stage/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-stage/RajaLauncher.exe
+            release-stage/launcher-manifest.json
+            release-stage/SHA256SUMS.txt
+          generate_release_notes: true

@@ -16,6 +16,7 @@ mod songdb;
 mod storage;
 mod tables;
 mod toolbox;
+mod updater;
 
 use launcher::{RunningProcessState, SharedProcessState};
 use models::{
@@ -27,12 +28,60 @@ use models::{
 };
 use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 struct AppState {
     data: Mutex<LauncherData>,
     proc_state: SharedProcessState,
+    updater_cancel: updater::SharedCancelToken,
+    updater_busy: Arc<Mutex<bool>>,
+}
+
+struct UpdaterLockGuard {
+    flag: Arc<Mutex<bool>>,
+}
+
+impl Drop for UpdaterLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.flag.lock() {
+            *busy = false;
+        }
+    }
+}
+
+fn acquire_updater_lock(
+    busy_flag: &Arc<Mutex<bool>>,
+    proc_state: &SharedProcessState,
+) -> Result<UpdaterLockGuard, String> {
+    let guard = {
+        let mut busy = busy_flag
+            .lock()
+            .map_err(|_| "Updater lock error".to_string())?;
+        if *busy {
+            return Err(
+                "Another update, rollback, or recovery operation is already in progress."
+                    .to_string(),
+            );
+        }
+        *busy = true;
+        UpdaterLockGuard {
+            flag: Arc::clone(busy_flag),
+        }
+    };
+
+    let game_running = proc_state
+        .lock()
+        .map_err(|_| "Process state lock error".to_string())?
+        .pid
+        .is_some();
+    if game_running {
+        drop(guard);
+        return Err("Cannot modify game files while game is running. Stop the game first.".to_string());
+    }
+
+    Ok(guard)
 }
 
 #[tauri::command]
@@ -311,6 +360,19 @@ fn launch_game_cmd(
     state: State<AppState>,
     req: LaunchRequest,
 ) -> Result<u32, String> {
+    let _busy_guard = {
+        let busy = state
+            .updater_busy
+            .lock()
+            .map_err(|_| "Updater lock error".to_string())?;
+        if *busy {
+            return Err(
+                "Cannot launch game while an update, rollback, or recovery is in progress."
+                    .to_string(),
+            );
+        }
+        busy
+    };
     let inst = {
         let guard = state.data.lock().map_err(|_| "State lock error")?;
         guard
@@ -833,25 +895,211 @@ fn plugin_set_mod_enabled(
     Ok(guard.clone())
 }
 
+// === Enhanced & Launcher Self-Update Commands ===
+
+#[tauri::command]
+fn get_launcher_version_cmd() -> String {
+    updater::get_launcher_version()
+}
+
+#[tauri::command]
+fn get_enhanced_install_state_cmd(
+    game_dir: String,
+) -> Result<Option<updater::InstalledEnhancedState>, String> {
+    updater::get_enhanced_install_state(Path::new(&game_dir))
+}
+
+#[tauri::command]
+async fn check_enhanced_update_cmd(
+    game_dir: Option<String>,
+    include_prerelease: bool,
+) -> Result<updater::EnhancedUpdateCheckResult, String> {
+    updater::check_enhanced_update(game_dir.as_deref().map(Path::new), include_prerelease).await
+}
+
+#[tauri::command]
+fn plan_enhanced_update_cmd(
+    game_dir: String,
+    manifest: updater::EnhancedManifest,
+) -> Result<updater::EnhancedUpdatePlan, String> {
+    updater::plan_enhanced_install_or_update(Path::new(&game_dir), &manifest)
+}
+
+#[tauri::command]
+async fn apply_enhanced_update_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_dir: String,
+    manifest: updater::EnhancedManifest,
+    asset_urls: updater::EnhancedAssetUrls,
+    allow_in_place_adopt: bool,
+    allow_modified_overwrite: bool,
+    mirror_base_url: Option<String>,
+    custom_instance_name: Option<String>,
+    target_instance_id: Option<String>,
+    bind_enhanced_core: Option<bool>,
+) -> Result<updater::EnhancedApplyResult, String> {
+    let _upd_guard = acquire_updater_lock(&state.updater_busy, &state.proc_state)?;
+    let bind_core = bind_enhanced_core.unwrap_or(false);
+    let core_jar = manifest.resolved_core_jar_path();
+    let mut launcher_data_copy = state
+        .data
+        .lock()
+        .map_err(|_| "State lock error".to_string())?
+        .clone();
+
+    let cancel_token = state.updater_cancel.clone();
+    cancel_token.store(false, Ordering::SeqCst);
+
+    let proc_state_for_check = state.proc_state.clone();
+    let app_for_events = app.clone();
+    let mut result = updater::apply_enhanced_install_or_update_with_process_check(
+        Path::new(&game_dir),
+        &manifest,
+        &asset_urls,
+        updater::ApplyEnhancedOptions {
+            allow_in_place_adopt,
+            allow_modified_overwrite,
+            mirror_base_url,
+            custom_instance_name: custom_instance_name.clone(),
+            target_instance_id: target_instance_id.clone(),
+            bind_enhanced_core: bind_core,
+        },
+        &cancel_token,
+        move || {
+            proc_state_for_check
+                .lock()
+                .map(|p| p.pid.is_some())
+                .unwrap_or(false)
+        },
+        &mut launcher_data_copy,
+        &updater::EndpointConfig::official(),
+        move |evt| {
+            let _ = app_for_events.emit("updater-progress", evt.clone());
+        },
+    )
+    .await?;
+
+    let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+    let updated_inst = updater::upsert_enhanced_instance(
+        &mut guard,
+        Path::new(&game_dir),
+        custom_instance_name,
+        &core_jar,
+        target_instance_id.as_deref(),
+        bind_core,
+    );
+    storage::save_launcher_data(&guard)?;
+    result.instance = updated_inst;
+    result.launcher_data = guard.clone();
+    Ok(result)
+}
+
+#[tauri::command]
+fn cancel_updater_cmd(state: State<AppState>) {
+    state.updater_cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn rollback_enhanced_update_cmd(
+    state: State<AppState>,
+    game_dir: String,
+) -> Result<updater::RollbackResult, String> {
+    let _upd_guard = acquire_updater_lock(&state.updater_busy, &state.proc_state)?;
+    updater::rollback_last_enhanced_update(Path::new(&game_dir))
+}
+
+#[tauri::command]
+fn recover_enhanced_transaction_cmd(
+    state: State<AppState>,
+    game_dir: String,
+) -> Result<bool, String> {
+    let _upd_guard = acquire_updater_lock(&state.updater_busy, &state.proc_state)?;
+    updater::recover_pending_transaction(Path::new(&game_dir))
+}
+
+#[tauri::command]
+async fn check_launcher_update_cmd(
+    include_prerelease: bool,
+) -> Result<updater::LauncherUpdateCheckResult, String> {
+    updater::check_launcher_update(include_prerelease).await
+}
+
+#[tauri::command]
+async fn apply_launcher_self_update_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    manifest: updater::LauncherManifest,
+    asset_url: String,
+    mirror_base_url: Option<String>,
+) -> Result<updater::LauncherSelfUpdateResult, String> {
+    let upd_guard = acquire_updater_lock(&state.updater_busy, &state.proc_state)?;
+    let cancel_token = state.updater_cancel.clone();
+    cancel_token.store(false, Ordering::SeqCst);
+
+    let res = updater::apply_launcher_self_update(
+        Some(&app),
+        &manifest,
+        &asset_url,
+        mirror_base_url,
+        &cancel_token,
+    )
+    .await?;
+
+    // Keep updater_busy locked across the 250ms exit window so no concurrent
+    // game launch or updater action can race process shutdown.
+    std::mem::forget(upd_guard);
+    let app_to_exit = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        app_to_exit.exit(0);
+    });
+
+    Ok(res)
+}
+
 pub fn try_run_cli_launch() -> Option<i32> {
     cli::try_run_cli_launch()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let pending_self_update_backup = Arc::new(Mutex::new(
+        updater::parse_self_update_cleanup_arg(std::env::args()),
+    ));
     let initial_data = storage::load_launcher_data();
     for inst in &initial_data.instances {
-        let _ = launcher::recover_stale_download_source_restore(Path::new(&inst.game_dir));
+        let gd = Path::new(&inst.game_dir);
+        let _ = launcher::recover_stale_download_source_restore(gd);
+        if gd.is_dir() {
+            let _ = updater::recover_pending_transaction(gd);
+        }
     }
     let app_state = AppState {
         data: Mutex::new(initial_data),
         proc_state: Arc::new(Mutex::new(RunningProcessState::default())),
+        updater_cancel: Arc::new(AtomicBool::new(false)),
+        updater_busy: Arc::new(Mutex::new(false)),
     };
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
+        .on_page_load(move |webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                && payload.url().scheme() != "about"
+            {
+                let backup = pending_self_update_backup
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                if let Some(backup_name) = backup {
+                    let _ = updater::cleanup_self_update_backup_after_ui_ready(&backup_name);
+                }
+            }
+        })
         .register_uri_scheme_protocol("rajaplugin", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
             plugins::handle_protocol_request(&state.data, request)
@@ -910,6 +1158,16 @@ pub fn run() {
             plugin_list_local_tables,
             plugin_http_request,
             plugin_set_mod_enabled,
+            get_launcher_version_cmd,
+            get_enhanced_install_state_cmd,
+            check_enhanced_update_cmd,
+            plan_enhanced_update_cmd,
+            apply_enhanced_update_cmd,
+            cancel_updater_cmd,
+            rollback_enhanced_update_cmd,
+            recover_enhanced_transaction_cmd,
+            check_launcher_update_cmd,
+            apply_launcher_self_update_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building RajaLauncher");
@@ -922,9 +1180,81 @@ pub fn run() {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquire_updater_lock_fails_when_updater_busy_is_true() {
+        let busy = Arc::new(Mutex::new(true));
+        let proc_state = Arc::new(Mutex::new(RunningProcessState::default()));
+
+        let err = match acquire_updater_lock(&busy, &proc_state) {
+            Ok(_) => panic!("expected lock acquisition to fail when updater_busy is true"),
+            Err(e) => e,
+        };
+        assert!(err.contains("already in progress"), "unexpected err: {}", err);
+        assert!(*busy.lock().unwrap());
+    }
+
+    #[test]
+    fn acquire_updater_lock_fails_when_game_running_and_leaves_busy_false() {
+        let busy = Arc::new(Mutex::new(false));
+        let proc_state = Arc::new(Mutex::new(RunningProcessState {
+            pid: Some(4242),
+            ..Default::default()
+        }));
+
+        let err = match acquire_updater_lock(&busy, &proc_state) {
+            Ok(_) => panic!("expected lock acquisition to fail while game is running"),
+            Err(e) => e,
+        };
+        assert!(err.contains("while game is running"), "unexpected err: {}", err);
+        assert!(!*busy.lock().unwrap());
+    }
+
+    #[test]
+    fn acquire_updater_lock_releases_on_drop_and_stays_locked_when_forgotten() {
+        let busy = Arc::new(Mutex::new(false));
+        let proc_state = Arc::new(Mutex::new(RunningProcessState::default()));
+
+        let guard = acquire_updater_lock(&busy, &proc_state).expect("lock should succeed");
+        assert!(*busy.lock().unwrap());
+        drop(guard);
+        assert!(!*busy.lock().unwrap());
+
+        let exit_guard =
+            acquire_updater_lock(&busy, &proc_state).expect("re-acquire after drop should succeed");
+        std::mem::forget(exit_guard);
+        assert!(*busy.lock().unwrap());
+        assert!(acquire_updater_lock(&busy, &proc_state).is_err());
+    }
+}
+
+#[cfg(test)]
 mod integration_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn updater_lock_blocks_concurrent_ops_and_running_game_and_releases_on_drop() {
+        let busy = Arc::new(Mutex::new(false));
+        let proc_state = Arc::new(Mutex::new(RunningProcessState::default()));
+
+        {
+            let guard = acquire_updater_lock(&busy, &proc_state).expect("first acquire succeeds");
+            assert!(*busy.lock().unwrap());
+            assert!(acquire_updater_lock(&busy, &proc_state).is_err());
+            drop(guard);
+        }
+        assert!(!*busy.lock().unwrap());
+
+        {
+            let mut ps = proc_state.lock().unwrap();
+            ps.pid = Some(12345);
+        }
+        assert!(acquire_updater_lock(&busy, &proc_state).is_err());
+        assert!(!*busy.lock().unwrap());
+    }
 
     #[test]
     fn scans_real_beatoraja_directory_if_present() {

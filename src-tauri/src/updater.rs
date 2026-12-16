@@ -1,0 +1,6758 @@
+use crate::models::{GameInstance, LauncherData};
+use crate::storage;
+use base64::Engine;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Write};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use uuid::Uuid;
+use zip::ZipArchive;
+
+pub type SharedCancelToken = Arc<AtomicBool>;
+
+pub const ENHANCED_REPO: &str = "brkDOTstl/beatoraja";
+pub const LAUNCHER_REPO: &str = "brkDOTstl/RajaLauncher";
+pub const ENHANCED_CHANNEL: &str = "enhanced";
+pub const LAUNCHER_CHANNEL: &str = "stable";
+pub const PLATFORM_WIN_X64: &str = "windows-x64";
+pub const ENHANCED_TAG_PREFIX: &str = "enhanced-v";
+pub const LAUNCHER_TAG_PREFIX: &str = "v";
+pub const ENHANCED_MANIFEST_ASSET: &str = "enhanced-manifest.json";
+pub const LAUNCHER_MANIFEST_ASSET: &str = "launcher-manifest.json";
+pub const LAUNCHER_EXE_ASSET: &str = "RajaLauncher.exe";
+pub const SELF_UPDATE_CLEANUP_ARG_PREFIX: &str = "--self-update-cleanup=";
+pub const ENHANCED_CORE_JAR_REL: &str = "lib/beatoraja-0.9.0.jar";
+
+pub const STATE_FILE: &str = ".raja-enhanced-state.json";
+pub const TX_FILE: &str = ".raja-enhanced-tx.json";
+pub const ROLLBACK_FILE: &str = ".raja-enhanced-rollback.json";
+pub const ROLLBACK_DIR: &str = ".raja-enhanced-rollback";
+pub const STAGING_DIR: &str = ".raja-enhanced-staging";
+pub const BACKUP_DIR: &str = ".raja-enhanced-backup";
+const INTERNAL_META_PREFIX: &str = ".raja-enhanced-";
+
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_COMPONENT_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_LAUNCHER_EXE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+/// Hardcoded client-enforced protected paths that remote manifests or stale local state
+/// can never overwrite or delete via `managedFiles`.
+pub const CLIENT_PROTECTED_PATHS: &[&str] = &[
+    "config_sys.json",
+    "config_sys.json.bak",
+    "config.json",
+    "launcher_data.json",
+    "player",
+    "songdata.db",
+    "songinfo.db",
+    "skin",
+    "mod",
+    "bgm",
+    "sound",
+    "table",
+    "folder",
+    "ir",
+    "runtime/everything",
+    ".raja-enhanced-state.json",
+    ".raja-enhanced-tx.json",
+];
+
+/// Hardcoded client-enforced paths that must always be preserved across runtime/core updates.
+pub const CLIENT_PRESERVE_PATHS: &[&str] = &[
+    "runtime/everything",
+    "runtime/LICENSE",
+    "runtime/readme.txt",
+];
+
+/// Hardcoded prefixes where `seedFiles` are permitted (created only when absent).
+pub const ALLOWED_SEED_PREFIXES: &[&str] = &[
+    "skin/default/",
+    "defaultsound/",
+    "bgm/",
+    "folder/",
+    "font/",
+    "manual/",
+];
+
+pub const ALLOWED_SEED_EXACT: &[&str] = &["LICENSE", "README.md"];
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+// === Frozen v1 Manifest & Local State Schemas ===
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestFileEntry {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancedComponentManifest {
+    pub version: String,
+    pub asset: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub file_list_sha256: Option<String>,
+    #[serde(default)]
+    pub core_jar_path: Option<String>,
+    pub managed_files: Vec<ManifestFileEntry>,
+    #[serde(default)]
+    pub seed_files: Vec<ManifestFileEntry>,
+    #[serde(default)]
+    pub preserve_paths: Vec<String>,
+    #[serde(default)]
+    pub ensure_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancedComponents {
+    pub core: EnhancedComponentManifest,
+    pub deps: EnhancedComponentManifest,
+    pub runtime: EnhancedComponentManifest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancedManifest {
+    pub schema_version: u32,
+    pub channel: String,
+    pub repo: String,
+    pub platform: String,
+    pub tag: String,
+    pub build_id: u64,
+    pub game_version: String,
+    pub commit_sha: String,
+    pub published_at: String,
+    pub min_launcher_version: String,
+    pub components: EnhancedComponents,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub ensure_dirs: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+impl EnhancedManifest {
+    pub fn resolved_core_jar_path(&self) -> String {
+        if let Some(raw) = &self.components.core.core_jar_path {
+            if let Ok(clean) = validate_rel_path(raw) {
+                if clean.starts_with("lib/beatoraja")
+                    && clean.ends_with(".jar")
+                    && !clean["lib/".len()..].contains('/')
+                {
+                    if let Some(matched) = self
+                        .components
+                        .core
+                        .managed_files
+                        .iter()
+                        .find(|e| e.path.eq_ignore_ascii_case(&clean))
+                    {
+                        return matched.path.clone();
+                    }
+                }
+            }
+        }
+        ENHANCED_CORE_JAR_REL.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherManifest {
+    pub schema_version: u32,
+    pub repo: String,
+    pub channel: String,
+    pub platform: String,
+    pub tag: String,
+    pub version: String,
+    pub commit_sha: String,
+    pub published_at: String,
+    pub asset: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledComponentState {
+    pub version: String,
+    pub sha256: String,
+    pub managed_files: Vec<ManifestFileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledEnhancedComponents {
+    pub core: InstalledComponentState,
+    pub deps: InstalledComponentState,
+    pub runtime: InstalledComponentState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledEnhancedState {
+    pub schema_version: u32,
+    pub build_id: u64,
+    pub game_version: String,
+    pub tag: String,
+    pub commit_sha: String,
+    pub installed_at: String,
+    pub components: InstalledEnhancedComponents,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackBackedUpFile {
+    pub rel_path: String,
+    pub backup_rel_path: String,
+    #[serde(default)]
+    pub backup_sha256: String,
+    #[serde(default)]
+    pub backup_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTransactionJournal {
+    pub schema_version: u32,
+    pub tx_id: String,
+    pub started_at: String,
+    pub phase: String,
+    pub staging_dir: String,
+    pub backup_dir: String,
+    pub previous_state: Option<InstalledEnhancedState>,
+    pub backed_up_files: Vec<RollbackBackedUpFile>,
+    pub created_managed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackSnapshot {
+    pub schema_version: u32,
+    pub tx_id: String,
+    pub committed_at: String,
+    pub target_build_id: u64,
+    pub target_tag: String,
+    pub previous_state: Option<InstalledEnhancedState>,
+    pub restored_files: Vec<RollbackBackedUpFile>,
+    pub added_files: Vec<String>,
+}
+
+// === Tauri Command & Event DTOs ===
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterProgressEvent {
+    pub scope: String,
+    pub stage: String,
+    pub message: String,
+    pub current_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancedAssetUrls {
+    pub core: String,
+    pub deps: String,
+    pub runtime: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancedUpdateCheckResult {
+    pub update_available: bool,
+    pub launcher_too_old: bool,
+    pub downgrade_blocked: bool,
+    pub current_launcher_version: String,
+    pub installed_state: Option<InstalledEnhancedState>,
+    pub manifest: EnhancedManifest,
+    pub asset_urls: EnhancedAssetUrls,
+    pub release_notes: Option<String>,
+    pub release_html_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallConflict {
+    pub path: String,
+    pub local_sha256: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub target_sha256: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancedUpdatePlan {
+    pub mode: String,
+    pub target_build_id: u64,
+    pub target_tag: String,
+    pub installed_build_id: Option<u64>,
+    pub installed_tag: Option<String>,
+    pub launcher_too_old: bool,
+    pub downgrade_blocked: bool,
+    pub current_launcher_version: String,
+    pub min_launcher_version: String,
+    pub components_to_download: Vec<String>,
+    pub total_download_bytes: u64,
+    pub conflicts: Vec<InstallConflict>,
+    pub files_to_replace: Vec<String>,
+    pub files_to_create: Vec<String>,
+    pub files_to_delete: Vec<String>,
+    pub seed_files_to_create: Vec<String>,
+    pub seed_files_preserved: Vec<String>,
+    pub preserved_legacy_cores: Vec<String>,
+    pub ensure_dirs: Vec<String>,
+    pub pending_recovery: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnhancedApplyResult {
+    pub mode: String,
+    pub applied_build_id: u64,
+    pub applied_tag: String,
+    pub installed_state: InstalledEnhancedState,
+    pub instance: GameInstance,
+    pub launcher_data: LauncherData,
+    pub components_downloaded: Vec<String>,
+    pub files_written: usize,
+    pub files_deleted: usize,
+    pub seed_files_created: usize,
+    pub seed_files_preserved: usize,
+    pub rollback_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackResult {
+    pub restored_files: usize,
+    pub removed_files: usize,
+    pub restored_build_id: Option<u64>,
+    pub restored_tag: Option<String>,
+    pub removed_state: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherUpdateCheckResult {
+    pub update_available: bool,
+    pub current_version: String,
+    pub manifest: LauncherManifest,
+    pub asset_url: String,
+    pub release_html_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherSelfUpdateResult {
+    pub version: String,
+    pub tag: String,
+    pub staged_new_path: String,
+    pub backup_path: String,
+    pub relaunch_spawned: bool,
+}
+
+// === GitHub API Structures & Endpoint Configuration ===
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointConfig {
+    pub api_base_url: String,
+    #[cfg(test)]
+    pub allow_insecure_http_for_tests: bool,
+}
+
+impl EndpointConfig {
+    pub fn official() -> Self {
+        Self {
+            api_base_url: "https://api.github.com".to_string(),
+            #[cfg(test)]
+            allow_insecure_http_for_tests: false,
+        }
+    }
+
+    fn allows_test_http(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_insecure_http_for_tests
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+pub fn get_launcher_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+// === Path, Hash, Semver, and Security Invariant Validation ===
+
+pub fn is_valid_lowercase_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_valid_commit_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn validate_rel_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("Relative path cannot be empty".to_string());
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(format!("Path cannot start or end with '/': {}", raw));
+    }
+    if raw.contains('\\') {
+        return Err(format!("Path cannot contain backslash '\\': {}", raw));
+    }
+    if raw.contains(':') {
+        return Err(format!("Path cannot contain ':' (drive/ADS): {}", raw));
+    }
+    if raw.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+        return Err(format!("Path contains illegal characters: {}", raw));
+    }
+
+    let mut normalized_segments = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("Path contains invalid segment '{}': {}", seg, raw));
+        }
+        if seg.ends_with(' ') || seg.ends_with('.') {
+            return Err(format!(
+                "Path segment cannot end with space or dot: {}",
+                raw
+            ));
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
+            return Err(format!("Path uses Windows reserved device name '{}': {}", seg, raw));
+        }
+        normalized_segments.push(seg);
+    }
+
+    Ok(normalized_segments.join("/"))
+}
+
+fn path_matches_prefix_ci(rel_path: &str, prefix_or_exact: &str) -> bool {
+    let rel_lower = rel_path.to_ascii_lowercase();
+    let target_lower = prefix_or_exact.trim_end_matches('/').to_ascii_lowercase();
+    rel_lower == target_lower || rel_lower.starts_with(&format!("{}/", target_lower))
+}
+
+fn path_is_internal_updater_meta(rel_path: &str) -> bool {
+    rel_path
+        .split('/')
+        .next()
+        .map(|first| first.to_ascii_lowercase().starts_with(INTERNAL_META_PREFIX))
+        .unwrap_or(false)
+}
+
+pub fn is_client_protected_or_preserved_path(rel_path: &str) -> bool {
+    if path_is_internal_updater_meta(rel_path) {
+        return true;
+    }
+    CLIENT_PROTECTED_PATHS
+        .iter()
+        .chain(CLIENT_PRESERVE_PATHS.iter())
+        .any(|p| path_matches_prefix_ci(rel_path, p))
+}
+
+pub fn is_allowed_seed_path(rel_path: &str) -> bool {
+    if path_is_internal_updater_meta(rel_path) {
+        return false;
+    }
+    let rel_lower = rel_path.to_ascii_lowercase();
+    if ALLOWED_SEED_EXACT
+        .iter()
+        .any(|exact| rel_lower == exact.to_ascii_lowercase())
+    {
+        return true;
+    }
+    ALLOWED_SEED_PREFIXES
+        .iter()
+        .any(|prefix| rel_lower.starts_with(&prefix.to_ascii_lowercase()))
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures neither `root` nor any existing ancestor/target along `rel_path` inside `root`
+/// is a symlink or Windows reparse point/junction.
+pub fn ensure_no_symlink_or_reparse(root: &Path, rel_path: &str) -> Result<(), String> {
+    if let Ok(root_meta) = fs::symlink_metadata(root) {
+        if is_symlink_or_reparse(&root_meta) {
+            return Err(format!(
+                "Game directory itself is a symlink or reparse point: {}",
+                root.display()
+            ));
+        }
+    }
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    let mut cur = root.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Refusing symlink/reparse point at '{}'",
+                        cur.display()
+                    ));
+                }
+                let is_last = idx + 1 == segments.len();
+                if !is_last && !meta.is_dir() {
+                    return Err(format!(
+                        "Expected directory at ancestor '{}', found file",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect path '{}': {}",
+                    cur.display(),
+                    e
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_dir_safe_for_create(root: &Path, rel_dir: &str) -> Result<PathBuf, String> {
+    let clean = validate_rel_path(rel_dir)?;
+    if path_is_internal_updater_meta(&clean) {
+        return Err(format!("Reserved updater metadata path: {}", clean));
+    }
+    ensure_no_symlink_or_reparse(root, &clean)?;
+    let full = root.join(clean.replace('/', "\\"));
+    if let Ok(meta) = fs::symlink_metadata(&full) {
+        if !meta.is_dir() {
+            return Err(format!(
+                "Cannot create directory '{}': existing non-directory present",
+                clean
+            ));
+        }
+    } else {
+        fs::create_dir_all(&full)
+            .map_err(|e| format!("Failed to create directory '{}': {}", full.display(), e))?;
+    }
+    Ok(full)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<String>,
+}
+
+fn parse_semver(raw: &str) -> Result<ParsedSemver, String> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix(ENHANCED_TAG_PREFIX)
+        .or_else(|| raw.trim().strip_prefix('v'))
+        .unwrap_or_else(|| raw.trim());
+    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, prerelease) = match no_build.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, Some(pre.to_string())),
+        Some((c, _)) => (c, None),
+        None => (no_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| format!("Invalid semver major: {}", raw))?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| format!("Invalid semver minor: {}", raw))?;
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| format!("Invalid semver patch: {}", raw))?;
+    if parts.next().is_some() {
+        return Err(format!("Invalid semver extra segments: {}", raw));
+    }
+    Ok(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(pa), Some(pb)) => {
+                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => pa.cmp(pb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+pub fn compare_semver(a: &str, b: &str) -> Result<Ordering, String> {
+    let pa = parse_semver(a)?;
+    let pb = parse_semver(b)?;
+    let ord = (pa.major, pa.minor, pa.patch).cmp(&(pb.major, pb.minor, pb.patch));
+    if ord != Ordering::Equal {
+        return Ok(ord);
+    }
+    Ok(match (&pa.prerelease, &pb.prerelease) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(sa), Some(sb)) => compare_prerelease(sa, sb),
+    })
+}
+
+pub fn compute_component_file_list_sha256(comp: &EnhancedComponentManifest) -> String {
+    let mut items: Vec<(u8, &ManifestFileEntry)> =
+        Vec::with_capacity(comp.managed_files.len() + comp.seed_files.len());
+    for entry in &comp.managed_files {
+        items.push((b'M', entry));
+    }
+    for entry in &comp.seed_files {
+        items.push((b'S', entry));
+    }
+    items.sort_by(|(tag_a, a), (tag_b, b)| {
+        a.path
+            .as_bytes()
+            .cmp(b.path.as_bytes())
+            .then_with(|| tag_a.cmp(tag_b))
+    });
+
+    let mut payload = String::new();
+    for (tag, entry) in items {
+        let tag_ch = tag as char;
+        payload.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            tag_ch, entry.path, entry.size, entry.sha256
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(payload.as_bytes());
+    hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn is_valid_core_managed_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower == "beatoraja-portable.bat"
+        || lower == "portable.flag"
+        || (lower.starts_with("lib/beatoraja")
+            && lower.ends_with(".jar")
+            && !lower["lib/".len()..].contains('/'))
+}
+
+fn is_valid_deps_managed_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let is_third_party_lib_jar = lower.starts_with("lib/")
+        && lower.ends_with(".jar")
+        && !lower["lib/".len()..].contains('/')
+        && !lower.starts_with("lib/beatoraja");
+    let is_native = lower.starts_with("natives/") && lower.len() > "natives/".len();
+    is_third_party_lib_jar || is_native || lower == "bin/beatoraja" || lower == "bin/beatoraja.bat"
+}
+
+fn is_valid_runtime_managed_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.starts_with("runtime/") && lower.len() > "runtime/".len()
+}
+
+fn validate_component_manifest(
+    comp_name: &str,
+    comp: &EnhancedComponentManifest,
+    seen_paths: &mut HashSet<String>,
+) -> Result<(), String> {
+    if comp.version.trim().is_empty() {
+        return Err(format!("Component '{}' version is empty", comp_name));
+    }
+    if comp_name != "core" && comp.core_jar_path.is_some() {
+        return Err(format!(
+            "Component '{}' cannot declare coreJarPath",
+            comp_name
+        ));
+    }
+    if comp.asset.trim().is_empty() || comp.asset.contains('/') || comp.asset.contains('\\') {
+        return Err(format!(
+            "Component '{}' has invalid asset name '{}'",
+            comp_name, comp.asset
+        ));
+    }
+    if !is_valid_lowercase_sha256(&comp.sha256) {
+        return Err(format!(
+            "Component '{}' sha256 must be 64 lowercase hex chars",
+            comp_name
+        ));
+    }
+    if let Some(fl) = &comp.file_list_sha256 {
+        if !is_valid_lowercase_sha256(fl) {
+            return Err(format!(
+                "Component '{}' fileListSha256 must be 64 lowercase hex chars",
+                comp_name
+            ));
+        }
+    }
+
+    if (comp_name == "core" || comp_name == "runtime") && !comp.seed_files.is_empty() {
+        return Err(format!(
+            "Component '{}' must not declare seedFiles",
+            comp_name
+        ));
+    }
+
+    for entry in &comp.managed_files {
+        let rel = validate_rel_path(&entry.path)?;
+        if !is_valid_lowercase_sha256(&entry.sha256) {
+            return Err(format!(
+                "Invalid sha256 for managed file '{}' in '{}'",
+                rel, comp_name
+            ));
+        }
+        if is_client_protected_or_preserved_path(&rel) {
+            return Err(format!(
+                "Manifest security violation: managed file '{}' intersects protected/preserved path",
+                rel
+            ));
+        }
+        let owner_ok = match comp_name {
+            "core" => is_valid_core_managed_path(&rel),
+            "deps" => is_valid_deps_managed_path(&rel),
+            "runtime" => is_valid_runtime_managed_path(&rel),
+            _ => false,
+        };
+        if !owner_ok {
+            return Err(format!(
+                "Manifest ownership violation: managed file '{}' is not allowed in component '{}'",
+                rel, comp_name
+            ));
+        }
+        let key = rel.to_ascii_lowercase();
+        if !seen_paths.insert(key) {
+            return Err(format!(
+                "Duplicate or case-colliding path across manifest components: '{}'",
+                rel
+            ));
+        }
+    }
+
+    for seed in &comp.seed_files {
+        let rel = validate_rel_path(&seed.path)?;
+        if !is_valid_lowercase_sha256(&seed.sha256) {
+            return Err(format!(
+                "Invalid sha256 for seed file '{}' in '{}'",
+                rel, comp_name
+            ));
+        }
+        if !is_allowed_seed_path(&rel) {
+            return Err(format!(
+                "Manifest security violation: seed file '{}' is outside allowed seed prefixes",
+                rel
+            ));
+        }
+        if CLIENT_PRESERVE_PATHS
+            .iter()
+            .any(|p| path_matches_prefix_ci(&rel, p))
+        {
+            return Err(format!(
+                "Manifest security violation: seed file '{}' intersects preserve path",
+                rel
+            ));
+        }
+        let key = rel.to_ascii_lowercase();
+        if !seen_paths.insert(key) {
+            return Err(format!(
+                "Duplicate or case-colliding path across manifest components: '{}'",
+                rel
+            ));
+        }
+    }
+
+    if comp_name == "core" {
+        if let Some(raw_core_jar) = &comp.core_jar_path {
+            let clean_jar = validate_rel_path(raw_core_jar)?;
+            if !clean_jar.starts_with("lib/beatoraja")
+                || !clean_jar.ends_with(".jar")
+                || clean_jar["lib/".len()..].contains('/')
+            {
+                return Err(format!(
+                    "Invalid coreJarPath '{}': must start with 'lib/beatoraja' and end with '.jar'",
+                    clean_jar
+                ));
+            }
+            if !comp
+                .managed_files
+                .iter()
+                .any(|e| e.path.eq_ignore_ascii_case(&clean_jar))
+            {
+                return Err(format!(
+                    "coreJarPath '{}' does not exist in core.managedFiles",
+                    clean_jar
+                ));
+            }
+        }
+    }
+
+    let computed_sha256 = compute_component_file_list_sha256(comp);
+    if let Some(fl) = &comp.file_list_sha256 {
+        if fl != &computed_sha256 {
+            return Err(format!(
+                "Component '{}' fileListSha256 mismatch: expected {}, computed {}",
+                comp_name, fl, computed_sha256
+            ));
+        }
+    }
+    if comp.version != computed_sha256[..12] {
+        return Err(format!(
+            "Component '{}' version '{}' does not match canonical fileListSha256 prefix '{}'",
+            comp_name,
+            comp.version,
+            &computed_sha256[..12]
+        ));
+    }
+
+    for dir in &comp.ensure_dirs {
+        let clean = validate_rel_path(dir)?;
+        if path_is_internal_updater_meta(&clean) {
+            return Err(format!("Invalid ensureDirs entry '{}'", clean));
+        }
+    }
+    for p in &comp.preserve_paths {
+        let _ = validate_rel_path(p)?;
+    }
+
+    Ok(())
+}
+
+pub fn validate_enhanced_manifest(m: &EnhancedManifest) -> Result<(), String> {
+    if m.schema_version != 1 {
+        return Err(format!(
+            "Unsupported EnhancedManifest schemaVersion: {}",
+            m.schema_version
+        ));
+    }
+    if m.channel != ENHANCED_CHANNEL {
+        return Err(format!("Unexpected EnhancedManifest channel: {}", m.channel));
+    }
+    if m.repo != ENHANCED_REPO {
+        return Err(format!("Unexpected EnhancedManifest repo: {}", m.repo));
+    }
+    if m.platform != PLATFORM_WIN_X64 {
+        return Err(format!("Unexpected EnhancedManifest platform: {}", m.platform));
+    }
+    if !m.tag.starts_with(ENHANCED_TAG_PREFIX) {
+        return Err(format!("Invalid EnhancedManifest tag: {}", m.tag));
+    }
+    if !is_valid_commit_sha(&m.commit_sha) {
+        return Err(format!("Invalid commitSha: {}", m.commit_sha));
+    }
+    parse_semver(&m.min_launcher_version)?;
+
+    for dir in &m.ensure_dirs {
+        let clean = validate_rel_path(dir)?;
+        if path_is_internal_updater_meta(&clean) {
+            return Err(format!("Invalid ensureDirs entry '{}'", clean));
+        }
+    }
+    for p in &m.protected_paths {
+        let _ = validate_rel_path(p)?;
+    }
+
+    let mut seen_paths = HashSet::new();
+    validate_component_manifest("core", &m.components.core, &mut seen_paths)?;
+    validate_component_manifest("deps", &m.components.deps, &mut seen_paths)?;
+    validate_component_manifest("runtime", &m.components.runtime, &mut seen_paths)?;
+
+    Ok(())
+}
+
+pub fn validate_launcher_manifest(m: &LauncherManifest) -> Result<(), String> {
+    if m.schema_version != 1 {
+        return Err(format!(
+            "Unsupported LauncherManifest schemaVersion: {}",
+            m.schema_version
+        ));
+    }
+    if m.repo != LAUNCHER_REPO {
+        return Err(format!("Unexpected LauncherManifest repo: {}", m.repo));
+    }
+    if m.channel != LAUNCHER_CHANNEL {
+        return Err(format!("Unexpected LauncherManifest channel: {}", m.channel));
+    }
+    if m.platform != PLATFORM_WIN_X64 {
+        return Err(format!("Unexpected LauncherManifest platform: {}", m.platform));
+    }
+    if !m.tag.starts_with(LAUNCHER_TAG_PREFIX) {
+        return Err(format!("Invalid LauncherManifest tag: {}", m.tag));
+    }
+    if !is_valid_commit_sha(&m.commit_sha) {
+        return Err(format!("Invalid commitSha: {}", m.commit_sha));
+    }
+    if m.asset != LAUNCHER_EXE_ASSET {
+        return Err(format!("Unexpected LauncherManifest asset: {}", m.asset));
+    }
+    if m.size == 0 || m.size > MAX_LAUNCHER_EXE_BYTES {
+        return Err(format!("Invalid LauncherManifest asset size: {}", m.size));
+    }
+    if !is_valid_lowercase_sha256(&m.sha256) {
+        return Err("Invalid LauncherManifest sha256".to_string());
+    }
+    parse_semver(&m.version)?;
+    Ok(())
+}
+
+// === HTTPS Allowlist & Mirror Validation ===
+
+fn is_official_github_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    ) {
+        return true;
+    }
+    if let Some(prefix) = lower.strip_suffix(".githubusercontent.com") {
+        return !prefix.is_empty()
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    }
+    false
+}
+
+pub fn validate_official_url(raw_url: &str, allow_test_http: bool) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw_url)
+        .map_err(|e| format!("Invalid URL '{}': {}", raw_url, e))?;
+    if allow_test_http {
+        if parsed.scheme() == "http" {
+            if let Some(host) = parsed.host_str() {
+                if host == "127.0.0.1" || host == "localhost" {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "Blocked non-HTTPS URL '{}': only https is allowed",
+            raw_url
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("URL missing host: {}", raw_url))?;
+    if !is_official_github_host(host) {
+        return Err(format!(
+            "Blocked host '{}' in URL '{}': outside official GitHub allowlist",
+            host, raw_url
+        ));
+    }
+    Ok(parsed)
+}
+
+fn validate_mirror_base_url(raw: &str, allow_test_http: bool) -> Result<reqwest::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Mirror URL cannot be empty".to_string());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid mirror URL '{}': {}", trimmed, e))?;
+    if allow_test_http && parsed.scheme() == "http" {
+        if matches!(parsed.host_str(), Some("127.0.0.1") | Some("localhost")) {
+            return Ok(parsed);
+        }
+    }
+    if parsed.scheme() != "https" {
+        return Err("Mirror base URL must use https://".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Mirror base URL missing host".to_string());
+    }
+    Ok(parsed)
+}
+
+fn rewrite_asset_url_with_mirror(
+    official_asset_url: &str,
+    mirror_base_url: Option<&str>,
+    allow_test_http: bool,
+) -> Result<(String, Option<String>), String> {
+    let official = validate_official_url(official_asset_url, allow_test_http)?;
+    let Some(mirror_raw) = mirror_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((official.to_string(), None));
+    };
+    let mirror = validate_mirror_base_url(mirror_raw, allow_test_http)?;
+    let mirror_host = mirror
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| "Mirror base URL missing host".to_string())?;
+
+    let rewritten = if mirror_raw.contains("{url}") {
+        mirror_raw.replace("{url}", official.as_str())
+    } else {
+        let base = mirror_raw.trim_end_matches('/');
+        let path_and_query = match official.query() {
+            Some(q) => format!("{}?{}", official.path(), q),
+            None => official.path().to_string(),
+        };
+        format!("{}{}", base, path_and_query)
+    };
+    let _ = reqwest::Url::parse(&rewritten)
+        .map_err(|e| format!("Rewritten mirror URL invalid '{}': {}", rewritten, e))?;
+    Ok((rewritten, Some(mirror_host)))
+}
+
+fn build_http_client(
+    timeout_secs: u64,
+    extra_allowed_host: Option<String>,
+    allow_test_http: bool,
+) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many HTTP redirects");
+        }
+        let url = attempt.url();
+        let scheme = url.scheme();
+        let host = url.host_str().unwrap_or("");
+        let is_test_local = allow_test_http
+            && scheme == "http"
+            && (host == "127.0.0.1" || host == "localhost");
+        let allowed_scheme = scheme == "https" || is_test_local;
+        let allowed_host = is_official_github_host(host)
+            || extra_allowed_host
+                .as_deref()
+                .map(|m| m.eq_ignore_ascii_case(host))
+                .unwrap_or(false)
+            || is_test_local;
+
+        if !allowed_scheme || !allowed_host {
+            let msg = format!("Blocked redirect to disallowed URL: {}", url);
+            return attempt.error(msg);
+        }
+        attempt.follow()
+    });
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(policy)
+        .user_agent(format!("RajaLauncher/{}", get_launcher_version()));
+
+    if allow_test_http {
+        builder = builder.no_proxy();
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {}", e))
+}
+
+async fn fetch_json_official<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    allow_test_http: bool,
+) -> Result<T, String> {
+    let parsed = validate_official_url(url, allow_test_http)?;
+    let resp = client
+        .get(parsed)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| format!("HTTP request failed for {}: {}", url, e))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {} from {}", status, url));
+    }
+
+    let mut resp = resp;
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading response from {}: {}", url, e))?
+    {
+        if buf.len() + chunk.len() > MAX_MANIFEST_BYTES {
+            return Err(format!("Response from {} exceeded max manifest size", url));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice::<T>(&buf)
+        .map_err(|e| format!("Failed parsing JSON from {}: {}", url, e))
+}
+
+// === Local File Hashing, Atomic Writes, and Lock Probes ===
+
+pub fn sha256_file_hex(path: &Path) -> Result<(String, u64), String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Failed to open {} for hashing: {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading {}: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let hex: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    Ok((hex, total))
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent dir {}: {}", parent.display(), e))?;
+    }
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("Failed to serialize {}: {}", path.display(), e))?;
+    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+    fs::write(&tmp, json)
+        .map_err(|e| format!("Failed to write temp file {}: {}", tmp.display(), e))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to commit {}: {}", path.display(), e)
+    })
+}
+
+fn probe_file_writable_unlocked(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed inspecting {}: {}", path.display(), e)),
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!("Refusing symlink/reparse point: {}", path.display()));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "Expected file at '{}', found directory",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(windows)]
+    opts.share_mode(0);
+
+    opts.open(path)
+        .map(|_| ())
+        .map_err(|e| format!("File '{}' is locked or unwritable: {}", path.display(), e))
+}
+
+fn emit_progress<F>(cb: &F, scope: &str, stage: &str, message: impl Into<String>, current: u64, total: u64)
+where
+    F: Fn(&UpdaterProgressEvent),
+{
+    let percent = if total > 0 {
+        ((current as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    cb(&UpdaterProgressEvent {
+        scope: scope.to_string(),
+        stage: stage.to_string(),
+        message: message.into(),
+        current_bytes: current,
+        total_bytes: total,
+        percent,
+    });
+}
+
+fn app_progress_emitter(app: Option<&AppHandle>) -> impl Fn(&UpdaterProgressEvent) + '_ {
+    move |evt: &UpdaterProgressEvent| {
+        if let Some(handle) = app {
+            let _ = handle.emit("updater-progress", evt.clone());
+        }
+    }
+}
+
+// === State, Transaction Recovery, and Rollback ===
+
+pub fn read_installed_enhanced_state(
+    game_dir: &Path,
+) -> Result<Option<InstalledEnhancedState>, String> {
+    let state_path = game_dir.join(STATE_FILE);
+    match fs::symlink_metadata(&state_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect {}: {}",
+                state_path.display(),
+                e
+            ))
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(format!(
+                    "Invalid state file at {}",
+                    state_path.display()
+                ));
+            }
+        }
+    }
+    let raw = fs::read_to_string(&state_path)
+        .map_err(|e| format!("Failed reading {}: {}", state_path.display(), e))?;
+    let state: InstalledEnhancedState = serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt {}: {}", state_path.display(), e))?;
+    if state.schema_version != 1 {
+        return Err(format!(
+            "Unsupported installed state schemaVersion {}",
+            state.schema_version
+        ));
+    }
+    Ok(Some(state))
+}
+
+pub fn get_enhanced_install_state(
+    game_dir: &Path,
+) -> Result<Option<InstalledEnhancedState>, String> {
+    read_installed_enhanced_state(game_dir)
+}
+
+fn restore_file_from_backup(backup_file: &Path, dest: &Path) -> Result<(), String> {
+    if !backup_file.is_file() {
+        return Err(format!(
+            "Missing backup file for restore: {}",
+            backup_file.display()
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating parent {}: {}", parent.display(), e))?;
+    }
+    let tmp = dest.with_extension(format!("restore_tmp.{}", Uuid::new_v4()));
+    fs::copy(backup_file, &tmp).map_err(|e| {
+        format!(
+            "Failed copying backup {} -> {}: {}",
+            backup_file.display(),
+            tmp.display(),
+            e
+        )
+    })?;
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "Failed restoring backup {} -> {}: {}",
+            backup_file.display(),
+            dest.display(),
+            e
+        )
+    })
+}
+
+fn safe_remove_managed_file(game_dir: &Path, rel_path: &str) -> Result<bool, String> {
+    let clean = validate_rel_path(rel_path)?;
+    if is_client_protected_or_preserved_path(&clean) || is_allowed_seed_path(&clean) {
+        return Ok(false);
+    }
+    ensure_no_symlink_or_reparse(game_dir, &clean)?;
+    let full = game_dir.join(clean.replace('/', "\\"));
+    match fs::symlink_metadata(&full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Failed inspecting {}: {}", full.display(), e)),
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(format!("Refusing to delete non-file {}", full.display()));
+            }
+            fs::remove_file(&full)
+                .map_err(|e| format!("Failed deleting {}: {}", full.display(), e))?;
+            Ok(true)
+        }
+    }
+}
+
+pub fn is_valid_tx_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Recovers any incomplete `.raja-enhanced-tx.json` left by an interrupted install/update.
+/// Returns `Ok(true)` if a pending transaction was found and recovered.
+pub fn recover_pending_transaction(game_dir: &Path) -> Result<bool, String> {
+    let tx_path = game_dir.join(TX_FILE);
+    match fs::symlink_metadata(&tx_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Failed checking {}: {}", tx_path.display(), e)),
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(format!("Invalid transaction journal {}", tx_path.display()));
+            }
+        }
+    }
+
+    let raw = fs::read_to_string(&tx_path)
+        .map_err(|e| format!("Failed reading {}: {}", tx_path.display(), e))?;
+    let tx: UpdateTransactionJournal = serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt transaction journal {}: {}", tx_path.display(), e))?;
+
+    if tx.schema_version != 1 {
+        return Err(format!(
+            "Unsupported transaction journal schemaVersion: {}",
+            tx.schema_version
+        ));
+    }
+    if !is_valid_tx_id(&tx.tx_id) {
+        return Err(format!("Invalid transaction tx_id: '{}'", tx.tx_id));
+    }
+    let expected_staging = format!("{}/{}", STAGING_DIR, tx.tx_id);
+    let expected_backup = format!("{}/{}", BACKUP_DIR, tx.tx_id);
+    if tx.staging_dir != expected_staging {
+        return Err(format!(
+            "Tampered transaction staging_dir '{}' (expected '{}')",
+            tx.staging_dir, expected_staging
+        ));
+    }
+    if tx.backup_dir != expected_backup {
+        return Err(format!(
+            "Tampered transaction backup_dir '{}' (expected '{}')",
+            tx.backup_dir, expected_backup
+        ));
+    }
+
+    let staging_rel = validate_rel_path(&tx.staging_dir)?;
+    let backup_rel = validate_rel_path(&tx.backup_dir)?;
+    ensure_no_symlink_or_reparse(game_dir, &staging_rel)?;
+    ensure_no_symlink_or_reparse(game_dir, &backup_rel)?;
+    let staging_path = game_dir.join(staging_rel.replace('/', "\\"));
+    let backup_path = game_dir.join(backup_rel.replace('/', "\\"));
+
+    match tx.phase.as_str() {
+        "applying" => {
+            for created in &tx.created_managed_files {
+                let _ = safe_remove_managed_file(game_dir, created)?;
+            }
+            for backed in &tx.backed_up_files {
+                let clean_rel = validate_rel_path(&backed.rel_path)?;
+                if is_client_protected_or_preserved_path(&clean_rel)
+                    || is_allowed_seed_path(&clean_rel)
+                {
+                    continue;
+                }
+                ensure_no_symlink_or_reparse(game_dir, &clean_rel)?;
+                let b_rel = validate_rel_path(&backed.backup_rel_path)?;
+                let src = backup_path.join(b_rel.replace('/', "\\"));
+                let dst = game_dir.join(clean_rel.replace('/', "\\"));
+                restore_file_from_backup(&src, &dst)?;
+            }
+
+            let state_path = game_dir.join(STATE_FILE);
+            match &tx.previous_state {
+                Some(prev) => write_json_atomic(&state_path, prev)?,
+                None => {
+                    if state_path.exists() {
+                        let _ = fs::remove_file(&state_path);
+                    }
+                }
+            }
+        }
+        "committed" | "staging" => {
+            // "committed": new files and state are already persisted; only clean up leftover dirs & tx.
+            // "staging": no target files or state were mutated yet; only clean up leftover dirs & tx.
+        }
+        other => {
+            return Err(format!(
+                "Unsupported transaction journal phase '{}' in {}",
+                other,
+                tx_path.display()
+            ));
+        }
+    }
+
+    if staging_path.exists() {
+        let _ = fs::remove_dir_all(&staging_path);
+    }
+    if backup_path.exists() {
+        let _ = fs::remove_dir_all(&backup_path);
+    }
+    let _ = fs::remove_file(&tx_path);
+    cleanup_empty_updater_dirs(game_dir);
+    Ok(true)
+}
+
+fn cleanup_empty_updater_dirs(game_dir: &Path) {
+    for dir_name in [STAGING_DIR, BACKUP_DIR] {
+        let p = game_dir.join(dir_name);
+        if p.is_dir() {
+            if let Ok(mut entries) = fs::read_dir(&p) {
+                if entries.next().is_none() {
+                    let _ = fs::remove_dir(&p);
+                }
+            }
+        }
+    }
+}
+
+fn copy_and_hash_backup_file(
+    src: &Path,
+    backup_files_dir: &Path,
+    rel_path: &str,
+) -> Result<RollbackBackedUpFile, String> {
+    let backup_dest = backup_files_dir.join(rel_path.replace('/', "\\"));
+    if let Some(parent) = backup_dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating backup parent: {}", e))?;
+    }
+    fs::copy(src, &backup_dest)
+        .map_err(|e| format!("Failed backing up {}: {}", rel_path, e))?;
+    let (backup_sha256, backup_size) = sha256_file_hex(&backup_dest)
+        .map_err(|e| format!("Failed hashing backup {}: {}", rel_path, e))?;
+    Ok(RollbackBackedUpFile {
+        rel_path: rel_path.to_string(),
+        backup_rel_path: format!("files/{}", rel_path),
+        backup_sha256,
+        backup_size,
+    })
+}
+
+fn verify_rollback_target_disk_file(
+    dst: &Path,
+    clean_rel: &str,
+    current_managed_map: &HashMap<String, &ManifestFileEntry>,
+    context_label: &str,
+) -> Result<(), String> {
+    match fs::symlink_metadata(dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed inspecting {}: {}", dst.display(), e)),
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(format!(
+                    "Refusing rollback on non-file or symlink path {}",
+                    dst.display()
+                ));
+            }
+            probe_file_writable_unlocked(dst)?;
+            let (disk_sha, disk_size) = sha256_file_hex(dst)?;
+            let expected = current_managed_map
+                .get(&clean_rel.to_ascii_lowercase())
+                .ok_or_else(|| {
+                    format!(
+                        "Refusing rollback: '{}' {} on disk is not tracked in current installed manifest",
+                        clean_rel, context_label
+                    )
+                })?;
+            if disk_sha != expected.sha256 || disk_size != expected.size {
+                return Err(format!(
+                    "Refusing rollback: '{}' was modified locally after install (expected {} / {} bytes, found {} / {} bytes)",
+                    clean_rel, expected.sha256, expected.size, disk_sha, disk_size
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn rollback_last_enhanced_update(game_dir: &Path) -> Result<RollbackResult, String> {
+    if !game_dir.is_dir() {
+        return Err(format!(
+            "Game directory does not exist: {}",
+            game_dir.display()
+        ));
+    }
+    recover_pending_transaction(game_dir)?;
+
+    let rb_json_path = game_dir.join(ROLLBACK_FILE);
+    match fs::symlink_metadata(&rb_json_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("No committed update rollback snapshot available".to_string());
+        }
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting {}: {}",
+                rb_json_path.display(),
+                e
+            ));
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(format!(
+                    "Invalid rollback snapshot {}",
+                    rb_json_path.display()
+                ));
+            }
+        }
+    }
+    ensure_no_symlink_or_reparse(game_dir, ROLLBACK_FILE)?;
+
+    let rb_dir = game_dir.join(ROLLBACK_DIR);
+    match fs::symlink_metadata(&rb_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "Missing rollback backup directory {}",
+                rb_dir.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!("Failed inspecting {}: {}", rb_dir.display(), e));
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "Invalid rollback backup directory {}",
+                    rb_dir.display()
+                ));
+            }
+        }
+    }
+    ensure_no_symlink_or_reparse(game_dir, ROLLBACK_DIR)?;
+
+    let raw = fs::read_to_string(&rb_json_path)
+        .map_err(|e| format!("Failed reading {}: {}", rb_json_path.display(), e))?;
+    let rb: RollbackSnapshot = serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt rollback snapshot {}: {}", rb_json_path.display(), e))?;
+    if rb.schema_version != 1 {
+        return Err(format!(
+            "Unsupported rollback snapshot schemaVersion: {}",
+            rb.schema_version
+        ));
+    }
+
+    // Bind rollback snapshot strictly to the currently installed build/tag
+    let current_state = read_installed_enhanced_state(game_dir)?.ok_or_else(|| {
+        "Cannot rollback: installed Enhanced state file is missing".to_string()
+    })?;
+    if current_state.build_id != rb.target_build_id || current_state.tag != rb.target_tag {
+        return Err(format!(
+            "Rollback snapshot targets {} (build {}), but installed state is {} (build {})",
+            rb.target_tag, rb.target_build_id, current_state.tag, current_state.build_id
+        ));
+    }
+
+    // Full read-only preflight before deleting or modifying any target file
+    let mut current_managed_map: HashMap<String, &ManifestFileEntry> = HashMap::new();
+    for entry in current_state
+        .components
+        .core
+        .managed_files
+        .iter()
+        .chain(current_state.components.deps.managed_files.iter())
+        .chain(current_state.components.runtime.managed_files.iter())
+    {
+        current_managed_map.insert(entry.path.to_ascii_lowercase(), entry);
+    }
+
+    for entry in &rb.restored_files {
+        let clean_rel = validate_rel_path(&entry.rel_path)?;
+        if is_client_protected_or_preserved_path(&clean_rel) || is_allowed_seed_path(&clean_rel) {
+            continue;
+        }
+        ensure_no_symlink_or_reparse(game_dir, &clean_rel)?;
+
+        let b_rel = validate_rel_path(&entry.backup_rel_path)?;
+        if !b_rel.starts_with("files/") {
+            return Err(format!(
+                "Invalid rollback backup_rel_path '{}' for '{}'",
+                entry.backup_rel_path, clean_rel
+            ));
+        }
+        ensure_no_symlink_or_reparse(&rb_dir, &b_rel)?;
+        let backup_src = rb_dir.join(b_rel.replace('/', "\\"));
+        match fs::symlink_metadata(&backup_src) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "Missing rollback backup file '{}' for '{}'",
+                    backup_src.display(),
+                    clean_rel
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting rollback backup '{}': {}",
+                    backup_src.display(),
+                    e
+                ));
+            }
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                    return Err(format!(
+                        "Invalid rollback backup file '{}'",
+                        backup_src.display()
+                    ));
+                }
+            }
+        }
+        if entry.backup_sha256.is_empty() {
+            return Err(format!(
+                "Rollback backup entry '{}' is missing backup_sha256",
+                clean_rel
+            ));
+        }
+        let (actual_sha, actual_size) = sha256_file_hex(&backup_src)?;
+        if actual_sha != entry.backup_sha256 || actual_size != entry.backup_size {
+            return Err(format!(
+                "Corrupted rollback backup file '{}' for '{}' (expected {} / {} bytes, found {} / {} bytes)",
+                b_rel, clean_rel, entry.backup_sha256, entry.backup_size, actual_sha, actual_size
+            ));
+        }
+
+        let dst = game_dir.join(clean_rel.replace('/', "\\"));
+        verify_rollback_target_disk_file(
+            &dst,
+            &clean_rel,
+            &current_managed_map,
+            "created/modified locally",
+        )?;
+    }
+
+    for added in &rb.added_files {
+        let clean_rel = validate_rel_path(added)?;
+        if is_client_protected_or_preserved_path(&clean_rel) || is_allowed_seed_path(&clean_rel) {
+            continue;
+        }
+        ensure_no_symlink_or_reparse(game_dir, &clean_rel)?;
+        let dst = game_dir.join(clean_rel.replace('/', "\\"));
+        verify_rollback_target_disk_file(
+            &dst,
+            &clean_rel,
+            &current_managed_map,
+            "modified locally",
+        )?;
+    }
+
+    ensure_no_symlink_or_reparse(game_dir, STATE_FILE)?;
+    probe_file_writable_unlocked(&game_dir.join(STATE_FILE))?;
+
+    // Transactional rollback protected by .raja-enhanced-tx.json
+    let tx_id = format!("rb-{}", Uuid::new_v4());
+    let staging_rel = format!("{}/{}", STAGING_DIR, tx_id);
+    let backup_rel = format!("{}/{}", BACKUP_DIR, tx_id);
+    let staging_dir = game_dir.join(STAGING_DIR).join(&tx_id);
+    let backup_dir = game_dir.join(BACKUP_DIR).join(&tx_id);
+    let backup_files_dir = backup_dir.join("files");
+
+    let cleanup_pre_tx = |game_dir: &Path, staging_dir: &Path, backup_dir: &Path| {
+        if staging_dir.exists() {
+            let _ = fs::remove_dir_all(staging_dir);
+        }
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(backup_dir);
+        }
+        cleanup_empty_updater_dirs(game_dir);
+    };
+
+    ensure_no_symlink_or_reparse(game_dir, &staging_rel)?;
+    ensure_no_symlink_or_reparse(game_dir, &backup_rel)?;
+    if let Err(e) = fs::create_dir_all(&staging_dir) {
+        cleanup_pre_tx(game_dir, &staging_dir, &backup_dir);
+        return Err(format!("Failed creating rollback staging dir: {}", e));
+    }
+    if let Err(e) = fs::create_dir_all(&backup_files_dir) {
+        cleanup_pre_tx(game_dir, &staging_dir, &backup_dir);
+        return Err(format!("Failed creating rollback backup dir: {}", e));
+    }
+
+    let mut backed_up_set: HashSet<String> = HashSet::new();
+    let mut backed_up_files: Vec<RollbackBackedUpFile> = Vec::new();
+    let mut created_managed_files: Vec<String> = Vec::new();
+
+    for added in &rb.added_files {
+        let clean_rel = validate_rel_path(added)?;
+        if is_client_protected_or_preserved_path(&clean_rel) || is_allowed_seed_path(&clean_rel) {
+            continue;
+        }
+        let lower = clean_rel.to_ascii_lowercase();
+        if backed_up_set.contains(&lower) {
+            continue;
+        }
+        let dst = game_dir.join(clean_rel.replace('/', "\\"));
+        if dst.is_file() {
+            let rec = match copy_and_hash_backup_file(&dst, &backup_files_dir, &clean_rel) {
+                Ok(r) => r,
+                Err(e) => {
+                    cleanup_pre_tx(game_dir, &staging_dir, &backup_dir);
+                    return Err(e);
+                }
+            };
+            backed_up_files.push(rec);
+            backed_up_set.insert(lower);
+        }
+    }
+
+    for entry in &rb.restored_files {
+        let clean_rel = validate_rel_path(&entry.rel_path)?;
+        if is_client_protected_or_preserved_path(&clean_rel) || is_allowed_seed_path(&clean_rel) {
+            continue;
+        }
+        let lower = clean_rel.to_ascii_lowercase();
+        if backed_up_set.contains(&lower) {
+            continue;
+        }
+        let dst = game_dir.join(clean_rel.replace('/', "\\"));
+        if dst.is_file() {
+            let rec = match copy_and_hash_backup_file(&dst, &backup_files_dir, &clean_rel) {
+                Ok(r) => r,
+                Err(e) => {
+                    cleanup_pre_tx(game_dir, &staging_dir, &backup_dir);
+                    return Err(e);
+                }
+            };
+            backed_up_files.push(rec);
+            backed_up_set.insert(lower);
+        } else {
+            created_managed_files.push(clean_rel);
+        }
+    }
+
+    let tx_path = game_dir.join(TX_FILE);
+    let mut tx = UpdateTransactionJournal {
+        schema_version: 1,
+        tx_id,
+        started_at: Utc::now().to_rfc3339(),
+        phase: "applying".to_string(),
+        staging_dir: staging_rel,
+        backup_dir: backup_rel,
+        previous_state: Some(current_state),
+        backed_up_files,
+        created_managed_files,
+    };
+    if let Err(e) = write_json_atomic(&tx_path, &tx) {
+        cleanup_pre_tx(game_dir, &staging_dir, &backup_dir);
+        return Err(e);
+    }
+
+    let rb_exec: Result<(usize, usize, Option<u64>, Option<String>, bool), String> = (|| {
+        let mut removed_count = 0usize;
+        for added in &rb.added_files {
+            if safe_remove_managed_file(game_dir, added)? {
+                removed_count += 1;
+            }
+        }
+
+        let mut restored_count = 0usize;
+        for entry in &rb.restored_files {
+            let clean_rel = validate_rel_path(&entry.rel_path)?;
+            if is_client_protected_or_preserved_path(&clean_rel) || is_allowed_seed_path(&clean_rel)
+            {
+                continue;
+            }
+            let b_rel = validate_rel_path(&entry.backup_rel_path)?;
+            let src = rb_dir.join(b_rel.replace('/', "\\"));
+            let dst = game_dir.join(clean_rel.replace('/', "\\"));
+            restore_file_from_backup(&src, &dst)?;
+            restored_count += 1;
+        }
+
+        let state_path = game_dir.join(STATE_FILE);
+        let (restored_build_id, restored_tag, removed_state) = match &rb.previous_state {
+            Some(prev) => {
+                write_json_atomic(&state_path, prev)?;
+                (Some(prev.build_id), Some(prev.tag.clone()), false)
+            }
+            None => {
+                let removed = if state_path.exists() {
+                    fs::remove_file(&state_path)
+                        .map_err(|e| format!("Failed removing {}: {}", state_path.display(), e))?;
+                    true
+                } else {
+                    false
+                };
+                (None, None, removed)
+            }
+        };
+
+        Ok((
+            restored_count,
+            removed_count,
+            restored_build_id,
+            restored_tag,
+            removed_state,
+        ))
+    })();
+
+    let (restored_count, removed_count, restored_build_id, restored_tag, removed_state) =
+        match rb_exec {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = recover_pending_transaction(game_dir);
+                return Err(e);
+            }
+        };
+
+    tx.phase = "committed".to_string();
+    write_json_atomic(&tx_path, &tx)?;
+
+    if rb_dir.exists() {
+        let _ = fs::remove_dir_all(&rb_dir);
+    }
+    let _ = fs::remove_file(&rb_json_path);
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    let _ = fs::remove_file(&tx_path);
+    cleanup_empty_updater_dirs(game_dir);
+
+    Ok(RollbackResult {
+        restored_files: restored_count,
+        removed_files: removed_count,
+        restored_build_id,
+        restored_tag,
+        removed_state,
+    })
+}
+
+// === Release Enumeration ===
+
+pub async fn check_enhanced_update_with_endpoints(
+    game_dir: Option<&Path>,
+    include_prerelease: bool,
+    endpoints: &EndpointConfig,
+) -> Result<EnhancedUpdateCheckResult, String> {
+    let allow_test_http = endpoints.allows_test_http();
+    let client = build_http_client(30, None, allow_test_http)?;
+    let releases_url = format!(
+        "{}/repos/{}/releases?per_page=20",
+        endpoints.api_base_url.trim_end_matches('/'),
+        ENHANCED_REPO
+    );
+    let releases: Vec<GitHubRelease> =
+        fetch_json_official(&client, &releases_url, allow_test_http).await?;
+
+    struct Candidate {
+        manifest: EnhancedManifest,
+        asset_urls: EnhancedAssetUrls,
+        release_notes: Option<String>,
+        release_html_url: String,
+    }
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut last_validation_err: Option<String> = None;
+
+    for rel in releases {
+        if rel.draft || (rel.prerelease && !include_prerelease) {
+            continue;
+        }
+        if !rel.tag_name.starts_with(ENHANCED_TAG_PREFIX) {
+            continue;
+        }
+        let Some(manifest_asset) = rel
+            .assets
+            .iter()
+            .find(|a| a.name == ENHANCED_MANIFEST_ASSET)
+        else {
+            continue;
+        };
+
+        let manifest: EnhancedManifest = match fetch_json_official(
+            &client,
+            &manifest_asset.browser_download_url,
+            allow_test_http,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                last_validation_err = Some(e);
+                continue;
+            }
+        };
+
+        if manifest.tag != rel.tag_name {
+            last_validation_err = Some(format!(
+                "Manifest tag '{}' does not match release tag '{}'",
+                manifest.tag, rel.tag_name
+            ));
+            continue;
+        }
+        if let Err(e) = validate_enhanced_manifest(&manifest) {
+            last_validation_err = Some(e);
+            continue;
+        }
+
+        let find_asset_url = |comp: &EnhancedComponentManifest| -> Result<String, String> {
+            let asset = rel
+                .assets
+                .iter()
+                .find(|a| a.name == comp.asset)
+                .ok_or_else(|| {
+                    format!(
+                        "Release '{}' missing component asset '{}'",
+                        rel.tag_name, comp.asset
+                    )
+                })?;
+            if asset.size > 0 && asset.size != comp.size {
+                return Err(format!(
+                    "Asset '{}' size mismatch in release metadata ({} vs {})",
+                    comp.asset, asset.size, comp.size
+                ));
+            }
+            validate_official_url(&asset.browser_download_url, allow_test_http)?;
+            Ok(asset.browser_download_url.clone())
+        };
+
+        let core_url = match find_asset_url(&manifest.components.core) {
+            Ok(u) => u,
+            Err(e) => {
+                last_validation_err = Some(e);
+                continue;
+            }
+        };
+        let deps_url = match find_asset_url(&manifest.components.deps) {
+            Ok(u) => u,
+            Err(e) => {
+                last_validation_err = Some(e);
+                continue;
+            }
+        };
+        let runtime_url = match find_asset_url(&manifest.components.runtime) {
+            Ok(u) => u,
+            Err(e) => {
+                last_validation_err = Some(e);
+                continue;
+            }
+        };
+
+        candidates.push(Candidate {
+            manifest,
+            asset_urls: EnhancedAssetUrls {
+                core: core_url,
+                deps: deps_url,
+                runtime: runtime_url,
+            },
+            release_notes: rel.body,
+            release_html_url: rel.html_url,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        a.manifest
+            .build_id
+            .cmp(&b.manifest.build_id)
+            .then_with(|| {
+                compare_semver(&a.manifest.game_version, &b.manifest.game_version)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| a.manifest.published_at.cmp(&b.manifest.published_at))
+    });
+
+    let best = candidates.pop().ok_or_else(|| {
+        last_validation_err.unwrap_or_else(|| {
+            format!(
+                "No valid Enhanced release with '{}' found in {}",
+                ENHANCED_MANIFEST_ASSET, ENHANCED_REPO
+            )
+        })
+    })?;
+
+    let installed_state = match game_dir {
+        Some(gd) => get_enhanced_install_state(gd)?,
+        None => None,
+    };
+
+    let current_launcher_version = get_launcher_version();
+    let launcher_too_old = compare_semver(&best.manifest.min_launcher_version, &current_launcher_version)?
+        == Ordering::Greater;
+    let downgrade_blocked = installed_state
+        .as_ref()
+        .map(|st| best.manifest.build_id < st.build_id)
+        .unwrap_or(false);
+
+    let update_available = match &installed_state {
+        None => true,
+        Some(st) => {
+            !downgrade_blocked
+                && (st.build_id != best.manifest.build_id
+                    || st.components.core.version != best.manifest.components.core.version
+                    || st.components.core.sha256 != best.manifest.components.core.sha256
+                    || st.components.deps.version != best.manifest.components.deps.version
+                    || st.components.deps.sha256 != best.manifest.components.deps.sha256
+                    || st.components.runtime.version != best.manifest.components.runtime.version
+                    || st.components.runtime.sha256 != best.manifest.components.runtime.sha256)
+        }
+    };
+
+    Ok(EnhancedUpdateCheckResult {
+        update_available,
+        launcher_too_old,
+        downgrade_blocked,
+        current_launcher_version,
+        installed_state,
+        manifest: best.manifest,
+        asset_urls: best.asset_urls,
+        release_notes: best.release_notes,
+        release_html_url: best.release_html_url,
+    })
+}
+
+pub async fn check_enhanced_update(
+    game_dir: Option<&Path>,
+    include_prerelease: bool,
+) -> Result<EnhancedUpdateCheckResult, String> {
+    check_enhanced_update_with_endpoints(game_dir, include_prerelease, &EndpointConfig::official())
+        .await
+}
+
+pub async fn check_launcher_update_with_endpoints(
+    include_prerelease: bool,
+    endpoints: &EndpointConfig,
+) -> Result<LauncherUpdateCheckResult, String> {
+    let allow_test_http = endpoints.allows_test_http();
+    let client = build_http_client(30, None, allow_test_http)?;
+    let releases_url = format!(
+        "{}/repos/{}/releases?per_page=20",
+        endpoints.api_base_url.trim_end_matches('/'),
+        LAUNCHER_REPO
+    );
+    let releases: Vec<GitHubRelease> =
+        fetch_json_official(&client, &releases_url, allow_test_http).await?;
+
+    struct Candidate {
+        manifest: LauncherManifest,
+        asset_url: String,
+        release_html_url: String,
+    }
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut last_validation_err: Option<String> = None;
+
+    for rel in releases {
+        if rel.draft || (rel.prerelease && !include_prerelease) {
+            continue;
+        }
+        if !rel.tag_name.starts_with(LAUNCHER_TAG_PREFIX) {
+            continue;
+        }
+        let Some(manifest_asset) = rel
+            .assets
+            .iter()
+            .find(|a| a.name == LAUNCHER_MANIFEST_ASSET)
+        else {
+            continue;
+        };
+
+        let manifest: LauncherManifest = match fetch_json_official(
+            &client,
+            &manifest_asset.browser_download_url,
+            allow_test_http,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                last_validation_err = Some(e);
+                continue;
+            }
+        };
+
+        if manifest.tag != rel.tag_name {
+            last_validation_err = Some(format!(
+                "Launcher manifest tag '{}' does not match release tag '{}'",
+                manifest.tag, rel.tag_name
+            ));
+            continue;
+        }
+        if let Err(e) = validate_launcher_manifest(&manifest) {
+            last_validation_err = Some(e);
+            continue;
+        }
+
+        let Some(exe_asset) = rel.assets.iter().find(|a| a.name == manifest.asset) else {
+            last_validation_err = Some(format!(
+                "Release '{}' missing '{}'",
+                rel.tag_name, manifest.asset
+            ));
+            continue;
+        };
+        if exe_asset.size > 0 && exe_asset.size != manifest.size {
+            last_validation_err = Some(format!(
+                "Asset '{}' size mismatch ({} vs {})",
+                manifest.asset, exe_asset.size, manifest.size
+            ));
+            continue;
+        }
+        if let Err(e) = validate_official_url(&exe_asset.browser_download_url, allow_test_http) {
+            last_validation_err = Some(e);
+            continue;
+        }
+
+        candidates.push(Candidate {
+            manifest,
+            asset_url: exe_asset.browser_download_url.clone(),
+            release_html_url: rel.html_url,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        compare_semver(&a.manifest.version, &b.manifest.version)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.manifest.published_at.cmp(&b.manifest.published_at))
+    });
+
+    let best = candidates.pop().ok_or_else(|| {
+        last_validation_err.unwrap_or_else(|| {
+            format!(
+                "No valid Launcher release with '{}' found in {}",
+                LAUNCHER_MANIFEST_ASSET, LAUNCHER_REPO
+            )
+        })
+    })?;
+
+    let current_version = get_launcher_version();
+    let update_available =
+        compare_semver(&best.manifest.version, &current_version)? == Ordering::Greater;
+
+    Ok(LauncherUpdateCheckResult {
+        update_available,
+        current_version,
+        manifest: best.manifest,
+        asset_url: best.asset_url,
+        release_html_url: best.release_html_url,
+    })
+}
+
+pub async fn check_launcher_update(
+    include_prerelease: bool,
+) -> Result<LauncherUpdateCheckResult, String> {
+    check_launcher_update_with_endpoints(include_prerelease, &EndpointConfig::official()).await
+}
+
+// === Preflight & In-Place Adoption Planner ===
+
+fn collect_all_managed_entries(manifest: &EnhancedManifest) -> Vec<(&'static str, &ManifestFileEntry)> {
+    let mut out = Vec::new();
+    for e in &manifest.components.core.managed_files {
+        out.push(("core", e));
+    }
+    for e in &manifest.components.deps.managed_files {
+        out.push(("deps", e));
+    }
+    for e in &manifest.components.runtime.managed_files {
+        out.push(("runtime", e));
+    }
+    out
+}
+
+fn collect_all_seed_entries(manifest: &EnhancedManifest) -> Vec<(&'static str, &ManifestFileEntry)> {
+    let mut out = Vec::new();
+    for e in &manifest.components.core.seed_files {
+        out.push(("core", e));
+    }
+    for e in &manifest.components.deps.seed_files {
+        out.push(("deps", e));
+    }
+    for e in &manifest.components.runtime.seed_files {
+        out.push(("runtime", e));
+    }
+    out
+}
+
+fn collect_all_ensure_dirs(manifest: &EnhancedManifest) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut dirs = Vec::new();
+    for d in manifest
+        .ensure_dirs
+        .iter()
+        .chain(manifest.components.core.ensure_dirs.iter())
+        .chain(manifest.components.deps.ensure_dirs.iter())
+        .chain(manifest.components.runtime.ensure_dirs.iter())
+    {
+        if let Ok(clean) = validate_rel_path(d) {
+            if seen.insert(clean.to_ascii_lowercase()) {
+                dirs.push(clean);
+            }
+        }
+    }
+    dirs
+}
+
+fn detect_preserved_legacy_cores(game_dir: &Path) -> Vec<String> {
+    if !game_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut cores = Vec::new();
+    if let Ok(entries) = fs::read_dir(game_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension() else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("jar") {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let is_core = File::open(&path)
+                .ok()
+                .and_then(|f| ZipArchive::new(f).ok())
+                .map(|mut arc| {
+                    arc.by_name("bms/player/beatoraja/MainLoader.class").is_ok()
+                        || arc.by_name("bms/player/beatoraja/DesktopLauncher.class").is_ok()
+                })
+                .unwrap_or(false);
+            if is_core {
+                cores.push(file_name);
+            }
+        }
+    }
+    cores.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    cores
+}
+
+fn component_pair<'a>(
+    name: &str,
+    manifest: &'a EnhancedManifest,
+    installed: Option<&'a InstalledEnhancedState>,
+) -> (&'a EnhancedComponentManifest, Option<&'a InstalledComponentState>) {
+    match name {
+        "core" => (
+            &manifest.components.core,
+            installed.map(|s| &s.components.core),
+        ),
+        "deps" => (
+            &manifest.components.deps,
+            installed.map(|s| &s.components.deps),
+        ),
+        _ => (
+            &manifest.components.runtime,
+            installed.map(|s| &s.components.runtime),
+        ),
+    }
+}
+
+pub fn plan_enhanced_install_or_update(
+    game_dir: &Path,
+    manifest: &EnhancedManifest,
+) -> Result<EnhancedUpdatePlan, String> {
+    validate_enhanced_manifest(manifest)?;
+
+    let pending_recovery = game_dir.join(TX_FILE).exists();
+
+    let installed_state = if game_dir.is_dir() {
+        read_installed_enhanced_state(game_dir)?
+    } else {
+        None
+    };
+
+    let current_launcher_version = get_launcher_version();
+    let launcher_too_old =
+        compare_semver(&manifest.min_launcher_version, &current_launcher_version)?
+            == Ordering::Greater;
+    let downgrade_blocked = installed_state
+        .as_ref()
+        .map(|st| manifest.build_id < st.build_id)
+        .unwrap_or(false);
+
+    let all_managed = collect_all_managed_entries(manifest);
+    let all_seeds = collect_all_seed_entries(manifest);
+    let ensure_dirs = collect_all_ensure_dirs(manifest);
+    let preserved_legacy_cores = detect_preserved_legacy_cores(game_dir);
+
+    for (_, entry) in all_managed.iter().chain(all_seeds.iter()) {
+        if game_dir.is_dir() {
+            ensure_no_symlink_or_reparse(game_dir, &entry.path)?;
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    let mut files_to_replace = Vec::new();
+    let mut files_to_create = Vec::new();
+    let mut files_to_delete = Vec::new();
+    let mut seed_files_to_create = Vec::new();
+    let mut seed_files_preserved = Vec::new();
+
+    for (_, seed) in &all_seeds {
+        let dest = game_dir.join(seed.path.replace('/', "\\"));
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!("Symlink/reparse point at seed file {}", seed.path));
+                }
+                seed_files_preserved.push(seed.path.clone());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                seed_files_to_create.push(seed.path.clone());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting seed file {}: {}",
+                    dest.display(),
+                    e
+                ))
+            }
+        }
+    }
+
+    let mut any_managed_exists = false;
+    let mut any_untracked_differs = false;
+    for (_, entry) in &all_managed {
+        let dest = game_dir.join(entry.path.replace('/', "\\"));
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                any_managed_exists = true;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Symlink/reparse point at managed path {}",
+                        entry.path
+                    ));
+                }
+                if !meta.is_file() {
+                    any_untracked_differs = true;
+                    files_to_replace.push(entry.path.clone());
+                    if installed_state.is_none() {
+                        conflicts.push(InstallConflict {
+                            path: entry.path.clone(),
+                            local_sha256: None,
+                            expected_sha256: None,
+                            target_sha256: Some(entry.sha256.clone()),
+                            reason: "existing_path_is_not_file".to_string(),
+                        });
+                    }
+                } else {
+                    let (disk_sha, _) = sha256_file_hex(&dest)?;
+                    if disk_sha != entry.sha256 {
+                        files_to_replace.push(entry.path.clone());
+                        if installed_state.is_none() {
+                            any_untracked_differs = true;
+                            conflicts.push(InstallConflict {
+                                path: entry.path.clone(),
+                                local_sha256: Some(disk_sha),
+                                expected_sha256: None,
+                                target_sha256: Some(entry.sha256.clone()),
+                                reason: "existing_untracked_differs".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                files_to_create.push(entry.path.clone());
+            }
+            Err(e) => {
+                return Err(format!("Failed inspecting {}: {}", dest.display(), e));
+            }
+        }
+    }
+
+    let mode = if let Some(st) = &installed_state {
+        let state_matches = st.build_id == manifest.build_id
+            && st.components.core.version == manifest.components.core.version
+            && st.components.core.sha256 == manifest.components.core.sha256
+            && st.components.deps.version == manifest.components.deps.version
+            && st.components.deps.sha256 == manifest.components.deps.sha256
+            && st.components.runtime.version == manifest.components.runtime.version
+            && st.components.runtime.sha256 == manifest.components.runtime.sha256;
+        if state_matches && files_to_create.is_empty() && files_to_replace.is_empty() {
+            "up_to_date"
+        } else {
+            "upgrade"
+        }
+    } else if !any_managed_exists {
+        "fresh_install"
+    } else if any_untracked_differs {
+        "first_adoption_needs_confirm"
+    } else {
+        "first_adoption_exact"
+    }
+    .to_string();
+
+    if let Some(st) = &installed_state {
+        let mut new_managed_by_path: HashMap<String, &ManifestFileEntry> = HashMap::new();
+        for (_, e) in &all_managed {
+            new_managed_by_path.insert(e.path.to_ascii_lowercase(), e);
+        }
+
+        let old_entries = st
+            .components
+            .core
+            .managed_files
+            .iter()
+            .chain(st.components.deps.managed_files.iter())
+            .chain(st.components.runtime.managed_files.iter());
+
+        for old_e in old_entries {
+            let Ok(clean) = validate_rel_path(&old_e.path) else {
+                continue;
+            };
+            if is_client_protected_or_preserved_path(&clean) || is_allowed_seed_path(&clean) {
+                continue;
+            }
+            ensure_no_symlink_or_reparse(game_dir, &clean)?;
+            let dest = game_dir.join(clean.replace('/', "\\"));
+            let Ok(meta) = fs::symlink_metadata(&dest) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let (disk_sha, _) = sha256_file_hex(&dest)?;
+            if let Some(target_entry) = new_managed_by_path.get(&clean.to_ascii_lowercase()) {
+                if disk_sha != old_e.sha256 && disk_sha != target_entry.sha256 {
+                    conflicts.push(InstallConflict {
+                        path: clean,
+                        local_sha256: Some(disk_sha),
+                        expected_sha256: Some(old_e.sha256.clone()),
+                        target_sha256: Some(target_entry.sha256.clone()),
+                        reason: "locally_modified_managed_file".to_string(),
+                    });
+                }
+            } else if disk_sha == old_e.sha256 {
+                files_to_delete.push(clean);
+            } else {
+                conflicts.push(InstallConflict {
+                    path: clean,
+                    local_sha256: Some(disk_sha),
+                    expected_sha256: Some(old_e.sha256.clone()),
+                    target_sha256: None,
+                    reason: "locally_modified_before_delete".to_string(),
+                });
+            }
+        }
+    }
+
+    let mut components_to_download = Vec::new();
+    let mut total_download_bytes = 0u64;
+
+    if mode != "up_to_date" {
+        for comp_name in ["core", "deps", "runtime"] {
+            let (new_comp, old_comp_opt) = component_pair(comp_name, manifest, installed_state.as_ref());
+            let needs_download = match mode.as_str() {
+                "fresh_install" => true,
+                "upgrade" => {
+                    let meta_changed = old_comp_opt
+                        .map(|old| old.version != new_comp.version || old.sha256 != new_comp.sha256)
+                        .unwrap_or(true);
+                    let any_file_missing_or_diff = new_comp.managed_files.iter().any(|e| {
+                        let p = game_dir.join(e.path.replace('/', "\\"));
+                        sha256_file_hex(&p)
+                            .map(|(h, _)| h != e.sha256)
+                            .unwrap_or(true)
+                    });
+                    meta_changed || any_file_missing_or_diff
+                }
+                _ => {
+                    let any_managed_missing_or_diff = new_comp.managed_files.iter().any(|e| {
+                        let p = game_dir.join(e.path.replace('/', "\\"));
+                        sha256_file_hex(&p)
+                            .map(|(h, _)| h != e.sha256)
+                            .unwrap_or(true)
+                    });
+                    let any_seed_missing = new_comp
+                        .seed_files
+                        .iter()
+                        .any(|s| !game_dir.join(s.path.replace('/', "\\")).exists());
+                    any_managed_missing_or_diff || any_seed_missing
+                }
+            };
+
+            if needs_download {
+                components_to_download.push(comp_name.to_string());
+                total_download_bytes = total_download_bytes.saturating_add(new_comp.size);
+            }
+        }
+    }
+
+    Ok(EnhancedUpdatePlan {
+        mode,
+        target_build_id: manifest.build_id,
+        target_tag: manifest.tag.clone(),
+        installed_build_id: installed_state.as_ref().map(|s| s.build_id),
+        installed_tag: installed_state.as_ref().map(|s| s.tag.clone()),
+        launcher_too_old,
+        downgrade_blocked,
+        current_launcher_version,
+        min_launcher_version: manifest.min_launcher_version.clone(),
+        components_to_download,
+        total_download_bytes,
+        conflicts,
+        files_to_replace,
+        files_to_create,
+        files_to_delete,
+        seed_files_to_create,
+        seed_files_preserved,
+        preserved_legacy_cores,
+        ensure_dirs,
+        pending_recovery,
+    })
+}
+
+// === Download & ZIP Extraction Verification ===
+
+async fn download_verified_file<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel_flag: &AtomicBool,
+    scope: &str,
+    stage_label: &str,
+    base_bytes: u64,
+    total_all_bytes: u64,
+    progress_cb: &F,
+) -> Result<(), String>
+where
+    F: Fn(&UpdaterProgressEvent),
+{
+    if cancel_flag.load(AtomicOrdering::SeqCst) {
+        return Err("Update cancelled by user".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating download dir {}: {}", parent.display(), e))?;
+    }
+
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Download failed for {}: {}", url, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download HTTP {} from {}", resp.status(), url));
+    }
+
+    if let Some(cl) = resp.content_length() {
+        if cl != expected_size {
+            return Err(format!(
+                "Content-Length mismatch for {}: expected {} bytes, got {}",
+                url, expected_size, cl
+            ));
+        }
+    }
+
+    let file = File::create(dest)
+        .map_err(|e| format!("Failed creating {}: {}", dest.display(), e))?;
+    let mut writer = BufWriter::new(file);
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Download stream error for {}: {}", url, e))?
+    {
+        if cancel_flag.load(AtomicOrdering::SeqCst) {
+            drop(writer);
+            let _ = fs::remove_file(dest);
+            emit_progress(
+                progress_cb,
+                scope,
+                "cancelled",
+                "Update cancelled",
+                base_bytes + downloaded,
+                total_all_bytes,
+            );
+            return Err("Update cancelled by user".to_string());
+        }
+
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > expected_size {
+            drop(writer);
+            let _ = fs::remove_file(dest);
+            return Err(format!(
+                "Download exceeded declared size {} bytes for {}",
+                expected_size, url
+            ));
+        }
+
+        writer
+            .write_all(&chunk)
+            .map_err(|e| format!("Failed writing {}: {}", dest.display(), e))?;
+        hasher.update(&chunk);
+
+        emit_progress(
+            progress_cb,
+            scope,
+            "downloading",
+            stage_label,
+            base_bytes + downloaded,
+            total_all_bytes,
+        );
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("Failed flushing {}: {}", dest.display(), e))?;
+    drop(writer);
+
+    if downloaded != expected_size {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "Downloaded size mismatch for {}: expected {} bytes, got {}",
+            url, expected_size, downloaded
+        ));
+    }
+
+    let actual_sha: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    if actual_sha != expected_sha256 {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {}, got {}",
+            url, expected_sha256, actual_sha
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_and_extract_component_zip(
+    zip_path: &Path,
+    comp: &EnhancedComponentManifest,
+    extract_root: &Path,
+    cancel_flag: &AtomicBool,
+) -> Result<(), String> {
+    let file = File::open(zip_path)
+        .map_err(|e| format!("Failed opening component ZIP {}: {}", zip_path.display(), e))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Invalid component ZIP {}: {}", zip_path.display(), e))?;
+
+    let mut expected_entries: HashMap<String, &ManifestFileEntry> = HashMap::new();
+    for entry in comp.managed_files.iter().chain(comp.seed_files.iter()) {
+        expected_entries.insert(entry.path.to_ascii_lowercase(), entry);
+    }
+
+    let mut seen_zip_files: HashSet<String> = HashSet::new();
+    let mut total_decompressed: u64 = 0;
+
+    for i in 0..archive.len() {
+        if cancel_flag.load(AtomicOrdering::SeqCst) {
+            return Err("Update cancelled by user".to_string());
+        }
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed reading ZIP entry #{}: {}", i, e))?;
+
+        let raw_name = entry.name().to_string();
+        if raw_name.contains('\\') || raw_name.contains(':') {
+            return Err(format!("Illegal characters in ZIP entry name: {}", raw_name));
+        }
+
+        if entry.is_symlink() {
+            return Err(format!("ZIP symlink entry rejected: {}", raw_name));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                return Err(format!("ZIP symlink entry rejected: {}", raw_name));
+            }
+        }
+
+        let enclosed = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("Unsafe ZIP path (Zip-Slip rejected): {}", raw_name))?
+            .to_path_buf();
+
+        let enclosed_str = enclosed
+            .iter()
+            .map(|s| s.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+
+        if entry.is_dir() {
+            let trimmed_dir = enclosed_str.trim_end_matches('/');
+            if !trimmed_dir.is_empty() {
+                validate_rel_path(trimmed_dir)?;
+            }
+            continue;
+        }
+
+        let clean_rel = validate_rel_path(&enclosed_str)?;
+        let lower_key = clean_rel.to_ascii_lowercase();
+        if !seen_zip_files.insert(lower_key.clone()) {
+            return Err(format!(
+                "Duplicate or case-colliding ZIP entry rejected: {}",
+                clean_rel
+            ));
+        }
+
+        let expected = expected_entries.get(&lower_key).ok_or_else(|| {
+            format!(
+                "Undeclared extra file in ZIP '{}' (not in manifest): {}",
+                comp.asset, clean_rel
+            )
+        })?;
+        if expected.path != clean_rel {
+            return Err(format!(
+                "ZIP entry casing '{}' does not match manifest '{}'",
+                clean_rel, expected.path
+            ));
+        }
+
+        total_decompressed = total_decompressed.saturating_add(expected.size);
+        if total_decompressed > MAX_COMPONENT_DECOMPRESSED_BYTES {
+            return Err(format!(
+                "Component '{}' exceeded maximum decompressed byte cap",
+                comp.asset
+            ));
+        }
+
+        let out_path = extract_root.join(clean_rel.replace('/', "\\"));
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating staging dir {}: {}", parent.display(), e))?;
+        }
+
+        let out_file = File::create(&out_path)
+            .map_err(|e| format!("Failed creating staged file {}: {}", out_path.display(), e))?;
+        let mut writer = BufWriter::new(out_file);
+        let mut hasher = Sha256::new();
+        let mut limited = (&mut entry).take(expected.size.saturating_add(1));
+        let mut buf = [0u8; 64 * 1024];
+        let mut extracted_bytes: u64 = 0;
+
+        loop {
+            let n = limited.read(&mut buf).map_err(|e| {
+                format!("Failed decompressing ZIP entry '{}': {}", clean_rel, e)
+            })?;
+            if n == 0 {
+                break;
+            }
+            extracted_bytes = extracted_bytes.saturating_add(n as u64);
+            if extracted_bytes > expected.size {
+                return Err(format!(
+                    "ZIP entry '{}' decompressed size exceeded declared {} bytes",
+                    clean_rel, expected.size
+                ));
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Failed writing {}: {}", out_path.display(), e))?;
+            hasher.update(&buf[..n]);
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed flushing {}: {}", out_path.display(), e))?;
+
+        if extracted_bytes != expected.size {
+            return Err(format!(
+                "ZIP entry '{}' size mismatch: expected {}, got {}",
+                clean_rel, expected.size, extracted_bytes
+            ));
+        }
+        let actual_sha: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+        if actual_sha != expected.sha256 {
+            return Err(format!(
+                "ZIP entry '{}' SHA-256 mismatch: expected {}, got {}",
+                clean_rel, expected.sha256, actual_sha
+            ));
+        }
+    }
+
+    for (lower_key, expected) in &expected_entries {
+        if !seen_zip_files.contains(lower_key) {
+            return Err(format!(
+                "Component ZIP '{}' is missing declared manifest file '{}'",
+                comp.asset, expected.path
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+// === Transactional Installer / Updater ===
+
+fn build_installed_state(manifest: &EnhancedManifest) -> InstalledEnhancedState {
+    InstalledEnhancedState {
+        schema_version: 1,
+        build_id: manifest.build_id,
+        game_version: manifest.game_version.clone(),
+        tag: manifest.tag.clone(),
+        commit_sha: manifest.commit_sha.clone(),
+        installed_at: Utc::now().to_rfc3339(),
+        components: InstalledEnhancedComponents {
+            core: InstalledComponentState {
+                version: manifest.components.core.version.clone(),
+                sha256: manifest.components.core.sha256.clone(),
+                managed_files: manifest.components.core.managed_files.clone(),
+            },
+            deps: InstalledComponentState {
+                version: manifest.components.deps.version.clone(),
+                sha256: manifest.components.deps.sha256.clone(),
+                managed_files: manifest.components.deps.managed_files.clone(),
+            },
+            runtime: InstalledComponentState {
+                version: manifest.components.runtime.version.clone(),
+                sha256: manifest.components.runtime.sha256.clone(),
+                managed_files: manifest.components.runtime.managed_files.clone(),
+            },
+        },
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed creating {}: {}", dst.display(), e))?;
+    for entry in fs::read_dir(src)
+        .map_err(|e| format!("Failed reading {}: {}", src.display(), e))?
+        .flatten()
+    {
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&sp)
+            .map_err(|e| format!("Failed inspecting {}: {}", sp.display(), e))?;
+        if meta.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if meta.is_file() {
+            fs::copy(&sp, &dp).map_err(|e| {
+                format!(
+                    "Failed copying {} -> {}: {}",
+                    sp.display(),
+                    dp.display(),
+                    e
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyEnhancedOptions {
+    #[serde(default)]
+    pub allow_in_place_adopt: bool,
+    #[serde(default)]
+    pub allow_modified_overwrite: bool,
+    #[serde(default)]
+    pub mirror_base_url: Option<String>,
+    #[serde(default)]
+    pub custom_instance_name: Option<String>,
+    #[serde(default)]
+    pub target_instance_id: Option<String>,
+    #[serde(default)]
+    pub bind_enhanced_core: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskSnapshotEntry {
+    Absent,
+    File { sha256: String, size: u64 },
+    NonFile,
+}
+
+fn capture_disk_snapshot(game_dir: &Path, rel_paths: &[String]) -> Result<Vec<(String, DiskSnapshotEntry)>, String> {
+    let mut seen = HashSet::new();
+    let mut snapshot = Vec::new();
+    for rel in rel_paths {
+        let key = rel.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        ensure_no_symlink_or_reparse(game_dir, rel)?;
+        let dest = game_dir.join(rel.replace('/', "\\"));
+        let entry = match fs::symlink_metadata(&dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskSnapshotEntry::Absent,
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting '{}' during preflight snapshot: {}",
+                    dest.display(),
+                    e
+                ))
+            }
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!("Symlink/reparse point at '{}'", rel));
+                }
+                if !meta.is_file() {
+                    DiskSnapshotEntry::NonFile
+                } else {
+                    let (sha256, size) = sha256_file_hex(&dest)?;
+                    DiskSnapshotEntry::File { sha256, size }
+                }
+            }
+        };
+        snapshot.push((rel.clone(), entry));
+    }
+    Ok(snapshot)
+}
+
+fn verify_disk_snapshot(game_dir: &Path, snapshot: &[(String, DiskSnapshotEntry)]) -> Result<(), String> {
+    for (rel, expected) in snapshot {
+        ensure_no_symlink_or_reparse(game_dir, rel)?;
+        let dest = game_dir.join(rel.replace('/', "\\"));
+        let current = match fs::symlink_metadata(&dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskSnapshotEntry::Absent,
+            Err(e) => {
+                return Err(format!(
+                    "Failed re-checking '{}' before commit: {}",
+                    dest.display(),
+                    e
+                ))
+            }
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!("Symlink/reparse point detected at '{}'", rel));
+                }
+                if !meta.is_file() {
+                    DiskSnapshotEntry::NonFile
+                } else {
+                    let (sha256, size) = sha256_file_hex(&dest)?;
+                    DiskSnapshotEntry::File { sha256, size }
+                }
+            }
+        };
+        if &current != expected {
+            return Err(format!(
+                "Target file '{}' changed on disk during update; aborting to prevent race corruption.",
+                rel
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub async fn apply_enhanced_install_or_update_with_endpoints<F>(
+    game_dir: &Path,
+    manifest: &EnhancedManifest,
+    asset_urls: &EnhancedAssetUrls,
+    opts: ApplyEnhancedOptions,
+    cancel_flag: &AtomicBool,
+    game_running: bool,
+    launcher_data: &mut LauncherData,
+    endpoints: &EndpointConfig,
+    progress_cb: F,
+) -> Result<EnhancedApplyResult, String>
+where
+    F: Fn(&UpdaterProgressEvent),
+{
+    apply_enhanced_install_or_update_with_process_check(
+        game_dir,
+        manifest,
+        asset_urls,
+        opts,
+        cancel_flag,
+        || game_running,
+        launcher_data,
+        endpoints,
+        progress_cb,
+    )
+    .await
+}
+
+pub async fn apply_enhanced_install_or_update_with_process_check<F, G>(
+    game_dir: &Path,
+    manifest: &EnhancedManifest,
+    asset_urls: &EnhancedAssetUrls,
+    opts: ApplyEnhancedOptions,
+    cancel_flag: &AtomicBool,
+    is_game_running: G,
+    launcher_data: &mut LauncherData,
+    endpoints: &EndpointConfig,
+    progress_cb: F,
+) -> Result<EnhancedApplyResult, String>
+where
+    F: Fn(&UpdaterProgressEvent),
+    G: Fn() -> bool,
+{
+    if is_game_running() {
+        return Err("Cannot update while game is running. Stop the game first.".to_string());
+    }
+    if cancel_flag.load(AtomicOrdering::SeqCst) {
+        return Err("Update cancelled by user".to_string());
+    }
+
+    validate_enhanced_manifest(manifest)?;
+    let allow_test_http = endpoints.allows_test_http();
+
+    validate_official_url(&asset_urls.core, allow_test_http)?;
+    validate_official_url(&asset_urls.deps, allow_test_http)?;
+    validate_official_url(&asset_urls.runtime, allow_test_http)?;
+
+    fs::create_dir_all(game_dir)
+        .map_err(|e| format!("Failed creating game directory {}: {}", game_dir.display(), e))?;
+    ensure_no_symlink_or_reparse(game_dir, STATE_FILE)?;
+    recover_pending_transaction(game_dir)?;
+
+    let plan = plan_enhanced_install_or_update(game_dir, manifest)?;
+    if plan.launcher_too_old {
+        return Err(format!(
+            "Launcher version {} is too old; requires >= {}",
+            plan.current_launcher_version, plan.min_launcher_version
+        ));
+    }
+    if plan.downgrade_blocked {
+        return Err(format!(
+            "Downgrade blocked: installed buildId {:?} > target buildId {}",
+            plan.installed_build_id, plan.target_build_id
+        ));
+    }
+    if plan.mode == "first_adoption_needs_confirm" && !opts.allow_in_place_adopt {
+        return Err(
+            "Existing files differ from Enhanced manifest; explicit in-place adoption confirmation is required."
+                .to_string(),
+        );
+    }
+    if plan.mode == "upgrade" && !plan.conflicts.is_empty() && !opts.allow_modified_overwrite {
+        return Err(format!(
+            "{} locally modified managed file(s) detected; explicit overwrite confirmation is required.",
+            plan.conflicts.len()
+        ));
+    }
+
+    let previous_state = read_installed_enhanced_state(game_dir)?;
+    let core_jar = manifest.resolved_core_jar_path();
+
+    if plan.mode == "up_to_date" {
+        for dir in &plan.ensure_dirs {
+            ensure_dir_safe_for_create(game_dir, dir)?;
+        }
+        let installed_state = previous_state
+            .clone()
+            .unwrap_or_else(|| build_installed_state(manifest));
+        let instance = upsert_enhanced_instance(
+            launcher_data,
+            game_dir,
+            opts.custom_instance_name.clone(),
+            &core_jar,
+            opts.target_instance_id.as_deref(),
+            opts.bind_enhanced_core,
+        );
+        return Ok(EnhancedApplyResult {
+            mode: plan.mode,
+            applied_build_id: manifest.build_id,
+            applied_tag: manifest.tag.clone(),
+            installed_state,
+            instance,
+            launcher_data: launcher_data.clone(),
+            components_downloaded: Vec::new(),
+            files_written: 0,
+            files_deleted: 0,
+            seed_files_created: 0,
+            seed_files_preserved: plan.seed_files_preserved.len(),
+            rollback_available: game_dir.join(ROLLBACK_FILE).is_file(),
+        });
+    }
+
+    let downloaded_set: HashSet<&str> = plan
+        .components_to_download
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut staged_managed_to_write: Vec<&ManifestFileEntry> = Vec::new();
+    let mut staged_seeds_to_check: Vec<&ManifestFileEntry> = Vec::new();
+    for comp_name in ["core", "deps", "runtime"] {
+        if !downloaded_set.contains(comp_name) {
+            continue;
+        }
+        let (comp, _) = component_pair(comp_name, manifest, previous_state.as_ref());
+        staged_managed_to_write.extend(comp.managed_files.iter());
+        staged_seeds_to_check.extend(comp.seed_files.iter());
+    }
+
+    let mut delete_targets = plan.files_to_delete.clone();
+    if opts.allow_modified_overwrite {
+        for c in &plan.conflicts {
+            if c.reason == "locally_modified_before_delete"
+                && !delete_targets.iter().any(|p| p.eq_ignore_ascii_case(&c.path))
+            {
+                delete_targets.push(c.path.clone());
+            }
+        }
+    }
+
+    let mut snapshot_targets: Vec<String> = staged_managed_to_write
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    snapshot_targets.extend(delete_targets.iter().cloned());
+    let preflight_snapshot = capture_disk_snapshot(game_dir, &snapshot_targets)?;
+
+    let tx_id = Uuid::new_v4().to_string();
+    let staging_rel = format!("{}/{}", STAGING_DIR, tx_id);
+    let backup_rel = format!("{}/{}", BACKUP_DIR, tx_id);
+    let staging_dir = game_dir.join(STAGING_DIR).join(&tx_id);
+    let download_dir = staging_dir.join("downloads");
+    let extract_dir = staging_dir.join("extracted");
+    let backup_dir = game_dir.join(BACKUP_DIR).join(&tx_id);
+    let backup_files_dir = backup_dir.join("files");
+
+    fs::create_dir_all(&download_dir)
+        .map_err(|e| format!("Failed creating staging dir: {}", e))?;
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Failed creating extract dir: {}", e))?;
+    fs::create_dir_all(&backup_files_dir)
+        .map_err(|e| format!("Failed creating backup dir: {}", e))?;
+
+    let tx_path = game_dir.join(TX_FILE);
+    let mut tx = UpdateTransactionJournal {
+        schema_version: 1,
+        tx_id: tx_id.clone(),
+        started_at: Utc::now().to_rfc3339(),
+        phase: "staging".to_string(),
+        staging_dir: staging_rel,
+        backup_dir: backup_rel,
+        previous_state: previous_state.clone(),
+        backed_up_files: Vec::new(),
+        created_managed_files: Vec::new(),
+    };
+    write_json_atomic(&tx_path, &tx)?;
+
+    let cleanup_staging_and_tx = |game_dir: &Path, staging_dir: &Path, backup_dir: &Path| {
+        if staging_dir.exists() {
+            let _ = fs::remove_dir_all(staging_dir);
+        }
+        if backup_dir.exists() {
+            let _ = fs::remove_dir_all(backup_dir);
+        }
+        let _ = fs::remove_file(game_dir.join(TX_FILE));
+        cleanup_empty_updater_dirs(game_dir);
+    };
+
+    // 1. Download & verify component ZIPs
+    let total_bytes = plan.total_download_bytes;
+    let mut downloaded_so_far: u64 = 0;
+
+    for comp_name in &plan.components_to_download {
+        let (comp, _) = component_pair(comp_name, manifest, previous_state.as_ref());
+        let official_url = match comp_name.as_str() {
+            "core" => &asset_urls.core,
+            "deps" => &asset_urls.deps,
+            _ => &asset_urls.runtime,
+        };
+        let (fetch_url, extra_host) = match rewrite_asset_url_with_mirror(
+            official_url,
+            opts.mirror_base_url.as_deref(),
+            allow_test_http,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+                return Err(e);
+            }
+        };
+        let client = match build_http_client(300, extra_host, allow_test_http) {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+                return Err(e);
+            }
+        };
+
+        let zip_dest = download_dir.join(&comp.asset);
+        let stage_msg = format!("Downloading {} ({})", comp_name, comp.asset);
+        if let Err(e) = download_verified_file(
+            &client,
+            &fetch_url,
+            &zip_dest,
+            comp.size,
+            &comp.sha256,
+            cancel_flag,
+            "enhanced",
+            &stage_msg,
+            downloaded_so_far,
+            total_bytes,
+            &progress_cb,
+        )
+        .await
+        {
+            cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+            return Err(e);
+        }
+        downloaded_so_far = downloaded_so_far.saturating_add(comp.size);
+
+        emit_progress(
+            &progress_cb,
+            "enhanced",
+            "extracting",
+            format!("Verifying and extracting {}", comp.asset),
+            downloaded_so_far,
+            total_bytes,
+        );
+        if let Err(e) =
+            verify_and_extract_component_zip(&zip_dest, comp, &extract_dir, cancel_flag)
+        {
+            cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+            return Err(e);
+        }
+    }
+
+    if cancel_flag.load(AtomicOrdering::SeqCst) {
+        cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+        return Err("Update cancelled by user".to_string());
+    }
+
+    // 2. Re-check game-running state, preflight disk SHA-256 snapshot, and Windows write/delete lock probe BEFORE touching any target file
+    if is_game_running() {
+        cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+        return Err("Cannot update while game is running. Stop the game first.".to_string());
+    }
+
+    emit_progress(
+        &progress_cb,
+        "enhanced",
+        "verifying",
+        "Checking file locks and paths",
+        downloaded_so_far,
+        total_bytes,
+    );
+    if let Err(e) = verify_disk_snapshot(game_dir, &preflight_snapshot) {
+        cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+        return Err(e);
+    }
+    for entry in &staged_managed_to_write {
+        if let Err(e) = ensure_no_symlink_or_reparse(game_dir, &entry.path)
+            .and_then(|_| probe_file_writable_unlocked(&game_dir.join(entry.path.replace('/', "\\"))))
+        {
+            cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+            return Err(e);
+        }
+    }
+    for del_rel in &delete_targets {
+        if let Err(e) = ensure_no_symlink_or_reparse(game_dir, del_rel)
+            .and_then(|_| probe_file_writable_unlocked(&game_dir.join(del_rel.replace('/', "\\"))))
+        {
+            cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+            return Err(e);
+        }
+    }
+    for seed in &staged_seeds_to_check {
+        if let Err(e) = ensure_no_symlink_or_reparse(game_dir, &seed.path) {
+            cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+            return Err(e);
+        }
+    }
+
+    // 3. Backup all existing managed files that will be replaced or deleted BEFORE modifying game_dir
+    emit_progress(
+        &progress_cb,
+        "enhanced",
+        "backing_up",
+        "Backing up existing managed files",
+        downloaded_so_far,
+        total_bytes,
+    );
+
+    let mut backed_up_set: HashSet<String> = HashSet::new();
+    for entry in &staged_managed_to_write {
+        let dest = game_dir.join(entry.path.replace('/', "\\"));
+        if dest.is_file() {
+            let rec = match copy_and_hash_backup_file(&dest, &backup_files_dir, &entry.path) {
+                Ok(r) => r,
+                Err(e) => {
+                    cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+                    return Err(e);
+                }
+            };
+            backed_up_set.insert(entry.path.to_ascii_lowercase());
+            tx.backed_up_files.push(rec);
+        } else {
+            tx.created_managed_files.push(entry.path.clone());
+        }
+    }
+
+    for del_rel in &delete_targets {
+        if backed_up_set.contains(&del_rel.to_ascii_lowercase()) {
+            continue;
+        }
+        let dest = game_dir.join(del_rel.replace('/', "\\"));
+        if dest.is_file() {
+            let rec = match copy_and_hash_backup_file(&dest, &backup_files_dir, del_rel) {
+                Ok(r) => r,
+                Err(e) => {
+                    cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+                    return Err(e);
+                }
+            };
+            tx.backed_up_files.push(rec);
+        }
+    }
+
+    tx.phase = "applying".to_string();
+    write_json_atomic(&tx_path, &tx)?;
+
+    // 4. Apply file mutations, rollback staging, AND STATE_FILE persistence while tx.phase == "applying"
+    // Any error before STATE_FILE completes triggers recover_pending_transaction compensation!
+    emit_progress(
+        &progress_cb,
+        "enhanced",
+        "applying",
+        "Installing updated files",
+        downloaded_so_far,
+        total_bytes,
+    );
+
+    let rb_stage_next = game_dir.join(format!("{}.next.{}", ROLLBACK_DIR, Uuid::new_v4()));
+    let commit_result: Result<(usize, usize, usize, InstalledEnhancedState), String> = (|| {
+        let mut files_deleted = 0usize;
+        for del_rel in &delete_targets {
+            if safe_remove_managed_file(game_dir, del_rel)? {
+                files_deleted += 1;
+            }
+        }
+
+        let mut files_written = 0usize;
+        for entry in &staged_managed_to_write {
+            let staged_src = extract_dir.join(entry.path.replace('/', "\\"));
+            let dest = game_dir.join(entry.path.replace('/', "\\"));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("Failed creating target dir {}: {}", parent.display(), e)
+                })?;
+            }
+            fs::rename(&staged_src, &dest).map_err(|e| {
+                format!(
+                    "Failed swapping staged file {} -> {}: {}",
+                    staged_src.display(),
+                    dest.display(),
+                    e
+                )
+            })?;
+            files_written += 1;
+        }
+
+        for dir in &plan.ensure_dirs {
+            ensure_dir_safe_for_create(game_dir, dir)?;
+        }
+
+        let mut seed_created = 0usize;
+        for seed in &staged_seeds_to_check {
+            let dest = game_dir.join(seed.path.replace('/', "\\"));
+            if dest.exists() {
+                continue;
+            }
+            let staged_src = extract_dir.join(seed.path.replace('/', "\\"));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("Failed creating seed dir {}: {}", parent.display(), e)
+                })?;
+            }
+            fs::rename(&staged_src, &dest).map_err(|e| {
+                format!(
+                    "Failed placing seed file {} -> {}: {}",
+                    staged_src.display(),
+                    dest.display(),
+                    e
+                )
+            })?;
+            seed_created += 1;
+        }
+
+        emit_progress(
+            &progress_cb,
+            "enhanced",
+            "committing",
+            "Finalizing installation state",
+            downloaded_so_far,
+            total_bytes,
+        );
+
+        let rb_dir = game_dir.join(ROLLBACK_DIR);
+        copy_dir_recursive(&backup_files_dir, &rb_stage_next.join("files"))?;
+        if rb_dir.exists() {
+            let _ = fs::remove_dir_all(&rb_dir);
+        }
+        fs::rename(&rb_stage_next, &rb_dir).map_err(|e| {
+            let _ = fs::remove_dir_all(&rb_stage_next);
+            format!("Failed committing rollback directory: {}", e)
+        })?;
+
+        let rollback_snapshot = RollbackSnapshot {
+            schema_version: 1,
+            tx_id: tx_id.clone(),
+            committed_at: Utc::now().to_rfc3339(),
+            target_build_id: manifest.build_id,
+            target_tag: manifest.tag.clone(),
+            previous_state: previous_state.clone(),
+            restored_files: tx.backed_up_files.clone(),
+            added_files: tx.created_managed_files.clone(),
+        };
+        write_json_atomic(&game_dir.join(ROLLBACK_FILE), &rollback_snapshot)?;
+
+        let installed_state = build_installed_state(manifest);
+        write_json_atomic(&game_dir.join(STATE_FILE), &installed_state)?;
+
+        Ok((files_written, files_deleted, seed_created, installed_state))
+    })();
+
+    let (files_written, files_deleted, seed_created, installed_state) = match commit_result {
+        Ok(res) => res,
+        Err(commit_err) => {
+            if rb_stage_next.exists() {
+                let _ = fs::remove_dir_all(&rb_stage_next);
+            }
+            let _ = recover_pending_transaction(game_dir);
+            return Err(commit_err);
+        }
+    };
+
+    // 5. Transition tx journal to "committed" BEFORE removing staging_dir & backup_dir, and delete tx.json LAST
+    tx.phase = "committed".to_string();
+    write_json_atomic(&tx_path, &tx)?;
+
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    let _ = fs::remove_file(&tx_path);
+    cleanup_empty_updater_dirs(game_dir);
+
+    let instance = upsert_enhanced_instance(
+        launcher_data,
+        game_dir,
+        opts.custom_instance_name,
+        &core_jar,
+        opts.target_instance_id.as_deref(),
+        opts.bind_enhanced_core,
+    );
+
+    emit_progress(
+        &progress_cb,
+        "enhanced",
+        "done",
+        format!("Installed Enhanced {} (build {})", manifest.tag, manifest.build_id),
+        total_bytes,
+        total_bytes,
+    );
+
+    Ok(EnhancedApplyResult {
+        mode: plan.mode,
+        applied_build_id: manifest.build_id,
+        applied_tag: manifest.tag.clone(),
+        installed_state,
+        instance,
+        launcher_data: launcher_data.clone(),
+        components_downloaded: plan.components_to_download,
+        files_written,
+        files_deleted,
+        seed_files_created: seed_created,
+        seed_files_preserved: plan.seed_files_preserved.len(),
+        rollback_available: true,
+    })
+}
+
+pub fn upsert_enhanced_instance(
+    launcher_data: &mut LauncherData,
+    game_dir: &Path,
+    custom_name: Option<String>,
+    core_jar: &str,
+    target_instance_id: Option<&str>,
+    bind_enhanced_core: bool,
+) -> GameInstance {
+    let gd_str = game_dir.to_string_lossy().to_string();
+    let has_any_for_dir = launcher_data
+        .instances
+        .iter()
+        .any(|i| i.game_dir.eq_ignore_ascii_case(&gd_str));
+
+    if has_any_for_dir {
+        if let Some(tid) = target_instance_id {
+            if let Some(targeted) = launcher_data
+                .instances
+                .iter_mut()
+                .find(|i| i.id == tid && i.game_dir.eq_ignore_ascii_case(&gd_str))
+            {
+                if bind_enhanced_core {
+                    targeted.selected_core_jar = Some(core_jar.to_string());
+                }
+                storage::merge_discovered_mods(targeted);
+                let cloned = targeted.clone();
+                launcher_data.active_instance_id = Some(cloned.id.clone());
+                return cloned;
+            }
+        }
+
+        // Fall back to returning the existing instance for `game_dir` unchanged
+        let existing = launcher_data
+            .instances
+            .iter()
+            .find(|i| i.game_dir.eq_ignore_ascii_case(&gd_str))
+            .cloned()
+            .expect("has_any_for_dir was true");
+        if launcher_data.active_instance_id.is_none() {
+            launcher_data.active_instance_id = Some(existing.id.clone());
+        }
+        return existing;
+    }
+
+    let inst = storage::build_enhanced_instance_from_dir(game_dir, custom_name, Some(core_jar));
+    launcher_data.active_instance_id = Some(inst.id.clone());
+    launcher_data.instances.push(inst.clone());
+    inst
+}
+
+// === Independent Launcher Self-Update ===
+
+pub async fn stage_launcher_update_to_path<F>(
+    current_exe: &Path,
+    manifest: &LauncherManifest,
+    asset_url: &str,
+    mirror_base_url: Option<&str>,
+    cancel_flag: &AtomicBool,
+    endpoints: &EndpointConfig,
+    progress_cb: F,
+) -> Result<(PathBuf, PathBuf), String>
+where
+    F: Fn(&UpdaterProgressEvent),
+{
+    validate_launcher_manifest(manifest)?;
+    let allow_test_http = endpoints.allows_test_http();
+    let (fetch_url, extra_host) =
+        rewrite_asset_url_with_mirror(asset_url, mirror_base_url, allow_test_http)?;
+    let client = build_http_client(300, extra_host, allow_test_http)?;
+
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(LAUNCHER_EXE_ASSET);
+    let exe_parent = current_exe
+        .parent()
+        .ok_or_else(|| "Current exe has no parent directory".to_string())?;
+    fs::create_dir_all(exe_parent)
+        .map_err(|e| format!("Failed creating exe dir {}: {}", exe_parent.display(), e))?;
+
+    let update_tx_id = Uuid::new_v4().to_string();
+    let staged_new = exe_parent.join(format!("{}.new.{}", exe_name, update_tx_id));
+    let backup_old = exe_parent.join(format!("{}.selfupdate-{}.bak", exe_name, update_tx_id));
+
+    download_verified_file(
+        &client,
+        &fetch_url,
+        &staged_new,
+        manifest.size,
+        &manifest.sha256,
+        cancel_flag,
+        "launcher",
+        format!("Downloading {} {}", manifest.asset, manifest.tag).as_str(),
+        0,
+        manifest.size,
+        &progress_cb,
+    )
+    .await?;
+
+    emit_progress(
+        &progress_cb,
+        "launcher",
+        "verifying",
+        "Verified launcher binary SHA-256",
+        manifest.size,
+        manifest.size,
+    );
+
+    Ok((staged_new, backup_old))
+}
+
+fn ps_single_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+pub fn build_windows_self_update_script(
+    current_exe: &Path,
+    staged_new: &Path,
+    backup_old: &Path,
+    pid: u32,
+) -> String {
+    let cur = ps_single_quote(&current_exe.to_string_lossy());
+    let new = ps_single_quote(&staged_new.to_string_lossy());
+    let bak = ps_single_quote(&backup_old.to_string_lossy());
+    let backup_name = backup_old
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let cleanup_arg = ps_single_quote(&format!("{}{}", SELF_UPDATE_CLEANUP_ARG_PREFIX, backup_name));
+
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $pidToWait = {pid}\n\
+         $cur = '{cur}'\n\
+         $new = '{new}'\n\
+         $bak = '{bak}'\n\
+         $cleanupArg = '{cleanup_arg}'\n\
+         for ($i = 0; $i -lt 300; $i++) {{\n\
+           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\n\
+           Start-Sleep -Milliseconds 100\n\
+         }}\n\
+         Start-Sleep -Milliseconds 200\n\
+         $launched = $false\n\
+         for ($attempt = 0; $attempt -lt 15; $attempt++) {{\n\
+           $swapSucceeded = $false\n\
+           try {{\n\
+             if (Test-Path -LiteralPath $cur) {{\n\
+               if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Force -ErrorAction Stop }}\n\
+               Move-Item -LiteralPath $cur -Destination $bak -Force -ErrorAction Stop\n\
+             }}\n\
+             Move-Item -LiteralPath $new -Destination $cur -Force -ErrorAction Stop\n\
+             $swapSucceeded = $true\n\
+             $proc = Start-Process -FilePath $cur -ArgumentList $cleanupArg -PassThru -ErrorAction Stop\n\
+             if ($null -eq $proc) {{ throw 'Start-Process returned null' }}\n\
+             for ($w = 0; $w -lt 10; $w++) {{\n\
+               Start-Sleep -Milliseconds 150\n\
+               if ($proc.HasExited) {{\n\
+                 if ($proc.ExitCode -ne 0) {{\n\
+                   throw \"Relaunched process exited immediately with code $($proc.ExitCode)\"\n\
+                 }}\n\
+                 break\n\
+               }}\n\
+             }}\n\
+             $launched = $true\n\
+             break\n\
+           }} catch {{\n\
+             if ((Test-Path -LiteralPath $cur) -and (Test-Path -LiteralPath $bak)) {{\n\
+               $failedCur = \"$cur.failed\"\n\
+               if (Test-Path -LiteralPath $failedCur) {{ Remove-Item -LiteralPath $failedCur -Force -ErrorAction SilentlyContinue }}\n\
+               Move-Item -LiteralPath $cur -Destination $failedCur -Force -ErrorAction SilentlyContinue\n\
+             }}\n\
+             if ((-not (Test-Path -LiteralPath $cur)) -and (Test-Path -LiteralPath $bak)) {{\n\
+               Move-Item -LiteralPath $bak -Destination $cur -Force -ErrorAction SilentlyContinue\n\
+             }}\n\
+             if ($swapSucceeded) {{ break }}\n\
+             Start-Sleep -Milliseconds 200\n\
+           }}\n\
+         }}\n\
+         if (-not $launched) {{\n\
+           if ((-not (Test-Path -LiteralPath $cur)) -and (Test-Path -LiteralPath $bak)) {{\n\
+             Move-Item -LiteralPath $bak -Destination $cur -Force -ErrorAction SilentlyContinue\n\
+           }}\n\
+         }}\n"
+    )
+}
+
+#[cfg(windows)]
+fn spawn_windows_self_update_helper(
+    current_exe: &Path,
+    staged_new: &Path,
+    backup_old: &Path,
+    pid: u32,
+) -> Result<(), String> {
+    let script = build_windows_self_update_script(current_exe, staged_new, backup_old, pid);
+
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-EncodedCommand",
+        &encoded,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed spawning launcher self-update helper: {}", e))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn spawn_windows_self_update_helper(
+    _current_exe: &Path,
+    _staged_new: &Path,
+    _backup_old: &Path,
+    _pid: u32,
+) -> Result<(), String> {
+    Err("Launcher self-update swap helper is Windows-only".to_string())
+}
+
+pub async fn apply_launcher_self_update(
+    app: Option<&AppHandle>,
+    manifest: &LauncherManifest,
+    asset_url: &str,
+    mirror_base_url: Option<String>,
+    cancel_flag: &AtomicBool,
+) -> Result<LauncherSelfUpdateResult, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Cannot resolve current executable path: {}", e))?;
+    let progress_cb = app_progress_emitter(app);
+    let (staged_new, backup_old) = stage_launcher_update_to_path(
+        &current_exe,
+        manifest,
+        asset_url,
+        mirror_base_url.as_deref(),
+        cancel_flag,
+        &EndpointConfig::official(),
+        &progress_cb,
+    )
+    .await?;
+
+    spawn_windows_self_update_helper(&current_exe, &staged_new, &backup_old, std::process::id())?;
+
+    emit_progress(
+        &progress_cb,
+        "launcher",
+        "done",
+        format!("Restarting into RajaLauncher {}", manifest.tag),
+        manifest.size,
+        manifest.size,
+    );
+
+    Ok(LauncherSelfUpdateResult {
+        version: manifest.version.clone(),
+        tag: manifest.tag.clone(),
+        staged_new_path: staged_new.to_string_lossy().to_string(),
+        backup_path: backup_old.to_string_lossy().to_string(),
+        relaunch_spawned: true,
+    })
+}
+
+pub fn parse_self_update_cleanup_arg<I: IntoIterator<Item = String>>(args: I) -> Option<String> {
+    let mut iter = args.into_iter();
+    let _exe = iter.next();
+    for raw in iter {
+        if let Some(rest) = raw.trim().strip_prefix(SELF_UPDATE_CLEANUP_ARG_PREFIX) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn cleanup_scoped_launcher_backup_in_dir(
+    dir: &Path,
+    expected_exe_name: &str,
+    backup_file_name: &str,
+) -> Result<bool, String> {
+    if expected_exe_name.is_empty() {
+        return Err("Expected executable name is empty".to_string());
+    }
+    if backup_file_name.is_empty()
+        || backup_file_name.contains('/')
+        || backup_file_name.contains('\\')
+        || backup_file_name.contains(':')
+        || backup_file_name.contains("..")
+        || backup_file_name.contains('\0')
+    {
+        return Err(format!(
+            "Invalid self-update backup file name '{}'",
+            backup_file_name
+        ));
+    }
+
+    let prefix = format!("{}.selfupdate-", expected_exe_name);
+    let tx_id = backup_file_name
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(".bak"))
+        .ok_or_else(|| {
+            format!(
+                "Backup file name '{}' does not match scoped pattern '{}.selfupdate-<tx_id>.bak'",
+                backup_file_name, expected_exe_name
+            )
+        })?;
+    if !is_valid_tx_id(tx_id) {
+        return Err(format!(
+            "Invalid self-update transaction ID in backup file name '{}'",
+            backup_file_name
+        ));
+    }
+
+    let target = dir.join(backup_file_name);
+    match fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "Failed inspecting self-update backup {}: {}",
+            target.display(),
+            e
+        )),
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(format!(
+                    "Refusing to remove non-regular or symlink self-update backup {}",
+                    target.display()
+                ));
+            }
+            fs::remove_file(&target).map_err(|e| {
+                format!(
+                    "Failed removing self-update backup {}: {}",
+                    target.display(),
+                    e
+                )
+            })?;
+            Ok(true)
+        }
+    }
+}
+
+pub fn cleanup_self_update_backup_after_ui_ready(backup_file_name: &str) -> Result<bool, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Cannot resolve current executable path: {}", e))?;
+    let dir = current_exe
+        .parent()
+        .ok_or_else(|| "Current exe has no parent directory".to_string())?;
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Current exe has no valid file name".to_string())?;
+    cleanup_scoped_launcher_backup_in_dir(dir, exe_name, backup_file_name)
+}
+
+// === Comprehensive Offline Tests ===
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn sha256_bytes_hex(bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default();
+            for (name, data) in entries {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn make_entry(path: &str, bytes: &[u8]) -> ManifestFileEntry {
+        ManifestFileEntry {
+            path: path.to_string(),
+            sha256: sha256_bytes_hex(bytes),
+            size: bytes.len() as u64,
+        }
+    }
+
+    fn spawn_mock_http_server(
+        routes: HashMap<String, (u16, String, Vec<u8>)>,
+        chunked_delay_ms: u64,
+    ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit_count = Arc::new(AtomicUsize::new(0));
+        let hit_clone = hit_count.clone();
+        listener.set_nonblocking(false).unwrap();
+
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                if path == "/__stop__" {
+                    let mut s = stream;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    break;
+                }
+                hit_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut s = stream;
+                if let Some((status, ctype, body)) = routes.get(&path) {
+                    let header = format!(
+                        "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status,
+                        ctype,
+                        body.len()
+                    );
+                    let _ = s.write_all(header.as_bytes());
+                    if chunked_delay_ms > 0 && body.len() > 4 {
+                        let mid = body.len() / 2;
+                        let _ = s.write_all(&body[..mid]);
+                        let _ = s.flush();
+                        thread::sleep(Duration::from_millis(chunked_delay_ms));
+                        let _ = s.write_all(&body[mid..]);
+                    } else {
+                        let _ = s.write_all(body);
+                    }
+                    let _ = s.flush();
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                    );
+                }
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), hit_count, handle)
+    }
+
+    fn stop_mock_server(base_url: &str, handle: thread::JoinHandle<()>) {
+        let addr = base_url.strip_prefix("http://").unwrap();
+        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
+            let _ = s.write_all(b"GET /__stop__ HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        }
+        let _ = handle.join();
+    }
+
+    fn finalize_test_component(mut comp: EnhancedComponentManifest) -> EnhancedComponentManifest {
+        let fl = compute_component_file_list_sha256(&comp);
+        comp.version = fl[..12].to_string();
+        comp.file_list_sha256 = Some(fl);
+        comp
+    }
+
+    fn build_synthetic_release_routes(
+        base_url: &str,
+        tag: &str,
+        build_id: u64,
+        game_version: &str,
+        core_files: &[(&str, &[u8])],
+        deps_seeds: &[(&str, &[u8])],
+        deps_files: &[(&str, &[u8])],
+        runtime_files: &[(&str, &[u8])],
+        ensure_dirs: Vec<String>,
+        _core_ver: &str,
+        _deps_ver: &str,
+        _runtime_ver: &str,
+    ) -> (EnhancedManifest, EnhancedAssetUrls, HashMap<String, (u16, String, Vec<u8>)>) {
+        let core_zip = build_zip_bytes(core_files);
+        let mut deps_zip_entries = Vec::new();
+        deps_zip_entries.extend_from_slice(deps_files);
+        deps_zip_entries.extend_from_slice(deps_seeds);
+        let deps_zip = build_zip_bytes(&deps_zip_entries);
+        let runtime_zip = build_zip_bytes(runtime_files);
+
+        let core_jar_path = core_files
+            .iter()
+            .map(|(p, _)| *p)
+            .find(|p| p.starts_with("lib/beatoraja") && p.ends_with(".jar"))
+            .map(|p| p.to_string());
+
+        let core_comp = finalize_test_component(EnhancedComponentManifest {
+            version: String::new(),
+            asset: format!("beatoraja-enhanced-core-{}.zip", tag),
+            size: core_zip.len() as u64,
+            sha256: sha256_bytes_hex(&core_zip),
+            file_list_sha256: None,
+            core_jar_path,
+            managed_files: core_files.iter().map(|(p, b)| make_entry(p, b)).collect(),
+            seed_files: vec![],
+            preserve_paths: vec![],
+            ensure_dirs: vec![],
+        });
+        let deps_comp = finalize_test_component(EnhancedComponentManifest {
+            version: String::new(),
+            asset: format!("beatoraja-enhanced-deps-{}.zip", tag),
+            size: deps_zip.len() as u64,
+            sha256: sha256_bytes_hex(&deps_zip),
+            file_list_sha256: None,
+            core_jar_path: None,
+            managed_files: deps_files.iter().map(|(p, b)| make_entry(p, b)).collect(),
+            seed_files: deps_seeds.iter().map(|(p, b)| make_entry(p, b)).collect(),
+            preserve_paths: vec![],
+            ensure_dirs: vec![],
+        });
+        let runtime_comp = finalize_test_component(EnhancedComponentManifest {
+            version: String::new(),
+            asset: format!("beatoraja-enhanced-runtime-{}.zip", tag),
+            size: runtime_zip.len() as u64,
+            sha256: sha256_bytes_hex(&runtime_zip),
+            file_list_sha256: None,
+            core_jar_path: None,
+            managed_files: runtime_files.iter().map(|(p, b)| make_entry(p, b)).collect(),
+            seed_files: vec![],
+            preserve_paths: CLIENT_PRESERVE_PATHS.iter().map(|s| s.to_string()).collect(),
+            ensure_dirs: vec![],
+        });
+
+        let manifest = EnhancedManifest {
+            schema_version: 1,
+            channel: ENHANCED_CHANNEL.to_string(),
+            repo: ENHANCED_REPO.to_string(),
+            platform: PLATFORM_WIN_X64.to_string(),
+            tag: tag.to_string(),
+            build_id,
+            game_version: game_version.to_string(),
+            commit_sha: "a".repeat(40),
+            published_at: "2026-12-16T00:00:00Z".to_string(),
+            min_launcher_version: "0.2.0".to_string(),
+            components: EnhancedComponents {
+                core: core_comp,
+                deps: deps_comp,
+                runtime: runtime_comp,
+            },
+            protected_paths: CLIENT_PROTECTED_PATHS.iter().map(|s| s.to_string()).collect(),
+            ensure_dirs,
+            notes: Some("test release".to_string()),
+        };
+
+        let core_path = format!("/assets/{}", manifest.components.core.asset);
+        let deps_path = format!("/assets/{}", manifest.components.deps.asset);
+        let runtime_path = format!("/assets/{}", manifest.components.runtime.asset);
+        let manifest_path = format!("/assets/{}/enhanced-manifest.json", tag);
+
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let releases_json = serde_json::json!([{
+            "tag_name": tag,
+            "draft": false,
+            "prerelease": false,
+            "body": "release notes",
+            "html_url": format!("{}/releases/{}", base_url, tag),
+            "assets": [
+                {
+                    "name": ENHANCED_MANIFEST_ASSET,
+                    "browser_download_url": format!("{}{}", base_url, manifest_path),
+                    "size": manifest_bytes.len() as u64
+                },
+                {
+                    "name": manifest.components.core.asset,
+                    "browser_download_url": format!("{}{}", base_url, core_path),
+                    "size": core_zip.len() as u64
+                },
+                {
+                    "name": manifest.components.deps.asset,
+                    "browser_download_url": format!("{}{}", base_url, deps_path),
+                    "size": deps_zip.len() as u64
+                },
+                {
+                    "name": manifest.components.runtime.asset,
+                    "browser_download_url": format!("{}{}", base_url, runtime_path),
+                    "size": runtime_zip.len() as u64
+                }
+            ]
+        }]);
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/repos/{}/releases?per_page=20", ENHANCED_REPO),
+            (
+                200,
+                "application/json".to_string(),
+                serde_json::to_vec(&releases_json).unwrap(),
+            ),
+        );
+        routes.insert(
+            manifest_path,
+            (200, "application/json".to_string(), manifest_bytes),
+        );
+        routes.insert(core_path, (200, "application/zip".to_string(), core_zip));
+        routes.insert(deps_path, (200, "application/zip".to_string(), deps_zip));
+        routes.insert(
+            runtime_path,
+            (200, "application/zip".to_string(), runtime_zip),
+        );
+
+        let asset_urls = EnhancedAssetUrls {
+            core: format!("{}/assets/{}", base_url, manifest.components.core.asset),
+            deps: format!("{}/assets/{}", base_url, manifest.components.deps.asset),
+            runtime: format!("{}/assets/{}", base_url, manifest.components.runtime.asset),
+        };
+
+        (manifest, asset_urls, routes)
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Runtime::new().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn scenario_1_empty_dir_fresh_install_and_instance_defaults() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s1-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let jar_bytes = b"CORE_JAR_V1";
+        let dep_bytes = b"DEP_LIB_V1";
+        let rt_bytes = b"JAVA_EXE_V1";
+        let font_bytes = b"FONT_TTF";
+        let folder_bytes = b"{\"folders\":[]}";
+        let license_bytes = b"GPL-3.0";
+        let readme_bytes = b"# beatoraja Enhanced";
+        let manual_bytes = b"<html>manual</html>";
+
+        let core_files = [("lib/beatoraja-0.9.0.jar", &jar_bytes[..])];
+        let core_seeds = [
+            ("font/VL-Gothic-Regular.ttf", &font_bytes[..]),
+            ("folder/default.json", &folder_bytes[..]),
+            ("LICENSE", &license_bytes[..]),
+            ("README.md", &readme_bytes[..]),
+            ("manual/index.html", &manual_bytes[..]),
+        ];
+        let deps_files = [("lib/gdx-1.12.jar", &dep_bytes[..])];
+        let runtime_files = [("runtime/bin/java.exe", &rt_bytes[..])];
+        let ensure_dirs = vec![
+            "table".to_string(),
+            "skin".to_string(),
+            "folder".to_string(),
+            "ir".to_string(),
+            "mod".to_string(),
+        ];
+
+        let (base_url2, manifest, asset_urls, _, handle2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b10",
+                    10,
+                    "0.9.0",
+                    &core_files,
+                    &core_seeds,
+                    &deps_files,
+                    &runtime_files,
+                    ensure_dirs,
+                    "0.9.0-b10",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+
+        let endpoints = EndpointConfig {
+            api_base_url: base_url2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let checked = check_enhanced_update_with_endpoints(Some(&tmp), false, &endpoints)
+            .await
+            .unwrap();
+        assert!(checked.update_available);
+        assert_eq!(checked.manifest.build_id, 10);
+
+        let plan = plan_enhanced_install_or_update(&tmp, &manifest).unwrap();
+        assert_eq!(plan.mode, "fresh_install");
+        assert_eq!(plan.components_to_download, vec!["core", "deps", "runtime"]);
+
+        let mut data = LauncherData::default();
+        let cancel = AtomicBool::new(false);
+        let res = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &manifest,
+            &asset_urls,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: Some("Enhanced".to_string()),
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &endpoints,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        stop_mock_server(&base_url2, handle2);
+
+        assert_eq!(res.mode, "fresh_install");
+        assert!(tmp.join("font/VL-Gothic-Regular.ttf").is_file());
+        assert!(tmp.join("folder/default.json").is_file());
+        assert!(tmp.join("LICENSE").is_file());
+        assert!(tmp.join("README.md").is_file());
+        assert!(tmp.join("manual/index.html").is_file());
+        assert!(tmp.join("table").is_dir());
+        assert!(tmp.join("skin").is_dir());
+        assert!(tmp.join("ir").is_dir());
+        assert!(tmp.join("mod").is_dir());
+        assert!(tmp.join(STATE_FILE).is_file());
+        assert!(!tmp.join(TX_FILE).exists());
+
+        // Verify seedFiles NEVER end up in managedFiles
+        assert!(res
+            .installed_state
+            .components
+            .core
+            .managed_files
+            .iter()
+            .chain(res.installed_state.components.deps.managed_files.iter())
+            .all(|m| !m.path.contains("LICENSE")
+                && m.path != "README.md"
+                && !m.path.starts_with("manual/")
+                && !m.path.starts_with("font/")));
+
+        assert_eq!(
+            res.instance.selected_core_jar.as_deref(),
+            Some("lib/beatoraja-0.9.0.jar")
+        );
+        assert_eq!(res.instance.runtime_mode, "bundled");
+        assert_eq!(res.instance.jvm_max_mem_mb, 4096);
+        assert_eq!(res.instance.gc_preset, "auto-zgc");
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+    fn run_mock_server_with_routes(
+        routes: HashMap<String, (u16, String, Vec<u8>)>,
+        chunk_delay_ms: u64,
+    ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        spawn_mock_http_server(routes, chunk_delay_ms)
+    }
+
+    fn build_routes_for_server(
+        routes_builder: impl FnOnce(&str) -> (EnhancedManifest, EnhancedAssetUrls, HashMap<String, (u16, String, Vec<u8>)>),
+        chunk_delay_ms: u64,
+    ) -> (
+        String,
+        EnhancedManifest,
+        EnhancedAssetUrls,
+        Arc<AtomicUsize>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let (manifest, asset_urls, routes) = routes_builder(&base_url);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req = String::new();
+                if reader.read_line(&mut req).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).is_err() || l.trim().is_empty() {
+                        break;
+                    }
+                }
+                let p = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                if p == "/__stop__" {
+                    break;
+                }
+                hits_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut s = stream;
+                if let Some((code, ct, body)) = routes.get(&p) {
+                    let hdr = format!(
+                        "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        code,
+                        ct,
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    if chunk_delay_ms > 0 && body.len() > 8 {
+                        for chunk in body.chunks(std::cmp::max(1, body.len() / 6)) {
+                            let _ = s.write_all(chunk);
+                            let _ = s.flush();
+                            thread::sleep(Duration::from_millis(chunk_delay_ms));
+                        }
+                    } else {
+                        let _ = s.write_all(body);
+                    }
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+
+        (base_url, manifest, asset_urls, hits, handle)
+    }
+
+    #[test]
+    fn scenario_2_same_filename_core_update_downloads_only_core_and_preserves_seed_files() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s2-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let jar_v1 = b"CORE_JAR_BUILD_1";
+        let jar_v2 = b"CORE_JAR_BUILD_2";
+        let dep_v1 = b"DEP_V1";
+        let rt_v1 = b"RT_V1";
+        let seed_v1 = b"DEFAULT_SEED_FOLDER";
+        let seed_readme_v1 = b"DEFAULT_SEED_README";
+        let seed_manual_v1 = b"DEFAULT_SEED_MANUAL";
+        let user_edited_seed = b"USER_EDITED_FOLDER_JSON";
+
+        // V1 install
+        let (base1, m1, urls1, _, srv1) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", jar_v1)],
+                    &[
+                        ("folder/default.json", seed_v1),
+                        ("README.md", seed_readme_v1),
+                        ("manual/index.html", seed_manual_v1),
+                    ],
+                    &[("lib/deps.jar", dep_v1)],
+                    &[("runtime/bin/java.exe", rt_v1)],
+                    vec!["folder".to_string()],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let mut data = LauncherData::default();
+        let cancel = AtomicBool::new(false);
+        let ep1 = EndpointConfig {
+            api_base_url: base1.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m1,
+            &urls1,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base1, srv1);
+
+        // User edits seedFiles
+        fs::write(tmp.join("folder/default.json"), user_edited_seed).unwrap();
+        let user_readme = b"USER_CUSTOM_README";
+        let user_manual = b"USER_CUSTOM_MANUAL";
+        fs::write(tmp.join("README.md"), user_readme).unwrap();
+        fs::create_dir_all(tmp.join("manual")).unwrap();
+        fs::write(tmp.join("manual/index.html"), user_manual).unwrap();
+
+        // V2 core-only update (same jar filename, deps unchanged!)
+        let (base2, m2, urls2, hits2, srv2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", jar_v2)],
+                    &[
+                        ("folder/default.json", seed_v1),
+                        ("README.md", seed_readme_v1),
+                        ("manual/index.html", seed_manual_v1),
+                    ],
+                    &[("lib/deps.jar", dep_v1)],
+                    &[("runtime/bin/java.exe", rt_v1)],
+                    vec!["folder".to_string()],
+                    "0.9.0-b2",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let plan = plan_enhanced_install_or_update(&tmp, &m2).unwrap();
+        assert_eq!(plan.mode, "upgrade");
+        assert_eq!(plan.components_to_download, vec!["core"]);
+        assert_eq!(
+            plan.seed_files_preserved,
+            vec!["folder/default.json", "README.md", "manual/index.html"]
+        );
+
+        let res2 = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base2, srv2);
+
+        assert_eq!(res2.components_downloaded, vec!["core"]);
+        assert_eq!(hits2.load(AtomicOrdering::SeqCst), 1); // Only core.zip downloaded
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), jar_v2);
+        assert_eq!(fs::read(tmp.join("folder/default.json")).unwrap(), user_edited_seed);
+        assert_eq!(fs::read(tmp.join("README.md")).unwrap(), user_readme);
+        assert_eq!(fs::read(tmp.join("manual/index.html")).unwrap(), user_manual);
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn scenario_3_runtime_only_update_preserves_everything_and_docs() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s3-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("runtime/everything")).unwrap();
+        fs::write(tmp.join("runtime/everything/Everything.exe"), b"EVERYTHING_BIN").unwrap();
+        fs::write(tmp.join("runtime/LICENSE"), b"USER_RUNTIME_LICENSE").unwrap();
+        fs::write(tmp.join("runtime/readme.txt"), b"USER_RUNTIME_README").unwrap();
+
+        let jar_v1 = b"CORE_1";
+        let dep_v1 = b"DEP_1";
+        let rt_v1 = b"JAVA_21_0_4";
+        let rt_v2 = b"JAVA_21_0_5";
+
+        let (base1, m1, urls1, _, srv1) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", jar_v1)],
+                    &[],
+                    &[("lib/deps.jar", dep_v1)],
+                    &[("runtime/bin/java.exe", rt_v1)],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "21.0.4",
+                )
+            },
+            0,
+        );
+        let mut data = LauncherData::default();
+        let cancel = AtomicBool::new(false);
+        let ep1 = EndpointConfig {
+            api_base_url: base1.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m1,
+            &urls1,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base1, srv1);
+
+        let (base2, m2, urls2, hits2, srv2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", jar_v1)],
+                    &[],
+                    &[("lib/deps.jar", dep_v1)],
+                    &[("runtime/bin/java.exe", rt_v2)],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let res2 = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base2, srv2);
+
+        assert_eq!(res2.components_downloaded, vec!["runtime"]);
+        assert_eq!(hits2.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(fs::read(tmp.join("runtime/bin/java.exe")).unwrap(), rt_v2);
+        assert_eq!(
+            fs::read(tmp.join("runtime/everything/Everything.exe")).unwrap(),
+            b"EVERYTHING_BIN"
+        );
+        assert_eq!(
+            fs::read(tmp.join("runtime/LICENSE")).unwrap(),
+            b"USER_RUNTIME_LICENSE"
+        );
+        assert_eq!(
+            fs::read(tmp.join("runtime/readme.txt")).unwrap(),
+            b"USER_RUNTIME_README"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn scenario_4_deps_update_adds_new_removes_deprecated_keeps_custom_and_legacy_cores() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s4-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::write(tmp.join("lib/user-custom.jar"), b"USER_CUSTOM_LIB").unwrap();
+        fs::write(tmp.join("beatoraja.jar"), b"LEGACY_STOCK_CORE").unwrap();
+
+        let jar_v1 = b"CORE_1";
+        let old_dep = b"OLD_DEP_JAR";
+        let keep_dep = b"KEEP_DEP_JAR";
+        let new_dep = b"NEW_DEP_JAR";
+        let rt_v1 = b"RT_1";
+
+        let (base1, m1, urls1, _, srv1) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", jar_v1)],
+                    &[],
+                    &[
+                        ("lib/old-dep.jar", old_dep),
+                        ("lib/keep-dep.jar", keep_dep),
+                    ],
+                    &[("runtime/bin/java.exe", rt_v1)],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let mut data = LauncherData::default();
+        let cancel = AtomicBool::new(false);
+        let ep1 = EndpointConfig {
+            api_base_url: base1.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m1,
+            &urls1,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base1, srv1);
+
+        let (base2, m2, urls2, _, srv2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", jar_v1)],
+                    &[],
+                    &[
+                        ("lib/keep-dep.jar", keep_dep),
+                        ("lib/new-dep.jar", new_dep),
+                    ],
+                    &[("runtime/bin/java.exe", rt_v1)],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.1",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let plan = plan_enhanced_install_or_update(&tmp, &m2).unwrap();
+        assert_eq!(plan.files_to_delete, vec!["lib/old-dep.jar"]);
+        assert_eq!(plan.files_to_create, vec!["lib/new-dep.jar"]);
+
+        let res2 = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base2, srv2);
+
+        assert_eq!(res2.components_downloaded, vec!["deps"]);
+        assert!(!tmp.join("lib/old-dep.jar").exists());
+        assert_eq!(fs::read(tmp.join("lib/new-dep.jar")).unwrap(), new_dep);
+        assert_eq!(fs::read(tmp.join("lib/user-custom.jar")).unwrap(), b"USER_CUSTOM_LIB");
+        assert_eq!(fs::read(tmp.join("beatoraja.jar")).unwrap(), b"LEGACY_STOCK_CORE");
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn scenario_5_mixed_dir_adoption_blocks_silent_overwrite_then_adopts_and_rolls_back() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s5-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("runtime/everything")).unwrap();
+        let old_desout_jar = b"OLD_MIXED_CORE_JAR";
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), old_desout_jar).unwrap();
+        fs::write(tmp.join("config_sys.json"), b"{\"audio\":1}").unwrap();
+        fs::write(tmp.join("runtime/everything/Everything.exe"), b"EV_BIN").unwrap();
+        // Write a minimal legacy core JAR so preservedLegacyCores sees it
+        let legacy_zip = build_zip_bytes(&[("bms/player/beatoraja/MainLoader.class", b"CLASS")]);
+        fs::write(tmp.join("beatoraja.jar"), &legacy_zip).unwrap();
+
+        let new_core = b"NEW_ENHANCED_CORE";
+        let new_dep = b"NEW_ENHANCED_DEP";
+        let new_rt = b"NEW_ENHANCED_RT";
+
+        let (base, m, urls, _, srv) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b5",
+                    5,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", new_core)],
+                    &[],
+                    &[("lib/new-dep.jar", new_dep)],
+                    &[("runtime/bin/java.exe", new_rt)],
+                    vec![],
+                    "0.9.0-b5",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let ep = EndpointConfig {
+            api_base_url: base.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let plan = plan_enhanced_install_or_update(&tmp, &m).unwrap();
+        assert_eq!(plan.mode, "first_adoption_needs_confirm");
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].path, "lib/beatoraja-0.9.0.jar");
+        assert_eq!(plan.preserved_legacy_cores, vec!["beatoraja.jar"]);
+
+        let mut data = LauncherData::default();
+        let cancel = AtomicBool::new(false);
+
+        // Silent overwrite must fail closed
+        let blocked = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m,
+            &urls,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep,
+            |_| {},
+        )
+        .await;
+        assert!(blocked.is_err());
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), old_desout_jar);
+        assert!(!tmp.join(STATE_FILE).exists());
+
+        // Explicit confirm adopts cleanly
+        let applied = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m,
+            &urls,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: true,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base, srv);
+
+        assert!(applied.rollback_available);
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), new_core);
+        assert_eq!(fs::read(tmp.join("lib/new-dep.jar")).unwrap(), new_dep);
+        assert!(tmp.join(STATE_FILE).is_file());
+
+        // Rollback restores byte-for-byte & removes first-adoption state
+        let rb = rollback_last_enhanced_update(&tmp).unwrap();
+        assert_eq!(rb.restored_files, 1);
+        assert!(rb.removed_state);
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), old_desout_jar);
+        assert!(!tmp.join("lib/new-dep.jar").exists());
+        assert!(!tmp.join(STATE_FILE).exists());
+        assert_eq!(fs::read(tmp.join("config_sys.json")).unwrap(), b"{\"audio\":1}");
+        assert_eq!(fs::read(tmp.join("beatoraja.jar")).unwrap(), legacy_zip);
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn scenario_6_corrupt_sha_zip_slip_symlink_extra_missing_reserved_duplicate_and_downgrade_fail_closed() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s6-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 6a. Windows reserved device names & invalid paths
+        assert!(validate_rel_path("CON").is_err());
+        assert!(validate_rel_path("lib/NUL.jar").is_err());
+        assert!(validate_rel_path("lib/com1.txt").is_err());
+        assert!(validate_rel_path("../escape.jar").is_err());
+        assert!(validate_rel_path("a\\b.jar").is_err());
+        assert!(validate_rel_path("C:foo.jar").is_err());
+        assert!(validate_rel_path("foo ").is_err());
+        assert!(validate_rel_path("foo.").is_err());
+
+        // 6b. Duplicate path across components (case-insensitive)
+        let dup_manifest = EnhancedManifest {
+            schema_version: 1,
+            channel: ENHANCED_CHANNEL.to_string(),
+            repo: ENHANCED_REPO.to_string(),
+            platform: PLATFORM_WIN_X64.to_string(),
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            commit_sha: "b".repeat(40),
+            published_at: "2026-12-16T00:00:00Z".to_string(),
+            min_launcher_version: "0.2.0".to_string(),
+            components: EnhancedComponents {
+                core: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "core.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: Some("lib/beatoraja-0.9.0.jar".to_string()),
+                    managed_files: vec![make_entry("lib/beatoraja-0.9.0.jar", b"1")],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+                deps: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "deps.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![make_entry("lib/BEATORAJA-0.9.0.JAR", b"1")],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+                runtime: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "rt.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+            },
+            protected_paths: vec![],
+            ensure_dirs: vec![],
+            notes: None,
+        };
+        assert!(validate_enhanced_manifest(&dup_manifest).is_err());
+
+        // 6c. Zip-Slip, symlink, extra entry, missing entry
+        let extract_dir = tmp.join("extract");
+        fs::create_dir_all(&extract_dir).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let zip_slip_bytes = build_zip_bytes(&[("../evil.txt", b"EVIL")]);
+        let zip_slip_path = tmp.join("slip.zip");
+        fs::write(&zip_slip_path, &zip_slip_bytes).unwrap();
+        let comp_slip = EnhancedComponentManifest {
+            version: "1".to_string(),
+            asset: "slip.zip".to_string(),
+            size: zip_slip_bytes.len() as u64,
+            sha256: sha256_bytes_hex(&zip_slip_bytes),
+            file_list_sha256: None,
+            core_jar_path: None,
+            managed_files: vec![],
+            seed_files: vec![],
+            preserve_paths: vec![],
+            ensure_dirs: vec![],
+        };
+        assert!(verify_and_extract_component_zip(&zip_slip_path, &comp_slip, &extract_dir, &cancel).is_err());
+
+        // Symlink entry in ZIP
+        let sym_zip_path = tmp.join("sym.zip");
+        {
+            let f = File::create(&sym_zip_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.add_symlink("lib/link.jar", "target", opts).unwrap();
+            zw.finish().unwrap();
+        }
+        let sym_comp = EnhancedComponentManifest {
+            version: "1".to_string(),
+            asset: "sym.zip".to_string(),
+            size: 1,
+            sha256: "0".repeat(64),
+            file_list_sha256: None,
+            core_jar_path: None,
+            managed_files: vec![make_entry("lib/link.jar", b"target")],
+            seed_files: vec![],
+            preserve_paths: vec![],
+            ensure_dirs: vec![],
+        };
+        assert!(verify_and_extract_component_zip(&sym_zip_path, &sym_comp, &extract_dir, &cancel).is_err());
+
+        // Extra entry & missing entry
+        let extra_zip = build_zip_bytes(&[("lib/a.jar", b"A"), ("lib/extra.jar", b"X")]);
+        let extra_path = tmp.join("extra.zip");
+        fs::write(&extra_path, &extra_zip).unwrap();
+        let extra_comp = EnhancedComponentManifest {
+            version: "1".to_string(),
+            asset: "extra.zip".to_string(),
+            size: extra_zip.len() as u64,
+            sha256: sha256_bytes_hex(&extra_zip),
+            file_list_sha256: None,
+            core_jar_path: None,
+            managed_files: vec![make_entry("lib/a.jar", b"A")],
+            seed_files: vec![],
+            preserve_paths: vec![],
+            ensure_dirs: vec![],
+        };
+        assert!(verify_and_extract_component_zip(&extra_path, &extra_comp, &extract_dir, &cancel).is_err());
+
+        let missing_zip = build_zip_bytes(&[("lib/a.jar", b"A")]);
+        let missing_path = tmp.join("missing.zip");
+        fs::write(&missing_path, &missing_zip).unwrap();
+        let missing_comp = EnhancedComponentManifest {
+            version: "1".to_string(),
+            asset: "missing.zip".to_string(),
+            size: missing_zip.len() as u64,
+            sha256: sha256_bytes_hex(&missing_zip),
+            file_list_sha256: None,
+            core_jar_path: None,
+            managed_files: vec![make_entry("lib/a.jar", b"A"), make_entry("lib/b.jar", b"B")],
+            seed_files: vec![],
+            preserve_paths: vec![],
+            ensure_dirs: vec![],
+        };
+        assert!(verify_and_extract_component_zip(&missing_path, &missing_comp, &extract_dir, &cancel).is_err());
+
+        // 6d. Corrupt ZIP download SHA-256 fails closed
+        let (base, mut m_bad, urls, _, srv) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"GOOD")],
+                    &[],
+                    &[],
+                    &[],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        m_bad.components.core.sha256 = "f".repeat(64);
+        let ep = EndpointConfig {
+            api_base_url: base.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let mut data = LauncherData::default();
+        let bad_res = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m_bad,
+            &urls,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep,
+            |_| {},
+        )
+        .await;
+        stop_mock_server(&base, srv);
+        assert!(bad_res.is_err());
+
+        // 6e. buildId downgrade blocked
+        let state = InstalledEnhancedState {
+            schema_version: 1,
+            build_id: 99,
+            game_version: "0.9.0".to_string(),
+            tag: "enhanced-v0.9.0-b99".to_string(),
+            commit_sha: "c".repeat(40),
+            installed_at: "2026-12-16T00:00:00Z".to_string(),
+            components: InstalledEnhancedComponents {
+                core: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+                deps: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+                runtime: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+            },
+        };
+        write_json_atomic(&tmp.join(STATE_FILE), &state).unwrap();
+        let (base_dg, m_dg, _, _, srv_dg) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b10",
+                    10,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"OLD")],
+                    &[],
+                    &[],
+                    &[],
+                    vec![],
+                    "0.9.0-b10",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        stop_mock_server(&base_dg, srv_dg);
+        let plan_dg = plan_enhanced_install_or_update(&tmp, &m_dg).unwrap();
+        assert!(plan_dg.downgrade_blocked);
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn scenario_7_download_cancel_and_windows_file_lock_abort_preserving_previous() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s7-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let v1_jar = b"V1_JAR_CONTENT";
+        let (base1, m1, urls1, _, srv1) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", v1_jar)],
+                    &[],
+                    &[],
+                    &[],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let mut data = LauncherData::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ep1 = EndpointConfig {
+            api_base_url: base1.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m1,
+            &urls1,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base1, srv1);
+
+        // 7a. Cancel mid-download
+        let big_payload = vec![b'Z'; 64 * 1024];
+        let (base2, m2, urls2, _, srv2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", &big_payload)],
+                    &[],
+                    &[],
+                    &[],
+                    vec![],
+                    "0.9.0-b2",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            25,
+        );
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let cancel_trigger = cancel.clone();
+        let cancel_res = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep2,
+            |evt| {
+                if evt.stage == "downloading" {
+                    cancel_trigger.store(true, AtomicOrdering::SeqCst);
+                }
+            },
+        )
+        .await;
+        stop_mock_server(&base2, srv2);
+        assert!(cancel_res.is_err());
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), v1_jar);
+        assert_eq!(read_installed_enhanced_state(&tmp).unwrap().unwrap().build_id, 1);
+
+        // 7b. Windows file lock probe aborts cleanly
+        cancel.store(false, AtomicOrdering::SeqCst);
+        let (base3, m3, urls3, _, srv3) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b3",
+                    3,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"V3_JAR")],
+                    &[],
+                    &[],
+                    &[],
+                    vec![],
+                    "0.9.0-b3",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let ep3 = EndpointConfig {
+            api_base_url: base3.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let mut lock_opts = OpenOptions::new();
+        lock_opts.read(true);
+        #[cfg(windows)]
+        lock_opts.share_mode(0);
+        let _held_lock = lock_opts.open(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap();
+
+        let lock_res = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m3,
+            &urls3,
+            ApplyEnhancedOptions {
+                allow_in_place_adopt: false,
+                allow_modified_overwrite: false,
+                mirror_base_url: None,
+                custom_instance_name: None,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep3,
+            |_| {},
+        )
+        .await;
+        drop(_held_lock);
+        stop_mock_server(&base3, srv3);
+
+        assert!(lock_res.is_err());
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), v1_jar);
+        assert_eq!(read_installed_enhanced_state(&tmp).unwrap().unwrap().build_id, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn scenario_8_crash_recovery_restores_interrupted_tx_and_old_state() {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s8-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+
+        let old_jar = b"OLD_JAR_BEFORE_CRASH";
+        let old_state = InstalledEnhancedState {
+            schema_version: 1,
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            commit_sha: "d".repeat(40),
+            installed_at: "2026-12-16T00:00:00Z".to_string(),
+            components: InstalledEnhancedComponents {
+                core: InstalledComponentState {
+                    version: "0.9.0-b1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![make_entry("lib/beatoraja-0.9.0.jar", old_jar)],
+                },
+                deps: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+                runtime: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+            },
+        };
+        write_json_atomic(&tmp.join(STATE_FILE), &old_state).unwrap();
+
+        // Simulate crash mid-apply: item 1 already overwritten & new file created before crash
+        let tx_id = "crash-tx-1";
+        let backup_files = tmp.join(BACKUP_DIR).join(tx_id).join("files").join("lib");
+        fs::create_dir_all(&backup_files).unwrap();
+        fs::write(backup_files.join("beatoraja-0.9.0.jar"), old_jar).unwrap();
+        fs::create_dir_all(tmp.join(STAGING_DIR).join(tx_id)).unwrap();
+
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), b"HALF_WRITTEN_NEW_JAR").unwrap();
+        fs::write(tmp.join("lib/partial-new.jar"), b"ORPHAN_NEW_FILE").unwrap();
+
+        let tx = UpdateTransactionJournal {
+            schema_version: 1,
+            tx_id: tx_id.to_string(),
+            started_at: "2026-12-16T00:01:00Z".to_string(),
+            phase: "applying".to_string(),
+            staging_dir: format!("{}/{}", STAGING_DIR, tx_id),
+            backup_dir: format!("{}/{}", BACKUP_DIR, tx_id),
+            previous_state: Some(old_state.clone()),
+            backed_up_files: vec![RollbackBackedUpFile {
+                rel_path: "lib/beatoraja-0.9.0.jar".to_string(),
+                backup_rel_path: "files/lib/beatoraja-0.9.0.jar".to_string(),
+                backup_sha256: sha256_bytes_hex(old_jar),
+                backup_size: old_jar.len() as u64,
+            }],
+            created_managed_files: vec!["lib/partial-new.jar".to_string()],
+        };
+        write_json_atomic(&tmp.join(TX_FILE), &tx).unwrap();
+
+        let recovered = recover_pending_transaction(&tmp).unwrap();
+        assert!(recovered);
+        assert!(!tmp.join(TX_FILE).exists());
+        assert!(!tmp.join("lib/partial-new.jar").exists());
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), old_jar);
+        assert_eq!(read_installed_enhanced_state(&tmp).unwrap().unwrap().build_id, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scenario_9_protected_paths_cannot_be_relaxed_and_wrong_channel_repo_tag_min_version_blocked() {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s9-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Attempt to touch protected path via managedFiles even when manifest.protectedPaths is empty
+        let mut m = EnhancedManifest {
+            schema_version: 1,
+            channel: ENHANCED_CHANNEL.to_string(),
+            repo: ENHANCED_REPO.to_string(),
+            platform: PLATFORM_WIN_X64.to_string(),
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            commit_sha: "e".repeat(40),
+            published_at: "2026-12-16T00:00:00Z".to_string(),
+            min_launcher_version: "0.2.0".to_string(),
+            components: EnhancedComponents {
+                core: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "core.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![make_entry("config_sys.json", b"{}")],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+                deps: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "deps.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+                runtime: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "rt.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+            },
+            protected_paths: vec![],
+            ensure_dirs: vec![],
+            notes: None,
+        };
+        assert!(validate_enhanced_manifest(&m).is_err());
+
+        // Seed file in core component rejected
+        m.components.core.managed_files.clear();
+        m.components.core.seed_files = vec![make_entry("README.md", b"ok")];
+        m.components.core = finalize_test_component(m.components.core);
+        assert!(validate_enhanced_manifest(&m).is_err());
+        m.components.core.seed_files.clear();
+        m.components.core = finalize_test_component(m.components.core);
+
+        // Seed file outside allowed prefixes rejected on deps
+        m.components.deps.seed_files = vec![make_entry("skin/ModernChic/play.luaskin", b"x")];
+        m.components.deps = finalize_test_component(m.components.deps);
+        assert!(validate_enhanced_manifest(&m).is_err());
+        m.components.deps.seed_files = vec![make_entry("docs/extra.txt", b"x")];
+        m.components.deps = finalize_test_component(m.components.deps);
+        assert!(validate_enhanced_manifest(&m).is_err());
+        m.components.deps.seed_files = vec![
+            make_entry("README.md", b"ok"),
+            make_entry("manual/index.html", b"ok"),
+        ];
+        m.components.deps = finalize_test_component(m.components.deps);
+        assert!(validate_enhanced_manifest(&m).is_ok());
+
+        // Wrong channel, repo, tag rejected
+        m.components.deps.seed_files.clear();
+        m.components.deps = finalize_test_component(m.components.deps);
+        m.channel = "nightly".to_string();
+        assert!(validate_enhanced_manifest(&m).is_err());
+        m.channel = ENHANCED_CHANNEL.to_string();
+
+        m.repo = "evil/beatoraja".to_string();
+        assert!(validate_enhanced_manifest(&m).is_err());
+        m.repo = ENHANCED_REPO.to_string();
+
+        m.tag = "v0.9.0".to_string();
+        assert!(validate_enhanced_manifest(&m).is_err());
+        m.tag = "enhanced-v0.9.0-b1".to_string();
+
+        // minLauncherVersion > CARGO_PKG_VERSION sets launcher_too_old
+        m.min_launcher_version = "99.0.0".to_string();
+        let plan = plan_enhanced_install_or_update(&tmp, &m).unwrap();
+        assert!(plan.launcher_too_old);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scenario_10_launcher_self_update_stages_verifies_sha_and_cleans_backup() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-s10-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_exe = tmp.join("RajaLauncher.exe");
+        fs::write(&fake_exe, b"OLD_LAUNCHER_EXE").unwrap();
+
+        let new_exe_bytes = b"NEW_LAUNCHER_EXE_V2";
+        let good_sha = sha256_bytes_hex(new_exe_bytes);
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/RajaLauncher.exe".to_string(),
+            (200, "application/octet-stream".to_string(), new_exe_bytes.to_vec()),
+        );
+        let (base_url, _hits, srv) = run_mock_server_with_routes(routes, 0);
+        let ep = EndpointConfig {
+            api_base_url: base_url.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let cancel = AtomicBool::new(false);
+
+        let mut manifest = LauncherManifest {
+            schema_version: 1,
+            repo: LAUNCHER_REPO.to_string(),
+            channel: LAUNCHER_CHANNEL.to_string(),
+            platform: PLATFORM_WIN_X64.to_string(),
+            tag: "v0.2.0".to_string(),
+            version: "0.2.0".to_string(),
+            commit_sha: "f".repeat(40),
+            published_at: "2026-12-16T00:00:00Z".to_string(),
+            asset: LAUNCHER_EXE_ASSET.to_string(),
+            size: new_exe_bytes.len() as u64,
+            sha256: "0".repeat(64), // wrong sha
+            notes: None,
+        };
+
+        let exe_url = format!("{}/RajaLauncher.exe", base_url);
+        let bad = stage_launcher_update_to_path(
+            &fake_exe,
+            &manifest,
+            &exe_url,
+            None,
+            &cancel,
+            &ep,
+            |_| {},
+        )
+        .await;
+        assert!(bad.is_err());
+        let leftover_new: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("RajaLauncher.exe.new")
+            })
+            .collect();
+        assert!(leftover_new.is_empty());
+
+        manifest.sha256 = good_sha;
+        let (staged, bak) = stage_launcher_update_to_path(
+            &fake_exe,
+            &manifest,
+            &exe_url,
+            None,
+            &cancel,
+            &ep,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base_url, srv);
+
+        assert_eq!(staged.parent(), Some(tmp.as_path()));
+        assert_eq!(bak.parent(), Some(tmp.as_path()));
+        let staged_name = staged.file_name().unwrap().to_str().unwrap();
+        let bak_name = bak.file_name().unwrap().to_str().unwrap();
+        let staged_tx_id = staged_name
+            .strip_prefix("RajaLauncher.exe.new.")
+            .expect("staged_new must use <exe>.new.<tx_id>");
+        let bak_tx_id = bak_name
+            .strip_prefix("RajaLauncher.exe.selfupdate-")
+            .and_then(|s| s.strip_suffix(".bak"))
+            .expect("backup_old must use <exe>.selfupdate-<tx_id>.bak");
+        assert!(is_valid_tx_id(staged_tx_id));
+        assert_eq!(staged_tx_id, bak_tx_id);
+        assert_eq!(fs::read(&staged).unwrap(), new_exe_bytes);
+
+        // Simulate completed swap leaving scoped .selfupdate-<tx_id>.bak, then test scoped UI-ready cleanup
+        fs::write(&bak, b"OLD_BACKUP").unwrap();
+        assert_eq!(
+            cleanup_scoped_launcher_backup_in_dir(&tmp, "RajaLauncher.exe", bak_name).unwrap(),
+            true
+        );
+        assert!(!bak.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn https_allowlist_and_mirror_policy_reject_untrusted_urls() {
+        assert!(validate_official_url("https://api.github.com/repos/brkDOTstl/beatoraja/releases", false).is_ok());
+        assert!(validate_official_url("https://github.com/brkDOTstl/beatoraja/releases/download/v1/a.zip", false).is_ok());
+        assert!(validate_official_url("https://objects.githubusercontent.com/foo", false).is_ok());
+        assert!(validate_official_url("https://release-assets.githubusercontent.com/foo", false).is_ok());
+
+        // Non-HTTPS or non-GitHub hosts blocked
+        assert!(validate_official_url("http://github.com/foo", false).is_err());
+        assert!(validate_official_url("https://evil.com/foo", false).is_err());
+        assert!(validate_official_url("https://evilgithubusercontent.com/foo", false).is_err());
+
+        // Mirror policy requires https:// outside tests and preserves official-only manifest channel
+        assert!(validate_mirror_base_url("http://mirror.example.com", false).is_err());
+        let (rewritten, host) = rewrite_asset_url_with_mirror(
+            "https://github.com/brkDOTstl/beatoraja/releases/download/enhanced-v0.9.0/core.zip",
+            Some("https://mirror.example.com/gh"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten,
+            "https://mirror.example.com/gh/brkDOTstl/beatoraja/releases/download/enhanced-v0.9.0/core.zip"
+        );
+        assert_eq!(host.as_deref(), Some("mirror.example.com"));
+    }
+
+    #[test]
+    fn manifest_rejects_mismatched_file_list_sha256_version_ownership_and_invalid_core_jar_path() {
+        let make_valid = || EnhancedManifest {
+            schema_version: 1,
+            channel: ENHANCED_CHANNEL.to_string(),
+            repo: ENHANCED_REPO.to_string(),
+            platform: PLATFORM_WIN_X64.to_string(),
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            commit_sha: "a".repeat(40),
+            published_at: "2026-12-16T00:00:00Z".to_string(),
+            min_launcher_version: "0.2.0".to_string(),
+            components: EnhancedComponents {
+                core: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "core.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: Some("lib/beatoraja-0.9.1.jar".to_string()),
+                    managed_files: vec![
+                        make_entry("lib/beatoraja-0.9.1.jar", b"CORE"),
+                        make_entry("beatoraja-portable.bat", b"BAT"),
+                        make_entry("portable.flag", b""),
+                    ],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+                deps: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "deps.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![
+                        make_entry("lib/gdx-1.14.2.jar", b"GDX"),
+                        make_entry("natives/portaudio_x64.dll", b"DLL"),
+                        make_entry("bin/beatoraja", b"SH"),
+                        make_entry("bin/beatoraja.bat", b"BAT"),
+                    ],
+                    seed_files: vec![make_entry("LICENSE", b"GPL")],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+                runtime: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "runtime.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![make_entry("runtime/bin/java.exe", b"JAVA")],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+            },
+            protected_paths: vec![],
+            ensure_dirs: vec![],
+            notes: None,
+        };
+
+        let valid = make_valid();
+        assert!(validate_enhanced_manifest(&valid).is_ok());
+        assert_eq!(valid.resolved_core_jar_path(), "lib/beatoraja-0.9.1.jar");
+
+        // Fallback when coreJarPath is None
+        let mut fallback = make_valid();
+        fallback.components.core.core_jar_path = None;
+        assert!(validate_enhanced_manifest(&fallback).is_ok());
+        assert_eq!(fallback.resolved_core_jar_path(), ENHANCED_CORE_JAR_REL);
+
+        // Mismatched fileListSha256 rejected
+        let mut bad_fl = make_valid();
+        bad_fl.components.core.file_list_sha256 = Some("f".repeat(64));
+        assert!(validate_enhanced_manifest(&bad_fl).is_err());
+
+        // Mismatched 12-char version rejected
+        let mut bad_ver = make_valid();
+        bad_ver.components.deps.version = "000000000000".to_string();
+        assert!(validate_enhanced_manifest(&bad_ver).is_err());
+
+        // Invalid coreJarPath rejected (not in managedFiles, wrong prefix, or nested)
+        let mut bad_jar_missing = make_valid();
+        bad_jar_missing.components.core.core_jar_path = Some("lib/beatoraja-9.9.9.jar".to_string());
+        assert!(validate_enhanced_manifest(&bad_jar_missing).is_err());
+
+        let mut bad_jar_prefix = make_valid();
+        bad_jar_prefix.components.core.core_jar_path = Some("lib/gdx-1.14.2.jar".to_string());
+        assert!(validate_enhanced_manifest(&bad_jar_prefix).is_err());
+
+        // Ownership violations:
+        // core cannot own third-party jar
+        let mut core_owns_dep = make_valid();
+        core_owns_dep.components.core.managed_files.push(make_entry("lib/extra.jar", b"X"));
+        core_owns_dep.components.core = finalize_test_component(core_owns_dep.components.core);
+        assert!(validate_enhanced_manifest(&core_owns_dep).is_err());
+
+        // deps cannot own lib/beatoraja*.jar or runtime/*
+        let mut deps_owns_core = make_valid();
+        deps_owns_core.components.deps.managed_files.push(make_entry("lib/beatoraja-0.9.0.jar", b"X"));
+        deps_owns_core.components.deps = finalize_test_component(deps_owns_core.components.deps);
+        assert!(validate_enhanced_manifest(&deps_owns_core).is_err());
+
+        let mut deps_owns_rt = make_valid();
+        deps_owns_rt.components.deps.managed_files.push(make_entry("runtime/bin/other.dll", b"X"));
+        deps_owns_rt.components.deps = finalize_test_component(deps_owns_rt.components.deps);
+        assert!(validate_enhanced_manifest(&deps_owns_rt).is_err());
+
+        // runtime cannot own lib/* or seed_files
+        let mut rt_owns_lib = make_valid();
+        rt_owns_lib.components.runtime.managed_files.push(make_entry("lib/foo.jar", b"X"));
+        rt_owns_lib.components.runtime = finalize_test_component(rt_owns_lib.components.runtime);
+        assert!(validate_enhanced_manifest(&rt_owns_lib).is_err());
+
+        let mut rt_has_seed = make_valid();
+        rt_has_seed.components.runtime.seed_files.push(make_entry("README.md", b"X"));
+        rt_has_seed.components.runtime = finalize_test_component(rt_has_seed.components.runtime);
+        assert!(validate_enhanced_manifest(&rt_has_seed).is_err());
+    }
+
+    #[test]
+    fn upsert_enhanced_instance_preserves_endless_dream_and_custom_java_unless_explicitly_bound() {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-bind-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+
+        let ed_inst = GameInstance {
+            id: "ed-inst-1".to_string(),
+            name: "Endless Dream".to_string(),
+            game_dir: tmp.to_string_lossy().to_string(),
+            selected_core_jar: Some("EndlessDream.jar".to_string()),
+            runtime_mode: "custom".to_string(),
+            custom_java_path: Some("C:\\CustomJava\\bin\\java.exe".to_string()),
+            jvm_max_mem_mb: 8192,
+            jvm_extra_args: "-XX:+UseG1GC".to_string(),
+            process_priority: "high".to_string(),
+            protect_config: true,
+            wasapi_mode: "exclusive".to_string(),
+            windows_raw_keyboard: true,
+            audio_diagnostics: false,
+            gc_preset: "default".to_string(),
+            mods: vec![],
+            enabled_ir_paths: vec![],
+            extra_ir_dirs: vec![],
+            presets: vec![],
+            active_preset_id: None,
+        };
+        let mut data = LauncherData {
+            language: None,
+            active_instance_id: Some("ed-inst-1".to_string()),
+            instances: vec![ed_inst],
+            global_custom_java_path: None,
+        };
+
+        // 1. Default update in shared dir preserves ED + custom Java
+        let res1 = upsert_enhanced_instance(
+            &mut data,
+            &tmp,
+            None,
+            "lib/beatoraja-0.9.1.jar",
+            Some("ed-inst-1"),
+            false,
+        );
+        assert_eq!(res1.selected_core_jar.as_deref(), Some("EndlessDream.jar"));
+        assert_eq!(res1.runtime_mode, "custom");
+        assert_eq!(
+            res1.custom_java_path.as_deref(),
+            Some("C:\\CustomJava\\bin\\java.exe")
+        );
+        assert_eq!(res1.jvm_max_mem_mb, 8192);
+        assert_eq!(res1.gc_preset, "default");
+
+        // 2. bind_enhanced_core=true WITHOUT matching target_instance_id does NOT touch existing instance
+        let res2 = upsert_enhanced_instance(
+            &mut data,
+            &tmp,
+            None,
+            "lib/beatoraja-0.9.1.jar",
+            None,
+            true,
+        );
+        assert_eq!(res2.selected_core_jar.as_deref(), Some("EndlessDream.jar"));
+        assert_eq!(res2.runtime_mode, "custom");
+
+        // 3. bind_enhanced_core=true WITH matching target_instance_id updates selected_core_jar, STILL preserves runtime_mode/custom_java_path
+        let res3 = upsert_enhanced_instance(
+            &mut data,
+            &tmp,
+            None,
+            "lib/beatoraja-0.9.1.jar",
+            Some("ed-inst-1"),
+            true,
+        );
+        assert_eq!(
+            res3.selected_core_jar.as_deref(),
+            Some("lib/beatoraja-0.9.1.jar")
+        );
+        assert_eq!(res3.runtime_mode, "custom");
+        assert_eq!(
+            res3.custom_java_path.as_deref(),
+            Some("C:\\CustomJava\\bin\\java.exe")
+        );
+
+        // 4. Fresh install into empty LauncherData creates new enhanced instance with coreJarPath + bundled + 4096 + auto-zgc
+        let mut fresh_data = LauncherData::default();
+        let res4 = upsert_enhanced_instance(
+            &mut fresh_data,
+            &tmp,
+            Some("Enhanced Fresh".to_string()),
+            "lib/beatoraja-0.9.1.jar",
+            None,
+            false,
+        );
+        assert_eq!(res4.name, "Enhanced Fresh");
+        assert_eq!(
+            res4.selected_core_jar.as_deref(),
+            Some("lib/beatoraja-0.9.1.jar")
+        );
+        assert_eq!(res4.runtime_mode, "bundled");
+        assert_eq!(res4.jvm_max_mem_mb, 4096);
+        assert_eq!(res4.gc_preset, "auto-zgc");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_only_state_and_plan_do_not_mutate_pending_tx_and_reject_tampered_tx_paths() {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-ro-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let tx_id = "valid-tx_1";
+        let tx = UpdateTransactionJournal {
+            schema_version: 1,
+            tx_id: tx_id.to_string(),
+            started_at: "2026-12-16T00:00:00Z".to_string(),
+            phase: "applying".to_string(),
+            staging_dir: format!("{}/{}", STAGING_DIR, tx_id),
+            backup_dir: format!("{}/{}", BACKUP_DIR, tx_id),
+            previous_state: None,
+            backed_up_files: vec![],
+            created_managed_files: vec![],
+        };
+        let tx_path = tmp.join(TX_FILE);
+        write_json_atomic(&tx_path, &tx).unwrap();
+
+        let manifest = EnhancedManifest {
+            schema_version: 1,
+            channel: ENHANCED_CHANNEL.to_string(),
+            repo: ENHANCED_REPO.to_string(),
+            platform: PLATFORM_WIN_X64.to_string(),
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            commit_sha: "a".repeat(40),
+            published_at: "2026-12-16T00:00:00Z".to_string(),
+            min_launcher_version: "0.2.0".to_string(),
+            components: EnhancedComponents {
+                core: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "core.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: Some("lib/beatoraja-0.9.0.jar".to_string()),
+                    managed_files: vec![make_entry("lib/beatoraja-0.9.0.jar", b"CORE")],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+                deps: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "deps.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+                runtime: finalize_test_component(EnhancedComponentManifest {
+                    version: String::new(),
+                    asset: "runtime.zip".to_string(),
+                    size: 10,
+                    sha256: "0".repeat(64),
+                    file_list_sha256: None,
+                    core_jar_path: None,
+                    managed_files: vec![],
+                    seed_files: vec![],
+                    preserve_paths: vec![],
+                    ensure_dirs: vec![],
+                }),
+            },
+            protected_paths: vec![],
+            ensure_dirs: vec![],
+            notes: None,
+        };
+
+        // Read-only calls MUST NOT touch or remove TX_FILE
+        assert!(get_enhanced_install_state(&tmp).unwrap().is_none());
+        assert!(tx_path.is_file());
+
+        let plan = plan_enhanced_install_or_update(&tmp, &manifest).unwrap();
+        assert!(plan.pending_recovery);
+        assert!(tx_path.is_file());
+
+        // Tampered staging_dir rejected
+        let mut tampered_staging = tx.clone();
+        tampered_staging.staging_dir = "player".to_string();
+        write_json_atomic(&tx_path, &tampered_staging).unwrap();
+        assert!(recover_pending_transaction(&tmp).is_err());
+
+        // Tampered backup_dir rejected
+        let mut tampered_backup = tx.clone();
+        tampered_backup.backup_dir = format!("{}/other-tx", BACKUP_DIR);
+        write_json_atomic(&tx_path, &tampered_backup).unwrap();
+        assert!(recover_pending_transaction(&tmp).is_err());
+
+        // Invalid tx_id rejected
+        let mut bad_tx_id = tx;
+        bad_tx_id.tx_id = "../escape".to_string();
+        bad_tx_id.staging_dir = format!("{}/{}", STAGING_DIR, bad_tx_id.tx_id);
+        bad_tx_id.backup_dir = format!("{}/{}", BACKUP_DIR, bad_tx_id.tx_id);
+        write_json_atomic(&tx_path, &bad_tx_id).unwrap();
+        assert!(recover_pending_transaction(&tmp).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mid_download_race_file_mutation_and_game_start_abort_cleanly() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-race-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let v1_jar = b"V1_JAR_ORIG";
+        let (base1, m1, urls1, _, srv1) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", v1_jar)],
+                    &[],
+                    &[],
+                    &[],
+                    vec![],
+                    "",
+                    "",
+                    "",
+                )
+            },
+            0,
+        );
+        let mut data = LauncherData::default();
+        let cancel = AtomicBool::new(false);
+        let ep1 = EndpointConfig {
+            api_base_url: base1.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m1,
+            &urls1,
+            ApplyEnhancedOptions::default(),
+            &cancel,
+            false,
+            &mut data,
+            &ep1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base1, srv1);
+
+        // Race 1: disk file mutated mid-download -> re-verification before commit aborts!
+        let (base2, m2, urls2, _, srv2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"V2_JAR_NEW")],
+                    &[],
+                    &[],
+                    &[],
+                    vec![],
+                    "",
+                    "",
+                    "",
+                )
+            },
+            0,
+        );
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let tmp_race = tmp.clone();
+        let mutated = AtomicBool::new(false);
+        let race_res = apply_enhanced_install_or_update_with_process_check(
+            &tmp,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions::default(),
+            &cancel,
+            || false,
+            &mut data,
+            &ep2,
+            |evt| {
+                if evt.stage == "extracting" && !mutated.swap(true, AtomicOrdering::SeqCst) {
+                    let _ = fs::write(tmp_race.join("lib/beatoraja-0.9.0.jar"), b"MID_DOWNLOAD_EXTERNAL_WRITE");
+                }
+            },
+        )
+        .await;
+        assert!(race_res.is_err());
+        assert_eq!(
+            fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(),
+            b"MID_DOWNLOAD_EXTERNAL_WRITE"
+        );
+        assert_eq!(read_installed_enhanced_state(&tmp).unwrap().unwrap().build_id, 1);
+
+        // Restore V1 jar for Race 2: game starts mid-download
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), v1_jar).unwrap();
+        let game_started = Arc::new(AtomicBool::new(false));
+        let gs_cb = game_started.clone();
+        let gs_chk = game_started.clone();
+        let race2_res = apply_enhanced_install_or_update_with_process_check(
+            &tmp,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions::default(),
+            &cancel,
+            move || gs_chk.load(AtomicOrdering::SeqCst),
+            &mut data,
+            &ep2,
+            move |evt| {
+                if evt.stage == "extracting" {
+                    gs_cb.store(true, AtomicOrdering::SeqCst);
+                }
+            },
+        )
+        .await;
+        stop_mock_server(&base2, srv2);
+        assert!(race2_res.is_err());
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), v1_jar);
+        assert_eq!(read_installed_enhanced_state(&tmp).unwrap().unwrap().build_id, 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn crash_recovery_committed_phase_keeps_new_state_and_cleans_up_while_invalid_phase_rejected() {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-commit-rec-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+
+        let new_jar = b"NEW_COMMITTED_JAR";
+        let old_state = InstalledEnhancedState {
+            schema_version: 1,
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            commit_sha: "d".repeat(40),
+            installed_at: "2026-12-16T00:00:00Z".to_string(),
+            components: InstalledEnhancedComponents {
+                core: InstalledComponentState {
+                    version: "0.9.0-b1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![make_entry("lib/beatoraja-0.9.0.jar", b"OLD_JAR")],
+                },
+                deps: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+                runtime: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+            },
+        };
+        let mut new_state = old_state.clone();
+        new_state.build_id = 2;
+        new_state.tag = "enhanced-v0.9.0-b2".to_string();
+        write_json_atomic(&tmp.join(STATE_FILE), &new_state).unwrap();
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), new_jar).unwrap();
+
+        let tx_id = "commit-tx-2";
+        let staging_dir = tmp.join(STAGING_DIR).join(tx_id);
+        let backup_files = tmp.join(BACKUP_DIR).join(tx_id).join("files").join("lib");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::create_dir_all(&backup_files).unwrap();
+        fs::write(backup_files.join("beatoraja-0.9.0.jar"), b"OLD_JAR").unwrap();
+
+        let tx = UpdateTransactionJournal {
+            schema_version: 1,
+            tx_id: tx_id.to_string(),
+            started_at: "2026-12-16T00:01:00Z".to_string(),
+            phase: "committed".to_string(),
+            staging_dir: format!("{}/{}", STAGING_DIR, tx_id),
+            backup_dir: format!("{}/{}", BACKUP_DIR, tx_id),
+            previous_state: Some(old_state),
+            backed_up_files: vec![RollbackBackedUpFile {
+                rel_path: "lib/beatoraja-0.9.0.jar".to_string(),
+                backup_rel_path: "files/lib/beatoraja-0.9.0.jar".to_string(),
+                backup_sha256: sha256_bytes_hex(b"OLD_JAR"),
+                backup_size: b"OLD_JAR".len() as u64,
+            }],
+            created_managed_files: vec![],
+        };
+        write_json_atomic(&tmp.join(TX_FILE), &tx).unwrap();
+
+        let recovered = recover_pending_transaction(&tmp).unwrap();
+        assert!(recovered);
+        assert!(!tmp.join(TX_FILE).exists());
+        assert!(!staging_dir.exists());
+        assert!(!tmp.join(BACKUP_DIR).join(tx_id).exists());
+        // New files and new state MUST be preserved!
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), new_jar);
+        assert_eq!(read_installed_enhanced_state(&tmp).unwrap().unwrap().build_id, 2);
+
+        // Unsupported phase rejected
+        let mut bad_tx = tx;
+        bad_tx.phase = "corrupt_phase".to_string();
+        write_json_atomic(&tmp.join(TX_FILE), &bad_tx).unwrap();
+        assert!(recover_pending_transaction(&tmp).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_self_update_script_has_stop_try_catch_rollback_and_preserves_backup() {
+        let tx_id = "12345678-1234-1234-1234-123456789abc";
+        let cur = Path::new("C:\\Games\\Raja'Launcher\\RajaLauncher.exe");
+        let new_path = format!("C:\\Games\\Raja'Launcher\\RajaLauncher.exe.new.{}", tx_id);
+        let bak_path = format!(
+            "C:\\Games\\Raja'Launcher\\RajaLauncher.exe.selfupdate-{}.bak",
+            tx_id
+        );
+        let new = Path::new(&new_path);
+        let bak = Path::new(&bak_path);
+        let script = build_windows_self_update_script(cur, new, bak, 4242);
+
+        assert!(script.starts_with("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("$pidToWait = 4242"));
+        assert!(script.contains("Raja''Launcher"));
+        assert!(script.contains(&format!(
+            "$cleanupArg = '--self-update-cleanup=RajaLauncher.exe.selfupdate-{}.bak'",
+            tx_id
+        )));
+        assert!(script.contains("try {"));
+        assert!(script.contains("} catch {"));
+        assert!(script.contains(
+            "Start-Process -FilePath $cur -ArgumentList $cleanupArg -PassThru -ErrorAction Stop"
+        ));
+        assert!(script.contains("if ($null -eq $proc)"));
+        assert!(script.contains("for ($w = 0; $w -lt 10; $w++)"));
+        assert!(script.contains("Start-Sleep -Milliseconds 150"));
+        assert!(script.contains("if ($proc.HasExited)"));
+        assert!(script.contains("if ($proc.ExitCode -ne 0)"));
+        assert!(script.contains("$failedCur = \"$cur.failed\""));
+        assert!(script.contains("Move-Item -LiteralPath $bak -Destination $cur -Force"));
+
+        // Must NEVER remove $bak after Start-Process succeeds
+        let start_pos = script.find("Start-Process").unwrap();
+        let after_start = &script[start_pos..];
+        assert!(
+            !after_start.contains("Remove-Item -LiteralPath $bak"),
+            "Self-update helper must not delete $bak after Start-Process"
+        );
+    }
+
+    #[test]
+    fn release_workflow_publish_step_requires_push_event_and_v_tag() {
+        let wf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/release.yml");
+        let content = fs::read_to_string(&wf_path)
+            .unwrap_or_else(|e| panic!("Failed reading {}: {}", wf_path.display(), e));
+        let lines: Vec<&str> = content.lines().collect();
+        assert!(
+            lines.get(26).map(|l| l.trim()) == Some("if: github.event_name == 'push'"),
+            "Line 27 must keep `if: github.event_name == 'push'` for tag reachability verification"
+        );
+        let publish_idx = content
+            .find("- name: Publish GitHub Release")
+            .expect("Publish GitHub Release step missing");
+        let publish_tail = &content[publish_idx..];
+        assert!(
+            publish_tail.contains(
+                "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+            ),
+            "Publish GitHub Release step must require push event and refs/tags/v"
+        );
+    }
+
+    #[test]
+    fn self_update_backup_cleanup_is_tx_scoped_and_preserves_unrelated_backups() {
+        let normal_args: Vec<String> = vec!["RajaLauncher.exe".to_string()];
+        assert_eq!(parse_self_update_cleanup_arg(normal_args), None);
+        assert_eq!(
+            parse_self_update_cleanup_arg(vec![
+                "RajaLauncher.exe".to_string(),
+                "--psn_0_12345".to_string(),
+                "--self-update-cleanup=   ".to_string(),
+            ]),
+            None
+        );
+
+        let id1 = "11111111-1111-4111-8111-111111111111";
+        let id2 = "22222222-2222-4222-8222-222222222222";
+        let target_name = format!("RajaLauncher.exe.selfupdate-{}.bak", id1);
+        let other_tx_name = format!("RajaLauncher.exe.selfupdate-{}.bak", id2);
+        let legacy_name = "RajaLauncher.exe.old.bak";
+
+        assert_eq!(
+            parse_self_update_cleanup_arg(vec![
+                "RajaLauncher.exe".to_string(),
+                format!("--self-update-cleanup={}", target_name),
+            ]),
+            Some(target_name.clone())
+        );
+
+        let tmp = std::env::temp_dir().join(format!("raja-selfupd-scope-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let legacy_path = tmp.join(legacy_name);
+        let target_path = tmp.join(&target_name);
+        let other_tx_path = tmp.join(&other_tx_name);
+        fs::write(&legacy_path, b"legacy").unwrap();
+        fs::write(&target_path, b"target").unwrap();
+        fs::write(&other_tx_path, b"other").unwrap();
+
+        assert_eq!(
+            cleanup_scoped_launcher_backup_in_dir(&tmp, "RajaLauncher.exe", &target_name).unwrap(),
+            true
+        );
+        assert!(!target_path.exists());
+        assert!(legacy_path.is_file());
+        assert!(other_tx_path.is_file());
+
+        // Second call for already-cleaned target is a no-op returning Ok(false)
+        assert_eq!(
+            cleanup_scoped_launcher_backup_in_dir(&tmp, "RajaLauncher.exe", &target_name).unwrap(),
+            false
+        );
+
+        // Reject legacy .old.bak, path traversal, and wrong exe prefixes
+        assert!(cleanup_scoped_launcher_backup_in_dir(&tmp, "RajaLauncher.exe", legacy_name).is_err());
+        assert!(cleanup_scoped_launcher_backup_in_dir(
+            &tmp,
+            "RajaLauncher.exe",
+            &format!("../{}", other_tx_name)
+        )
+        .is_err());
+        assert!(cleanup_scoped_launcher_backup_in_dir(
+            &tmp,
+            "RajaLauncher.exe",
+            &format!("OtherLauncher.exe.selfupdate-{}.bak", id2)
+        )
+        .is_err());
+        assert!(cleanup_scoped_launcher_backup_in_dir(
+            &tmp,
+            "RajaLauncher.exe",
+            "RajaLauncher.exe.selfupdate-.bak"
+        )
+        .is_err());
+
+        assert!(legacy_path.is_file());
+        assert!(other_tx_path.is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn real_d1_enhanced_release_bundle_install_and_idempotent_preflight() {
+        let d1_dir = match std::env::var("RAJA_ENHANCED_BUNDLE_DIR") {
+            Ok(val) if !val.trim().is_empty() => PathBuf::from(val.trim()),
+            _ => PathBuf::from(r"D:\beatoraja-perf\worktrees\phase4\build-gradle\enhanced-release"),
+        };
+        let manifest_path = d1_dir.join(ENHANCED_MANIFEST_ASSET);
+        if !manifest_path.is_file() {
+            eprintln!(
+                "SKIPPED: real D1 enhanced-release bundle not found at {} (set RAJA_ENHANCED_BUNDLE_DIR to run)",
+                d1_dir.display()
+            );
+            return;
+        }
+
+        block_on(async {
+        let manifest_bytes = fs::read(&manifest_path).unwrap();
+        let manifest: EnhancedManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        validate_enhanced_manifest(&manifest).expect("D1 manifest must pass strict validation");
+        assert_eq!(manifest.resolved_core_jar_path(), "lib/beatoraja-0.9.0.jar");
+
+        let core_zip_path = d1_dir.join(&manifest.components.core.asset);
+        let deps_zip_path = d1_dir.join(&manifest.components.deps.asset);
+        let runtime_zip_path = d1_dir.join(&manifest.components.runtime.asset);
+        assert!(core_zip_path.is_file());
+        assert!(deps_zip_path.is_file());
+        assert!(runtime_zip_path.is_file());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let releases_json = serde_json::json!([{
+            "tag_name": manifest.tag,
+            "draft": false,
+            "prerelease": false,
+            "body": "Real D1 enhanced release",
+            "html_url": format!("{}/releases/{}", base_url, manifest.tag),
+            "assets": [
+                {
+                    "name": ENHANCED_MANIFEST_ASSET,
+                    "browser_download_url": format!("{}/assets/{}", base_url, ENHANCED_MANIFEST_ASSET),
+                    "size": manifest_bytes.len() as u64
+                },
+                {
+                    "name": manifest.components.core.asset,
+                    "browser_download_url": format!("{}/assets/{}", base_url, manifest.components.core.asset),
+                    "size": manifest.components.core.size
+                },
+                {
+                    "name": manifest.components.deps.asset,
+                    "browser_download_url": format!("{}/assets/{}", base_url, manifest.components.deps.asset),
+                    "size": manifest.components.deps.size
+                },
+                {
+                    "name": manifest.components.runtime.asset,
+                    "browser_download_url": format!("{}/assets/{}", base_url, manifest.components.runtime.asset),
+                    "size": manifest.components.runtime.size
+                }
+            ]
+        }]);
+        let releases_bytes = serde_json::to_vec(&releases_json).unwrap();
+
+        let releases_route = format!("/repos/{}/releases?per_page=20", ENHANCED_REPO);
+        let manifest_route = format!("/assets/{}", ENHANCED_MANIFEST_ASSET);
+        let core_route = format!("/assets/{}", manifest.components.core.asset);
+        let deps_route = format!("/assets/{}", manifest.components.deps.asset);
+        let runtime_route = format!("/assets/{}", manifest.components.runtime.asset);
+
+        let d1_dir_srv = d1_dir.to_path_buf();
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req = String::new();
+                if reader.read_line(&mut req).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).is_err() || l.trim().is_empty() {
+                        break;
+                    }
+                }
+                let p = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut s = stream;
+                if p == "/__stop__" {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    break;
+                } else if p == releases_route {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        releases_bytes.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&releases_bytes);
+                } else if p == manifest_route {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        manifest_bytes.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&manifest_bytes);
+                } else {
+                    let file_opt = if p == core_route {
+                        Some(d1_dir_srv.join(&manifest.components.core.asset))
+                    } else if p == deps_route {
+                        Some(d1_dir_srv.join(&manifest.components.deps.asset))
+                    } else if p == runtime_route {
+                        Some(d1_dir_srv.join(&manifest.components.runtime.asset))
+                    } else {
+                        None
+                    };
+                    if let Some(fp) = file_opt {
+                        if let Ok(mut f) = File::open(&fp) {
+                            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                len
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = std::io::copy(&mut f, &mut s);
+                        } else {
+                            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        }
+                    } else {
+                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("raja-d1-real-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let endpoints = EndpointConfig {
+            api_base_url: base_url.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let checked = check_enhanced_update_with_endpoints(Some(&tmp), false, &endpoints)
+            .await
+            .expect("check_enhanced_update should succeed against D1 release");
+        assert!(checked.update_available);
+        assert!(!checked.launcher_too_old);
+
+        let plan1 = plan_enhanced_install_or_update(&tmp, &checked.manifest).unwrap();
+        assert_eq!(plan1.mode, "fresh_install");
+        assert!(!plan1.pending_recovery);
+        assert_eq!(plan1.components_to_download, vec!["core", "deps", "runtime"]);
+
+        let mut data = LauncherData::default();
+        let cancel = AtomicBool::new(false);
+        let apply_res = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &checked.manifest,
+            &checked.asset_urls,
+            ApplyEnhancedOptions {
+                custom_instance_name: Some("D1 Enhanced".to_string()),
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &endpoints,
+            |_| {},
+        )
+        .await
+        .expect("apply_enhanced_install_or_update should succeed with D1 3-ZIP bundle");
+
+        stop_mock_server(&base_url, handle);
+
+        assert_eq!(apply_res.mode, "fresh_install");
+        assert!(tmp.join("lib/beatoraja-0.9.0.jar").is_file());
+        assert!(tmp.join("runtime/bin/jfxwebkit.dll").is_file());
+        assert!(tmp.join("font").is_dir());
+        assert!(tmp.join("folder/default.json").is_file());
+        assert!(tmp.join("LICENSE").is_file());
+        assert!(tmp.join("README.md").is_file());
+        assert!(tmp.join("manual").is_dir());
+        assert!(tmp.join("skin/default").is_dir());
+        assert!(tmp.join("table").is_dir());
+        assert!(tmp.join("bgm").is_dir());
+        assert!(tmp.join("sound").is_dir());
+        assert!(tmp.join("ir").is_dir());
+        assert!(tmp.join(STATE_FILE).is_file());
+        assert!(!tmp.join(TX_FILE).exists());
+        assert_eq!(
+            apply_res.instance.selected_core_jar.as_deref(),
+            Some("lib/beatoraja-0.9.0.jar")
+        );
+
+        let plan2 = plan_enhanced_install_or_update(&tmp, &checked.manifest).unwrap();
+        assert_eq!(plan2.mode, "up_to_date");
+        assert!(plan2.components_to_download.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    fn setup_rollback_fixture(
+        tmp: &Path,
+        old_core: &[u8],
+        new_core: &[u8],
+        added_dep: &[u8],
+    ) -> (InstalledEnhancedState, InstalledEnhancedState, RollbackSnapshot) {
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        let rb_files_dir = tmp.join(ROLLBACK_DIR).join("files").join("lib");
+        fs::create_dir_all(&rb_files_dir).unwrap();
+
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), new_core).unwrap();
+        fs::write(tmp.join("lib/added-dep.jar"), added_dep).unwrap();
+        fs::write(rb_files_dir.join("beatoraja-0.9.0.jar"), old_core).unwrap();
+
+        let prev_state = InstalledEnhancedState {
+            schema_version: 1,
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            commit_sha: "a".repeat(40),
+            installed_at: "2026-12-16T00:00:00Z".to_string(),
+            components: InstalledEnhancedComponents {
+                core: InstalledComponentState {
+                    version: "0.9.0-b1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![make_entry("lib/beatoraja-0.9.0.jar", old_core)],
+                },
+                deps: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+                runtime: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+            },
+        };
+
+        let cur_state = InstalledEnhancedState {
+            schema_version: 1,
+            build_id: 2,
+            game_version: "0.9.0".to_string(),
+            tag: "enhanced-v0.9.0-b2".to_string(),
+            commit_sha: "b".repeat(40),
+            installed_at: "2026-12-16T00:01:00Z".to_string(),
+            components: InstalledEnhancedComponents {
+                core: InstalledComponentState {
+                    version: "0.9.0-b2".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![make_entry("lib/beatoraja-0.9.0.jar", new_core)],
+                },
+                deps: InstalledComponentState {
+                    version: "2".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![make_entry("lib/added-dep.jar", added_dep)],
+                },
+                runtime: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "0".repeat(64),
+                    managed_files: vec![],
+                },
+            },
+        };
+        write_json_atomic(&tmp.join(STATE_FILE), &cur_state).unwrap();
+
+        let rb_snapshot = RollbackSnapshot {
+            schema_version: 1,
+            tx_id: "tx-rb-fixture".to_string(),
+            committed_at: "2026-12-16T00:01:00Z".to_string(),
+            target_build_id: 2,
+            target_tag: "enhanced-v0.9.0-b2".to_string(),
+            previous_state: Some(prev_state.clone()),
+            restored_files: vec![RollbackBackedUpFile {
+                rel_path: "lib/beatoraja-0.9.0.jar".to_string(),
+                backup_rel_path: "files/lib/beatoraja-0.9.0.jar".to_string(),
+                backup_sha256: sha256_bytes_hex(old_core),
+                backup_size: old_core.len() as u64,
+            }],
+            added_files: vec!["lib/added-dep.jar".to_string()],
+        };
+        write_json_atomic(&tmp.join(ROLLBACK_FILE), &rb_snapshot).unwrap();
+
+        (prev_state, cur_state, rb_snapshot)
+    }
+
+    #[test]
+    fn rollback_preflight_fails_closed_on_missing_or_corrupted_backup_with_zero_mutations() {
+        let old_core = b"OLD_CORE_V1";
+        let new_core = b"NEW_CORE_V2";
+        let added_dep = b"ADDED_DEP_V2";
+
+        // Case A: corrupted backup file
+        let tmp_corrupt =
+            std::env::temp_dir().join(format!("raja-rb-corrupt-{}", Uuid::new_v4()));
+        setup_rollback_fixture(&tmp_corrupt, old_core, new_core, added_dep);
+        fs::write(
+            tmp_corrupt.join(ROLLBACK_DIR).join("files/lib/beatoraja-0.9.0.jar"),
+            b"CORRUPTED_BACKUP_BYTES",
+        )
+        .unwrap();
+
+        let err = rollback_last_enhanced_update(&tmp_corrupt).unwrap_err();
+        assert!(err.contains("Corrupted rollback backup"), "unexpected err: {}", err);
+        assert_eq!(fs::read(tmp_corrupt.join("lib/beatoraja-0.9.0.jar")).unwrap(), new_core);
+        assert_eq!(fs::read(tmp_corrupt.join("lib/added-dep.jar")).unwrap(), added_dep);
+        assert_eq!(read_installed_enhanced_state(&tmp_corrupt).unwrap().unwrap().build_id, 2);
+        let _ = fs::remove_dir_all(&tmp_corrupt);
+
+        // Case B: missing backup file
+        let tmp_missing =
+            std::env::temp_dir().join(format!("raja-rb-missing-{}", Uuid::new_v4()));
+        setup_rollback_fixture(&tmp_missing, old_core, new_core, added_dep);
+        fs::remove_file(
+            tmp_missing.join(ROLLBACK_DIR).join("files/lib/beatoraja-0.9.0.jar"),
+        )
+        .unwrap();
+
+        let err = rollback_last_enhanced_update(&tmp_missing).unwrap_err();
+        assert!(err.contains("Missing rollback backup"), "unexpected err: {}", err);
+        assert_eq!(fs::read(tmp_missing.join("lib/beatoraja-0.9.0.jar")).unwrap(), new_core);
+        assert_eq!(fs::read(tmp_missing.join("lib/added-dep.jar")).unwrap(), added_dep);
+        assert_eq!(read_installed_enhanced_state(&tmp_missing).unwrap().unwrap().build_id, 2);
+        let _ = fs::remove_dir_all(&tmp_missing);
+    }
+
+    #[test]
+    fn rollback_preflight_blocks_post_install_local_modification_with_zero_mutations() {
+        let old_core = b"OLD_CORE_V1";
+        let new_core = b"NEW_CORE_V2";
+        let added_dep = b"ADDED_DEP_V2";
+
+        // Case A: user modified a restored file on disk
+        let tmp_mod_restored =
+            std::env::temp_dir().join(format!("raja-rb-mod-restored-{}", Uuid::new_v4()));
+        setup_rollback_fixture(&tmp_mod_restored, old_core, new_core, added_dep);
+        let user_core = b"USER_PATCHED_CORE";
+        fs::write(tmp_mod_restored.join("lib/beatoraja-0.9.0.jar"), user_core).unwrap();
+
+        let err = rollback_last_enhanced_update(&tmp_mod_restored).unwrap_err();
+        assert!(err.contains("modified locally"), "unexpected err: {}", err);
+        assert_eq!(
+            fs::read(tmp_mod_restored.join("lib/beatoraja-0.9.0.jar")).unwrap(),
+            user_core
+        );
+        assert_eq!(
+            fs::read(tmp_mod_restored.join("lib/added-dep.jar")).unwrap(),
+            added_dep
+        );
+        assert_eq!(
+            read_installed_enhanced_state(&tmp_mod_restored).unwrap().unwrap().build_id,
+            2
+        );
+        let _ = fs::remove_dir_all(&tmp_mod_restored);
+
+        // Case B: user modified an added file on disk
+        let tmp_mod_added =
+            std::env::temp_dir().join(format!("raja-rb-mod-added-{}", Uuid::new_v4()));
+        setup_rollback_fixture(&tmp_mod_added, old_core, new_core, added_dep);
+        let user_dep = b"USER_CUSTOM_DEP";
+        fs::write(tmp_mod_added.join("lib/added-dep.jar"), user_dep).unwrap();
+
+        let err = rollback_last_enhanced_update(&tmp_mod_added).unwrap_err();
+        assert!(err.contains("modified locally"), "unexpected err: {}", err);
+        assert_eq!(
+            fs::read(tmp_mod_added.join("lib/beatoraja-0.9.0.jar")).unwrap(),
+            new_core
+        );
+        assert_eq!(
+            fs::read(tmp_mod_added.join("lib/added-dep.jar")).unwrap(),
+            user_dep
+        );
+        assert_eq!(
+            read_installed_enhanced_state(&tmp_mod_added).unwrap().unwrap().build_id,
+            2
+        );
+        let _ = fs::remove_dir_all(&tmp_mod_added);
+    }
+
+    #[test]
+    fn rollback_preflight_blocks_installed_version_mismatch_with_zero_mutations() {
+        let old_core = b"OLD_CORE_V1";
+        let new_core = b"NEW_CORE_V2";
+        let added_dep = b"ADDED_DEP_V2";
+
+        // Case A: build_id mismatch
+        let tmp_build =
+            std::env::temp_dir().join(format!("raja-rb-mismatch-b-{}", Uuid::new_v4()));
+        let (_, mut cur_state, _) =
+            setup_rollback_fixture(&tmp_build, old_core, new_core, added_dep);
+        cur_state.build_id = 99;
+        write_json_atomic(&tmp_build.join(STATE_FILE), &cur_state).unwrap();
+
+        let err = rollback_last_enhanced_update(&tmp_build).unwrap_err();
+        assert!(err.contains("Rollback snapshot targets"), "unexpected err: {}", err);
+        assert_eq!(fs::read(tmp_build.join("lib/beatoraja-0.9.0.jar")).unwrap(), new_core);
+        assert_eq!(fs::read(tmp_build.join("lib/added-dep.jar")).unwrap(), added_dep);
+        assert_eq!(read_installed_enhanced_state(&tmp_build).unwrap().unwrap().build_id, 99);
+        let _ = fs::remove_dir_all(&tmp_build);
+
+        // Case B: tag mismatch
+        let tmp_tag =
+            std::env::temp_dir().join(format!("raja-rb-mismatch-t-{}", Uuid::new_v4()));
+        let (_, mut cur_state_tag, _) =
+            setup_rollback_fixture(&tmp_tag, old_core, new_core, added_dep);
+        cur_state_tag.tag = "enhanced-v0.9.0-b99".to_string();
+        write_json_atomic(&tmp_tag.join(STATE_FILE), &cur_state_tag).unwrap();
+
+        let err = rollback_last_enhanced_update(&tmp_tag).unwrap_err();
+        assert!(err.contains("Rollback snapshot targets"), "unexpected err: {}", err);
+        assert_eq!(fs::read(tmp_tag.join("lib/beatoraja-0.9.0.jar")).unwrap(), new_core);
+        assert_eq!(fs::read(tmp_tag.join("lib/added-dep.jar")).unwrap(), added_dep);
+        assert_eq!(
+            read_installed_enhanced_state(&tmp_tag).unwrap().unwrap().tag,
+            "enhanced-v0.9.0-b99"
+        );
+        let _ = fs::remove_dir_all(&tmp_tag);
+    }
+
+    #[test]
+    fn rollback_crash_recovery_restores_target_build_and_preserves_rollback_snapshot_for_retry() {
+        let tmp = std::env::temp_dir().join(format!("raja-rb-crash-{}", Uuid::new_v4()));
+        let old_core = b"OLD_CORE_V1";
+        let new_core = b"NEW_CORE_V2";
+        let added_dep = b"ADDED_DEP_V2";
+
+        let (_, cur_state, _) = setup_rollback_fixture(&tmp, old_core, new_core, added_dep);
+
+        // Simulate an interrupted rollback tx left in phase = "applying":
+        // pre-rollback target-build files were backed up, added-dep.jar was deleted,
+        // and beatoraja-0.9.0.jar was partially overwritten with old_core.
+        let tx_id = "rb-crash-1";
+        let staging_dir = tmp.join(STAGING_DIR).join(tx_id);
+        let backup_dir = tmp.join(BACKUP_DIR).join(tx_id);
+        let backup_files_dir = backup_dir.join("files").join("lib");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::create_dir_all(&backup_files_dir).unwrap();
+        fs::write(backup_files_dir.join("beatoraja-0.9.0.jar"), new_core).unwrap();
+        fs::write(backup_files_dir.join("added-dep.jar"), added_dep).unwrap();
+
+        fs::remove_file(tmp.join("lib/added-dep.jar")).unwrap();
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), old_core).unwrap();
+
+        let tx = UpdateTransactionJournal {
+            schema_version: 1,
+            tx_id: tx_id.to_string(),
+            started_at: "2026-12-16T00:02:00Z".to_string(),
+            phase: "applying".to_string(),
+            staging_dir: format!("{}/{}", STAGING_DIR, tx_id),
+            backup_dir: format!("{}/{}", BACKUP_DIR, tx_id),
+            previous_state: Some(cur_state),
+            backed_up_files: vec![
+                RollbackBackedUpFile {
+                    rel_path: "lib/added-dep.jar".to_string(),
+                    backup_rel_path: "files/lib/added-dep.jar".to_string(),
+                    backup_sha256: sha256_bytes_hex(added_dep),
+                    backup_size: added_dep.len() as u64,
+                },
+                RollbackBackedUpFile {
+                    rel_path: "lib/beatoraja-0.9.0.jar".to_string(),
+                    backup_rel_path: "files/lib/beatoraja-0.9.0.jar".to_string(),
+                    backup_sha256: sha256_bytes_hex(new_core),
+                    backup_size: new_core.len() as u64,
+                },
+            ],
+            created_managed_files: vec![],
+        };
+        write_json_atomic(&tmp.join(TX_FILE), &tx).unwrap();
+
+        // Recovery must restore pre-rollback target-build files & current_state,
+        // clean tx/staging/backup dirs, and preserve .raja-enhanced-rollback* for retry.
+        let recovered = recover_pending_transaction(&tmp).unwrap();
+        assert!(recovered);
+        assert!(!tmp.join(TX_FILE).exists());
+        assert!(!staging_dir.exists());
+        assert!(!backup_dir.exists());
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), new_core);
+        assert_eq!(fs::read(tmp.join("lib/added-dep.jar")).unwrap(), added_dep);
+        assert_eq!(read_installed_enhanced_state(&tmp).unwrap().unwrap().build_id, 2);
+        assert!(tmp.join(ROLLBACK_FILE).is_file());
+        assert!(tmp.join(ROLLBACK_DIR).is_dir());
+
+        // Retrying rollback now succeeds cleanly
+        let res = rollback_last_enhanced_update(&tmp).unwrap();
+        assert_eq!(res.restored_files, 1);
+        assert_eq!(res.removed_files, 1);
+        assert_eq!(res.restored_build_id, Some(1));
+        assert_eq!(fs::read(tmp.join("lib/beatoraja-0.9.0.jar")).unwrap(), old_core);
+        assert!(!tmp.join("lib/added-dep.jar").exists());
+        assert_eq!(read_installed_enhanced_state(&tmp).unwrap().unwrap().build_id, 1);
+        assert!(!tmp.join(ROLLBACK_FILE).exists());
+        assert!(!tmp.join(ROLLBACK_DIR).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

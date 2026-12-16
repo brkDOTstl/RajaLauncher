@@ -1,7 +1,7 @@
 {
   "name": "raja-launcher",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Universal Windows Launcher for beatoraja / LR2oraja / Endless Dream",
   "type": "module",
   "scripts": {

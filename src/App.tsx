@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  DownloadCloud,
   Flame,
   FolderKanban,
   FolderPlus,
@@ -43,6 +44,7 @@ import { api, isTauriEnv } from "./api";
 import { BrandMark } from "./components/ui";
 import { DICT, LANGUAGE_LABELS, detectLanguageFromLocale } from "./i18n";
 import type {
+  EnhancedApplyResult,
   GameInstance,
   GameScanResult,
   GameStateEvent,
@@ -51,6 +53,7 @@ import type {
   LogLineEvent,
   PlayerProfileSummary,
   PluginUiDescriptor,
+  UpdaterProgressEvent,
 } from "./types";
 import { PlayView } from "./views/PlayView";
 import { ModsView } from "./views/ModsView";
@@ -61,6 +64,7 @@ import { LibraryView } from "./views/LibraryView";
 import { PluginHostView } from "./views/PluginHostView";
 import { RuntimeView } from "./views/RuntimeView";
 import { LogsView } from "./views/LogsView";
+import { UpdatesView } from "./views/UpdatesView";
 
 type TabId =
   | "play"
@@ -71,6 +75,7 @@ type TabId =
   | "library"
   | "runtime"
   | "logs"
+  | "updates"
   | `plugin:${string}`;
 type SettingsSubTab = "display" | "audio" | "player" | "extra";
 type ThemeMode = "light" | "dark";
@@ -145,6 +150,11 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
   const [scanning, setScanning] = useState(false);
   const [pluginUis, setPluginUis] = useState<PluginUiDescriptor[]>([]);
+  const [launcherVersion, setLauncherVersion] = useState("0.1.0");
+  const [enhancedProgress, setEnhancedProgress] =
+    useState<UpdaterProgressEvent | null>(null);
+  const [launcherProgress, setLauncherProgress] =
+    useState<UpdaterProgressEvent | null>(null);
 
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -168,11 +178,17 @@ export default function App() {
 
   // Initial load
   useEffect(() => {
-    Promise.all([api.getSystemLocale(), api.getLauncherData(), api.getGameState()])
-      .then(([loc, ld, gs]) => {
+    Promise.all([
+      api.getSystemLocale(),
+      api.getLauncherData(),
+      api.getGameState(),
+      api.getLauncherVersion(),
+    ])
+      .then(([loc, ld, gs, ver]) => {
         setSysLocale(loc);
         setData(ld);
         setGameState(gs);
+        setLauncherVersion(ver);
       })
       .catch((e) => notify(String(e), true));
   }, [notify]);
@@ -189,9 +205,20 @@ export default function App() {
     const unlistenState = listen<GameStateEvent>("game-state", (e) => {
       setGameState(e.payload);
     });
+    const unlistenUpdater = listen<UpdaterProgressEvent>(
+      "updater-progress",
+      (e) => {
+        if (e.payload.scope === "launcher") {
+          setLauncherProgress(e.payload);
+        } else {
+          setEnhancedProgress(e.payload);
+        }
+      }
+    );
     return () => {
       unlistenLog.then((f) => f());
       unlistenState.then((f) => f());
+      unlistenUpdater.then((f) => f());
     };
   }, []);
 
@@ -459,6 +486,27 @@ export default function App() {
     [activeInstance, notify, runScan, t.player.createdToast, t.player.switchVerifyFailed]
   );
 
+  const handleEnhancedApplied = useCallback(
+    async (result: EnhancedApplyResult) => {
+      setData(result.launcherData);
+      await runScan(result.instance.id);
+    },
+    [runScan]
+  );
+
+  const handleEnhancedRolledBack = useCallback(
+    async (gameDir: string) => {
+      const norm = gameDir.trim().toLowerCase();
+      const target =
+        data?.instances.find((i) => i.gameDir.trim().toLowerCase() === norm) ||
+        activeInstance;
+      if (target) {
+        await runScan(target.id);
+      }
+    },
+    [data?.instances, activeInstance, runScan]
+  );
+
   const handleRenamePlayerDisplayName = useCallback(
     async (playerId: string, displayName: string) => {
       if (!activeInstance) return;
@@ -637,6 +685,32 @@ export default function App() {
               })}
             </div>
           )}
+
+          {/* Utility / Online Installer & Updates (always accessible, even without an instance) */}
+          <div className="pt-2.5 mt-2 border-t border-[var(--border-subtle)] space-y-0.5">
+            <button
+              onClick={() => setTab("updates")}
+              className={`relative w-full h-9 px-3 rounded-[7px] text-[13px] flex items-center justify-between transition ${
+                tab === "updates"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] font-medium shadow-[var(--shadow-nav-active)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/[0.04] dark:hover:bg-white/[0.05] font-normal"
+              }`}
+            >
+              {tab === "updates" && (
+                <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-full bg-[var(--accent)]" />
+              )}
+              <span className="flex items-center gap-2.5">
+                <DownloadCloud
+                  className={`w-4 h-4 ${
+                    tab === "updates"
+                      ? "text-[var(--accent)]"
+                      : "text-[var(--text-tertiary)]"
+                  }`}
+                />
+                <span>{t.nav.updates}</span>
+              </span>
+            </button>
+          </div>
         </nav>
 
         {/* Sidebar Footer: Status + Language + Light/Dark Switch */}
@@ -660,7 +734,9 @@ export default function App() {
                 {gameState.running ? `${t.app.running} · ${gameState.pid}` : t.app.idle}
               </span>
             </span>
-            <span className="text-[var(--text-tertiary)] font-mono text-[10px]">v0.1.0</span>
+            <span className="text-[var(--text-tertiary)] font-mono text-[10px]">
+              v{launcherVersion}
+            </span>
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -697,7 +773,22 @@ export default function App() {
 
       {/* Main Workspace */}
       <main className="flex-1 min-w-0 relative overflow-hidden bg-[var(--bg-canvas)]">
-        {!activeInstance ? (
+        {tab === "updates" ? (
+          <UpdatesView
+            t={t}
+            activeInstance={activeInstance}
+            gameRunning={gameState.running}
+            launcherVersion={launcherVersion}
+            enhancedProgress={enhancedProgress}
+            launcherProgress={launcherProgress}
+            onClearEnhancedProgress={() => setEnhancedProgress(null)}
+            onClearLauncherProgress={() => setLauncherProgress(null)}
+            onEnhancedApplied={handleEnhancedApplied}
+            onEnhancedRolledBack={handleEnhancedRolledBack}
+            onGoToPlay={activeInstance ? () => setTab("play") : undefined}
+            notify={notify}
+          />
+        ) : !activeInstance ? (
           <div className="h-full flex flex-col items-center justify-center p-8 text-center">
             <div className="surface-card max-w-md w-full p-8 flex flex-col items-center">
               <BrandMark size={52} />
@@ -707,13 +798,22 @@ export default function App() {
               <p className="text-[13px] text-[var(--text-secondary)] mb-6 leading-relaxed">
                 {t.app.noInstanceDesc}
               </p>
-              <button
-                onClick={handleAddInstance}
-                className="fluent-btn-primary h-10 px-5 rounded-[8px] font-medium text-[13px] flex items-center gap-2"
-              >
-                <FolderPlus className="w-4 h-4" />
-                {t.app.chooseFolder}
-              </button>
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 w-full">
+                <button
+                  onClick={() => setTab("updates")}
+                  className="fluent-btn-primary h-10 px-4 rounded-[8px] font-medium text-[13px] flex items-center justify-center gap-2 w-full sm:w-auto"
+                >
+                  <DownloadCloud className="w-4 h-4 shrink-0" />
+                  <span>{t.app.onlineInstallEnhanced}</span>
+                </button>
+                <button
+                  onClick={handleAddInstance}
+                  className="fluent-btn-secondary h-10 px-4 rounded-[8px] font-medium text-[13px] flex items-center justify-center gap-2 w-full sm:w-auto"
+                >
+                  <FolderPlus className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                  <span>{t.app.chooseFolder}</span>
+                </button>
+              </div>
             </div>
           </div>
         ) : (

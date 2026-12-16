@@ -150,6 +150,17 @@ mod tests {
     }
 
     #[test]
+    fn parse_cli_ignores_self_update_cleanup_flag() {
+        assert_eq!(
+            parse_cli_launch_args(to_args(&[
+                "RajaLauncher.exe",
+                "--self-update-cleanup=RajaLauncher.exe.selfupdate-12345678-1234-1234-1234-123456789abc.bak",
+            ])),
+            None
+        );
+    }
+
+    #[test]
     fn parse_cli_handles_play_autoplay_practice_replay_config_and_chart() {
         assert_eq!(
             parse_cli_launch_args(to_args(&["beatoraja.exe", "-s"])),

@@ -648,3 +648,177 @@ export interface PluginHttpResponse {
   body: string;
   json: unknown | null;
 }
+
+// === Online Installer, Incremental Updater & Self-Updater ===
+
+export interface UpdaterProgressEvent {
+  scope: string;
+  stage: string;
+  message: string;
+  currentBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
+export interface ManifestFileEntry {
+  path: string;
+  sha256: string;
+  size: number;
+}
+
+export interface EnhancedComponentManifest {
+  version: string;
+  asset: string;
+  size: number;
+  sha256: string;
+  fileListSha256?: string | null;
+  coreJarPath?: string | null;
+  managedFiles: ManifestFileEntry[];
+  seedFiles: ManifestFileEntry[];
+  preservePaths: string[];
+  ensureDirs: string[];
+}
+
+export interface EnhancedManifest {
+  schemaVersion: number;
+  channel: string;
+  repo: string;
+  platform: string;
+  tag: string;
+  buildId: number;
+  gameVersion: string;
+  commitSha: string;
+  publishedAt: string;
+  minLauncherVersion: string;
+  components: {
+    core: EnhancedComponentManifest;
+    deps: EnhancedComponentManifest;
+    runtime: EnhancedComponentManifest;
+  };
+  protectedPaths: string[];
+  ensureDirs: string[];
+  notes?: string | null;
+}
+
+export interface LauncherManifest {
+  schemaVersion: number;
+  repo: string;
+  channel: string;
+  platform: string;
+  tag: string;
+  version: string;
+  commitSha: string;
+  publishedAt: string;
+  asset: string;
+  size: number;
+  sha256: string;
+  notes?: string | null;
+}
+
+export interface InstalledComponentState {
+  version: string;
+  sha256: string;
+  managedFiles: ManifestFileEntry[];
+}
+
+export interface InstalledEnhancedState {
+  schemaVersion: number;
+  buildId: number;
+  gameVersion: string;
+  tag: string;
+  commitSha: string;
+  installedAt: string;
+  components: {
+    core: InstalledComponentState;
+    deps: InstalledComponentState;
+    runtime: InstalledComponentState;
+  };
+}
+
+export interface EnhancedAssetUrls {
+  core: string;
+  deps: string;
+  runtime: string;
+}
+
+export interface EnhancedUpdateCheckResult {
+  updateAvailable: boolean;
+  launcherTooOld: boolean;
+  downgradeBlocked: boolean;
+  currentLauncherVersion: string;
+  installedState: InstalledEnhancedState | null;
+  manifest: EnhancedManifest;
+  assetUrls: EnhancedAssetUrls;
+  releaseNotes?: string | null;
+  releaseHtmlUrl: string;
+}
+
+export interface InstallConflict {
+  path: string;
+  localSha256: string | null;
+  expectedSha256: string | null;
+  targetSha256: string | null;
+  reason: string;
+}
+
+export interface EnhancedUpdatePlan {
+  mode: string;
+  targetBuildId: number;
+  targetTag: string;
+  installedBuildId: number | null;
+  installedTag: string | null;
+  launcherTooOld: boolean;
+  downgradeBlocked: boolean;
+  currentLauncherVersion: string;
+  minLauncherVersion: string;
+  componentsToDownload: string[];
+  totalDownloadBytes: number;
+  conflicts: InstallConflict[];
+  filesToReplace: string[];
+  filesToCreate: string[];
+  filesToDelete: string[];
+  seedFilesToCreate: string[];
+  seedFilesPreserved: string[];
+  preservedLegacyCores: string[];
+  ensureDirs: string[];
+  pendingRecovery: boolean;
+}
+
+export interface EnhancedApplyResult {
+  mode: string;
+  appliedBuildId: number;
+  appliedTag: string;
+  installedState: InstalledEnhancedState;
+  instance: GameInstance;
+  launcherData: LauncherData;
+  componentsDownloaded: string[];
+  filesWritten: number;
+  filesDeleted: number;
+  seedFilesCreated: number;
+  seedFilesPreserved: number;
+  rollbackAvailable: boolean;
+}
+
+export interface RollbackResult {
+  restoredFiles: number;
+  removedFiles: number;
+  restoredBuildId: number | null;
+  restoredTag: string | null;
+  removedState: boolean;
+}
+
+export interface LauncherUpdateCheckResult {
+  updateAvailable: boolean;
+  currentVersion: string;
+  manifest: LauncherManifest;
+  assetUrl: string;
+  releaseHtmlUrl: string;
+}
+
+export interface LauncherSelfUpdateResult {
+  version: string;
+  tag: string;
+  stagedNewPath: string;
+  backupPath: string;
+  relaunchSpawned: boolean;
+}
