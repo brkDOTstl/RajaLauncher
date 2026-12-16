@@ -212,6 +212,10 @@ async function nativeBoundary() {
     if (which === "absolute") entry.selectedCoreJar = entry.gameDir + "\\lib\\beatoraja-0.9.0.jar";
     if (which === "custom") entry.selectedCoreJar = "E:/Custom/alternate.jar";
     let attempt = 0;
+    const alternate = { ...entry, id:"alternate", name:"Alternate", gameDir:"E:\\Games\\Alternate" };
+    const otherState = {tag:"enhanced-v0.8.9",gameVersion:"0.8.9",buildId:1,installedAt:"2026-12-12",
+      commitSha:"a".repeat(40),components:{core:{version:"043c3a36ab6d"},deps:{version:"f256ba9db41c"},runtime:{version:"b38b7ff9eb1c"}}};
+    let installed = null;
     const emit = running => listeners["game-state"]?.({ payload:{ running,pid:running?123:null,mode:"play" } });
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(){} };
     window.__TAURI_INTERNALS__ = {
@@ -221,15 +225,57 @@ async function nativeBoundary() {
         if (cmd === "plugin:event|listen") { listeners[args.event] = callbacks.get(args.handler); return args.handler; }
         if (cmd === "plugin:event|unlisten") return;
         if (cmd === "get_system_locale") return "zh-CN";
-        if (cmd === "get_launcher_version") return "0.2.0";
+        if (cmd === "get_launcher_version_cmd") return "0.2.0";
+        if (cmd === "get_enhanced_install_state_cmd") {
+          return which==="multi" && args.gameDir.toLowerCase().startsWith("e:") ? otherState : installed;
+        }
+        if (which==="multi") {
+          if(cmd==="scan_instance") trace.push(["scan",args.instanceId]);
+          if(cmd==="rollback_enhanced_update_cmd"){
+            trace.push(["rollback",args.gameDir]);
+            await new Promise(ok=>setTimeout(ok,200));
+            return {restoredFiles:1,removedFiles:0,restoredBuildId:null,restoredTag:null,removedState:true};
+          }
+          if(cmd==="check_enhanced_update_cmd") {
+            trace.push(["check",args.gameDir]);
+            await new Promise(ok=>setTimeout(ok,400));
+          }
+        }
+        if (cmd === "check_enhanced_update_cmd") return {
+          updateAvailable: !installed, currentLauncherVersion: "0.2.0", installedState: installed,
+          launcherTooOld: false, downgradeBlocked: false, assetUrls: {}, releaseHtmlUrl: "",
+          manifest: { gameVersion: "0.9.0", tag: "enhanced-v0.9.0", minLauncherVersion: "0.2.0",
+            buildId: 1, components: { core: {coreJarPath: entry.selectedCoreJar} } }
+        };
+        if (cmd === "check_launcher_update_cmd") return {
+          updateAvailable: false, currentVersion: "0.2.0", releaseHtmlUrl: "",
+          manifest: {tag:"v0.2.0", version:"0.2.0",asset:"RajaLauncher.exe",size:7700000,sha256:"0".repeat(64)}
+        };
+        if (cmd === "plan_enhanced_update_cmd") return {
+          mode: installed ? "up_to_date" : which === "conflict" ? "first_adoption_needs_confirm" : "fresh_install",
+          targetBuildId:1, targetTag:"enhanced-v0.9.0", downgradeBlocked:false, launcherTooOld:false,
+          componentsToDownload:installed?[]:["core","deps","runtime"], totalDownloadBytes:installed?0:263270854,
+          conflicts:which === "conflict" ? [{path:"lib/beatoraja-0.9.0.jar",reason:"existing_untracked_differs",localSha256:"a".repeat(64),targetSha256:"b".repeat(64)}] : [],
+          filesToReplace:which==="conflict"?[entry.selectedCoreJar]:[], filesToCreate:installed||which==="conflict"?[]:[entry.selectedCoreJar], filesToDelete:[],
+          seedFilesToCreate:[], seedFilesPreserved:[], preservedLegacyCores:[], ensureDirs:[], pendingRecovery:which==="pending"
+        };
+        if (cmd === "apply_enhanced_update_cmd") {
+          if (which !== "empty") throw new Error("An unapproved fixture attempted to install");
+          await new Promise(ok=>setTimeout(ok,500));
+          installed = {tag:"enhanced-v0.9.0",gameVersion:"0.9.0",buildId:1,installedAt:"2026-12-16",
+            commitSha:"a".repeat(40),components:{core:{version:"043c3a36ab6d"},deps:{version:"f256ba9db41c"},runtime:{version:"b38b7ff9eb1c"}}};
+          return {mode:"fresh_install",appliedTag:installed.tag,appliedBuildId:1, installedState:installed,
+            instance:entry,launcherData:{language:null,activeInstanceId:entry.id,instances:[entry]},
+            filesWritten:334,filesDeleted:0,seedFilesCreated:79,rollbackAvailable:false};
+        }
         if (cmd === "get_launcher_data") {
           if (which === "failure" && !attempt++) throw new Error("Launcher data unavailable");
           if (which === "slow") await new Promise(ok => setTimeout(ok,800));
-          return { language:null, activeInstanceId:entry.id, instances:which === "empty" ? [] : [entry] };
+          return { language:null, activeInstanceId:entry.id, instances:which==="multi" ? [entry,alternate] : which === "empty" && !installed ? [] : [entry] };
         }
         if (cmd === "get_game_state") return {running:false};
         if (cmd === "list_plugin_uis") return [];
-        if (cmd === "path_exists") return which !== "missing";
+        if (cmd === "path_exists") return which === "multi" || (which !== "missing" && !args.path.includes("rollback"));
         if (cmd === "scan_instance") return which === "missing" ? {...scan,coreJars:[]} : scan;
         if (cmd === "read_sys_config_cmd") return {raw:{playername:profile.id}};
         if (cmd === "launch_game_cmd") { trace.push(args.req);emit(true);return 123; }
@@ -239,7 +285,7 @@ async function nativeBoundary() {
     };
   });
   await p.goto(origin + "?fixture=slow");
-  await p.locator(".desk-wait").waitFor();
+  await p.locator(".desk-wait").first().waitFor();
   await capture(p,"loading");
   await p.locator(".launch-action:enabled").waitFor();
   await capture(p,"enhanced");
@@ -283,6 +329,57 @@ async function nativeBoundary() {
       await p.locator(".launch-action:enabled").waitFor();
     }
   }
+  for (const state of ["empty","conflict","pending"]) {
+    await p.goto(origin+"?fixture="+state);
+    if (state === "empty") await p.locator(".welcome-scroll .launch-action").click();
+    else await navigate(p,"updates");
+    await p.locator(".channel-switch").waitFor();
+    const buttons = p.locator(".channel-switch button");
+    await buttons.nth(1).click();
+    await p.getByRole("button",{name:"检查启动器更新"}).click();
+    await p.getByText("当前 RajaLauncher 已是最新版本。").waitFor();
+    if (state==="empty") await capture(p, "launcher-channel");
+    await buttons.first().click();
+    if (state === "empty") await p.locator("#update-folder").fill("D:/Games/beatoraja");
+    await p.getByRole("button",{name:"检查最新版本"}).click();
+    await p.getByText("enhanced-v0.9.0",{exact:true}).first().waitFor();
+    const apply = p.getByRole("button",{name:"安装 / 应用更新"});
+    if (state === "empty") {
+      await capture(p, "install-plan");
+      await apply.click();
+      await p.locator(".is-setup .desk-head .desk-add:disabled").waitFor();
+      await p.locator("aside [data-dest=play]:enabled").waitFor();
+      await p.getByRole("button",{name:"前往开始游戏"}).click();
+      await p.locator(".launch-action:enabled").waitFor();
+      assert.equal(await p.locator(".title-block h1").textContent(),"beatoraja");
+    } else {
+      assert(await apply.isDisabled());
+      await p.locator(".desk-updates").evaluate(x=>{ x.scrollTop = x.scrollHeight; });
+      await capture(p, "plan-"+state);
+    }
+  }
+  await p.goto(origin + "?fixture=multi");
+  await p.locator(".launch-action:enabled").waitFor();
+  await navigate(p,"updates");
+  const picker = p.locator(".installation-select select");
+  const inspect = p.getByRole("button",{name:"检查最新版本"});
+  await inspect.click();
+  await p.locator(".installation-select select:disabled").waitFor();
+  await p.locator(".installation-select select:enabled").waitFor();
+  assert.equal(await picker.inputValue(),"example");
+  await p.locator("#update-folder").fill("e:/games/alternate/");
+  await p.getByRole("button",{name:"回滚上次更新"}).click();
+  await p.getByRole("button",{name:"确认回滚"}).click();
+  await p.locator(".installation-select select:enabled").waitFor();
+  await inspect.click();
+  await p.locator(".installation-select select:enabled").waitFor();
+  const history = await p.evaluate(()=>window.__testTrace);
+  assert(history.some(([kind,path])=>kind==="check" && path==="E:\\Games\\Alternate"));
+  assert(history.some(([kind,path])=>kind==="rollback" && path==="E:\\Games\\Alternate"));
+  assert(!history.some(([kind,id])=>kind==="scan" && id==="alternate"));
+  assert.equal(await picker.inputValue(),"example");
+  await navigate(p,"play");
+  await p.locator(".launch-action:enabled").waitFor();
   await p.close();
 }
 

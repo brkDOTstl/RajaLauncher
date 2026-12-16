@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Cpu,
   Database,
+  DownloadCloud,
   Flame,
   FolderKanban,
   FolderPlus,
@@ -41,10 +42,14 @@ import {
 } from "lucide-react";
 import { api, isTauriEnv } from "./api";
 import { BrandMark } from "./components/ui";
+import { TrackArtwork } from "./components/TrackArtwork";
+import { version as packageVersion } from "../package.json";
 import { LauncherShell, type LauncherLink } from "./components/LauncherShell";
 import { launcherCopy } from "./i18n/launcher";
 import { DICT, detectLanguageFromLocale } from "./i18n";
 import type {
+  EnhancedApplyResult,
+  UpdaterProgressEvent,
   GameInstance,
   GameScanResult,
   GameStateEvent,
@@ -55,6 +60,7 @@ import type {
   PluginUiDescriptor,
 } from "./types";
 import { PlayView } from "./views/PlayView";
+const UpdatesView = lazy(() => import("./views/UpdatesView").then(module => ({ default: module.UpdatesView })));
 const ModsView = lazy(() => import("./views/ModsView").then(module => ({ default: module.ModsView })));
 const IrView = lazy(() => import("./views/IrView").then(module => ({ default: module.IrView })));
 const SkinsView = lazy(() => import("./views/SkinsView").then(module => ({ default: module.SkinsView })));
@@ -73,6 +79,7 @@ type TabId =
   | "library"
   | "runtime"
   | "logs"
+  | "updates"
   | `plugin:${string}`;
 type SettingsSubTab = "display" | "audio" | "player" | "extra";
 type ThemeMode = "light" | "dark";
@@ -145,6 +152,10 @@ export default function App() {
   });
   const [logs, setLogs] = useState<LogLineEvent[]>([]);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
+  const [launcherVersion, setLauncherVersion] = useState(packageVersion);
+  const [updaterBusy, setUpdaterBusy] = useState(false);
+  const [enhancedProgress, setEnhancedProgress] = useState<UpdaterProgressEvent | null>(null);
+  const [launcherProgress, setLauncherProgress] = useState<UpdaterProgressEvent | null>(null);
   const [loadError, setLoadError] = useState("");
   const [loadAttempt, setLoadAttempt] = useState(0);
   const scanVersion = useRef(0);
@@ -175,12 +186,15 @@ export default function App() {
   useEffect(() => {
     let active = true;
     setLoadError("");
-    Promise.all([api.getSystemLocale(), api.getLauncherData(), api.getGameState()])
-      .then(([loc, ld, gs]) => {
+    Promise.all([api.getSystemLocale(), api.getLauncherData(), api.getGameState(),
+      isTauriEnv() ? api.getLauncherVersion() : Promise.resolve(packageVersion)])
+      .then(([loc, ld, gs, version]) => {
         if (!active) return;
         setSysLocale(loc);
+        setScanning(ld.instances.length > 0);
         setData(ld);
         setGameState(gs);
+        setLauncherVersion(version);
       })
       .catch((e) => { if (active) setLoadError(String(e)); });
     return () => { active = false; };
@@ -198,7 +212,18 @@ export default function App() {
     const unlistenState = listen<GameStateEvent>("game-state", (e) => {
       setGameState(e.payload);
     });
+    const unlistenUpdater = listen<UpdaterProgressEvent>(
+      "updater-progress",
+      (e) => {
+        if (e.payload.scope === "launcher") {
+          setLauncherProgress(e.payload);
+        } else {
+          setEnhancedProgress(e.payload);
+        }
+      }
+    );
     return () => {
+      unlistenUpdater.then(f => f());
       unlistenLog.then((f) => f());
       unlistenState.then((f) => f());
     };
@@ -258,6 +283,8 @@ export default function App() {
         if (version !== scanVersion.current) return;
         const freshData = await api.getLauncherData();
         if (version !== scanVersion.current) return;
+        const selected = freshData.instances.find(i => i.id === freshData.activeInstanceId) || freshData.instances[0];
+        if (selected?.id !== instanceId) return;
         setScan(res);
         setData(freshData);
         await loadSysPlayerName(res.gameDir, res.players, version);
@@ -481,6 +508,26 @@ export default function App() {
     [activeInstance, notify, runScan, t.player.createdToast, t.player.switchVerifyFailed]
   );
 
+  const handleEnhancedApplied = useCallback(
+    async (result: EnhancedApplyResult) => {
+      setData(result.launcherData);
+      // An instance change already schedules its own scan. A manual update can target another folder.
+      if (result.instance.id === activeInstance?.id &&
+          result.launcherData.activeInstanceId === activeInstance.id) {
+        await runScan(activeInstance.id);
+      }
+    },
+    [activeInstance?.id, runScan]
+  );
+
+  const handleEnhancedRolledBack = useCallback(
+    async (gameDir: string) => {
+      // Rollback never changes the active instance in the backend.
+      if (activeInstance && activeInstance.gameDir === gameDir) await runScan(activeInstance.id);
+    },
+    [activeInstance, runScan]
+  );
+
   const handleRenamePlayerDisplayName = useCallback(
     async (playerId: string, displayName: string) => {
       if (!activeInstance) return;
@@ -503,13 +550,14 @@ export default function App() {
 
 
   const links: LauncherLink[] = [
-    { id: "play", label: c.home, icon: <Gamepad2/>, group: "game" },
+    { id: "play", availableWithoutGame: true, label: c.home, icon: <Gamepad2/>, group: "game" },
     { id: "library", label: t.nav.library, icon: <FolderKanban/>, group: "game" },
     { id: "skins", label: t.nav.skins, icon: <Palette/>, group: "game" },
     { id: "settings", label: c.settings, icon: <Sliders/>, group: "game" },
     { id: "mods", label: c.mods, icon: <Puzzle/>, group: "extras",
       badge: activeInstance?.mods.filter(m => m.enabled).length },
     { id: "ir", label: c.ir, icon: <Globe/>, group: "extras", badge: activeInstance?.enabledIrPaths.length },
+    { id: "updates", label: c.updates, icon: <DownloadCloud/>, group: "system", availableWithoutGame: true },
     { id: "runtime", label: c.runtime, icon: <Cpu/>, group: "system" },
     { id: "logs", label: c.logs, icon: <Terminal/>, group: "system" },
   ];
@@ -523,10 +571,12 @@ export default function App() {
   }
 
   const waiting = <div role="status" className="desk-wait"><RefreshCw className="animate-spin" size={18}/>{c.loading}</div>;
+  if (!data && !loadError) return waiting;
   return (
     <LauncherShell
       data={data} instance={activeInstance} tab={tab} links={links} scanning={scanning}
       language={effectiveLang} theme={theme} sysLocale={sysLocale}
+      updaterBusy={updaterBusy} version={launcherVersion}
       running={gameState.running} onNavigate={handleNavigate} onAdd={handleAddInstance} onSwitch={handleSwitchInstance}
       onRescan={() => activeInstance && runScan(activeInstance.id)}
       onChangeLanguage={handleLanguageChange}
@@ -534,26 +584,60 @@ export default function App() {
       notify={notify}
     >
       <Suspense fallback={waiting}>
-        {!data && !loadError ? waiting : !activeInstance ? (
+        {loadError ? (
           <div className="desk-empty">
-            <div className="surface-card">
+            <div className="surface-card" role="alert">
               <BrandMark size={48}/>
-              <h1>{loadError ? t.app.error : t.app.noInstanceTitle}</h1>
-              <p>{loadError || c.noInstance}</p>
-              {loadError ? (
-                <button type="button" className="desk-button fluent-btn-primary" onClick={() => setLoadAttempt(a => a + 1)}>
-                  <RefreshCw size={16}/>{c.retry}
-                </button>
-              ) : (
-                <button type="button" className="desk-button fluent-btn-primary" onClick={handleAddInstance}>
-                  <FolderPlus size={16}/>{t.app.chooseFolder}
-                </button>
-              )}
+              <h1>{t.app.error}</h1>
+              <p>{loadError}</p>
+              <button type="button" className="desk-button fluent-btn-primary" onClick={() => setLoadAttempt(a => a + 1)}>
+                <RefreshCw size={16}/>{c.retry}
+              </button>
+            </div>
+          </div>
+        ) : tab === "updates" ? (
+          <UpdatesView
+            t={t}
+            language={effectiveLang}
+            onBusyChange={setUpdaterBusy}
+            activeInstance={activeInstance}
+            gameRunning={gameState.running}
+            launcherVersion={launcherVersion}
+            enhancedProgress={enhancedProgress}
+            launcherProgress={launcherProgress}
+            onClearEnhancedProgress={() => setEnhancedProgress(null)}
+            onClearLauncherProgress={() => setLauncherProgress(null)}
+            onEnhancedApplied={handleEnhancedApplied}
+            onEnhancedRolledBack={handleEnhancedRolledBack}
+            onGoToPlay={activeInstance ? () => setTab("play") : undefined}
+            notify={notify}
+          />
+        ) : !activeInstance ? (
+          <div className="launch-scroll welcome-scroll">
+            <div className="launch-page">
+              <section className="launch-cover">
+                <div className="launch-banner">
+                  <TrackArtwork/>
+                  <div className="launch-data">
+                    <div className="banner-kicker"><Layers size={16}/>beatoraja Enhanced</div>
+                    <div className="title-block"><h1>{t.app.noInstanceTitle}</h1></div>
+                    <p>{c.onboarding}</p>
+                    <div className="launch-actions">
+                      <button type="button" className="launch-action" onClick={() => setTab("updates")}>
+                        <DownloadCloud size={18}/>{c.install}
+                      </button>
+                      <button type="button" className="config-action" onClick={handleAddInstance}>
+                        <FolderPlus size={16}/>{c.existing}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </section>
             </div>
           </div>
         ) : (
           <>
-            {tab === "play" && (
+            {tab === "play" && (!scan && scanning ? waiting : (
               <PlayView
                 key={activeInstance.id}
                 language={effectiveLang}
@@ -573,7 +657,7 @@ export default function App() {
                 onNavigate={handleNavigate}
                 notify={notify}
               />
-            )}
+            ))}
             {tab === "mods" && (
               <ModsView
                 t={t}

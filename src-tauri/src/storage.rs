@@ -49,8 +49,13 @@ pub fn data_file_path() -> PathBuf {
     exe_d.join("launcher_data.json")
 }
 
-/// Builds a fresh `GameInstance` from a game directory path, auto-populating core JAR, mods, and active IRs.
-pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> GameInstance {
+/// Builds a fresh `GameInstance` from a game directory path, with optional core JAR and runtime overrides.
+fn build_instance_with_overrides(
+    game_dir: &Path,
+    custom_name: Option<String>,
+    selected_core_jar_override: Option<String>,
+    runtime_mode_override: Option<String>,
+) -> GameInstance {
     let scan = scan_game_directory(game_dir, &[], None);
     let name = custom_name.unwrap_or_else(|| {
         game_dir
@@ -61,13 +66,14 @@ pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> 
     });
 
     // Prefer latest Endless Dream, else LR2oraja, else beatoraja.jar / lib/beatoraja*.jar
-    let selected_core_jar = scan
-        .core_jars
-        .iter()
-        .find(|j| j.variant == "endlessdream")
-        .or_else(|| scan.core_jars.iter().find(|j| j.variant == "lr2oraja"))
-        .or_else(|| scan.core_jars.first())
-        .map(|j| j.rel_path.clone());
+    let selected_core_jar = selected_core_jar_override.or_else(|| {
+        scan.core_jars
+            .iter()
+            .find(|j| j.variant == "endlessdream")
+            .or_else(|| scan.core_jars.iter().find(|j| j.variant == "lr2oraja"))
+            .or_else(|| scan.core_jars.first())
+            .map(|j| j.rel_path.clone())
+    });
 
     // Default-enable IR plugins in `ir/` that are active `.jar` (not `.jarr` disabled)
     let enabled_ir_paths: Vec<String> = scan
@@ -78,14 +84,16 @@ pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> 
         .collect();
 
     // Pick runtime mode: bundled if exists, else game_jre if exists, else system
-    let runtime_mode = if scan.runtimes.iter().any(|r| r.source == "bundled" && r.exists) {
-        "bundled"
-    } else if scan.runtimes.iter().any(|r| r.source == "game_jre" && r.exists) {
-        "game_jre"
-    } else {
-        "system"
-    }
-    .to_string();
+    let runtime_mode = runtime_mode_override.unwrap_or_else(|| {
+        if scan.runtimes.iter().any(|r| r.source == "bundled" && r.exists) {
+            "bundled"
+        } else if scan.runtimes.iter().any(|r| r.source == "game_jre" && r.exists) {
+            "game_jre"
+        } else {
+            "system"
+        }
+        .to_string()
+    });
 
     GameInstance {
         id: Uuid::new_v4().to_string(),
@@ -108,6 +116,30 @@ pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> 
         presets: Vec::new(),
         active_preset_id: None,
     }
+}
+
+/// Builds a fresh `GameInstance` from a game directory path, auto-populating core JAR, mods, and active IRs.
+pub fn build_instance_from_dir(game_dir: &Path, custom_name: Option<String>) -> GameInstance {
+    build_instance_with_overrides(game_dir, custom_name, None, None)
+}
+
+/// Builds a `GameInstance` specifically for a managed beatoraja Enhanced installation,
+/// pinning `selected_core_jar` (default `"lib/beatoraja-0.9.0.jar"`) and `runtime_mode = "bundled"`.
+pub fn build_enhanced_instance_from_dir(
+    game_dir: &Path,
+    custom_name: Option<String>,
+    core_jar_rel: Option<&str>,
+) -> GameInstance {
+    let jar = core_jar_rel
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lib/beatoraja-0.9.0.jar");
+    build_instance_with_overrides(
+        game_dir,
+        custom_name,
+        Some(jar.to_string()),
+        Some("bundled".to_string()),
+    )
 }
 
 /// Reconciles `LauncherData` when the executable sits inside a relocatable/embedded game directory:
@@ -547,5 +579,40 @@ mod tests {
         assert_eq!(inst.wasapi_mode, "off");
         assert!(!inst.windows_raw_keyboard);
         assert!(!inst.audio_diagnostics);
+    }
+
+    #[test]
+    fn build_enhanced_instance_pins_beatoraja_090_and_bundled_even_with_legacy_cores() {
+        let tmp = std::env::temp_dir().join(format!("raja-enh-inst-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        // Create fake EndlessDream.jar at root and lib/beatoraja-0.9.0.jar
+        let ed_jar = tmp.join("EndlessDream.jar");
+        let f1 = fs::File::create(&ed_jar).unwrap();
+        let mut z1 = zip::ZipWriter::new(f1);
+        let opts = zip::write::SimpleFileOptions::default();
+        z1.start_file("bms/player/beatoraja/MainLoader.class", opts).unwrap();
+        z1.finish().unwrap();
+
+        let enh_jar = tmp.join("lib").join("beatoraja-0.9.0.jar");
+        let f2 = fs::File::create(&enh_jar).unwrap();
+        let mut z2 = zip::ZipWriter::new(f2);
+        z2.start_file("bms/player/beatoraja/DesktopLauncher.class", opts).unwrap();
+        z2.finish().unwrap();
+
+        let inst = build_enhanced_instance_from_dir(&tmp, Some("My Enhanced".to_string()), None);
+        let inst_custom =
+            build_enhanced_instance_from_dir(&tmp, None, Some("lib/beatoraja-0.9.1.jar"));
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(inst.name, "My Enhanced");
+        assert_eq!(inst.selected_core_jar.as_deref(), Some("lib/beatoraja-0.9.0.jar"));
+        assert_eq!(inst.runtime_mode, "bundled");
+        assert_eq!(inst.jvm_max_mem_mb, 4096);
+        assert_eq!(inst.gc_preset, "auto-zgc");
+        assert_eq!(inst.jvm_extra_args, "");
+        assert_eq!(
+            inst_custom.selected_core_jar.as_deref(),
+            Some("lib/beatoraja-0.9.1.jar")
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 ## 1. Foundations
 
-A fast Windows launcher with one clear play action. The reference is the existing Fluent-inspired component set in src/components/ui.tsx. Retain familiar input semantics, Segoe text and native dialogs. The visual signature comes from the platter, timing ticks and a restrained ice-blue signal drawn as scalable artwork. It is decoration, never a fabricated measurement. The desktop has one work area and one persistent navigator.
+A fast Windows launcher with one clear play action. The reference is the existing Fluent-inspired component set in src/components/ui.tsx. Retain familiar input semantics, Segoe text and native dialogs. The visual signature comes from a few flat, slanted timing marks and parallel lanes. The owner requested abstract graphical shapes with no turntable, glow, metallic effects or perspective. It is decoration, never a fabricated measurement. The desktop has one work area and one persistent navigator.
 
 The old home duplicated player, core and runtime data, clipped the WASAPI label, and made every setting compete for attention. The new reading order is installation, selected core and launch, player and preset, then optional controls. A task opens where its controls fit.
 
@@ -21,7 +21,7 @@ CSS variables in src/index.css are the source of truth. The paired values below 
 | action text / tint / line | #79e0fb / #163145 / #245775 | #05628a / #e2f4fa / #9bd8ec |
 | success / warning / error text | #77e9bc / #ffd284 / #ffa2ac | #0c714e / #884600 / #b62039 |
 
-The launch cover keeps a deep ink surface in both schemes. Artwork uses shades of steel, cyan, petrol and violet with restrained white highlights. Keep information out of non-text artwork. Never depend on hue alone to distinguish status.
+The launch cover keeps a deep ink surface in both schemes. Flat artwork uses a slate blue field (#11253d), cobalt, cyan and periwinkle bars, and fine indigo tracks. Keep information out of non-text artwork. Never depend on hue alone to distinguish status.
 
 ## 3. Typography
 
@@ -45,4 +45,4 @@ Segoe UI Variable, Segoe UI, Microsoft YaHei UI, Yu Gothic UI, system sans. Tech
 
 ## 7. Verification and boundaries
 
-Keep light and dark, zh/ja/en, all existing launch modes, profile selection, plugin tabs and per-instance settings. Use the existing browser preview fixtures for screenshots. Verify native callbacks without starting a real game. The forthcoming installation screen is owned separately and joins the same navigation shell. Mobile widths are layout stress checks for this desktop app. Content dialogs and existing dense editors must remain reachable even at narrow widths. No user files or account information in screenshots.
+Keep light and dark, zh/ja/en, all existing launch modes, profile selection, plugin tabs and per-instance settings. Use the existing browser preview fixtures for screenshots. Verify native callbacks without starting a real game. The installation page separates game and launcher updates in the same shell. First launch shows two actions, online installation and opening an existing folder. The launcher locks directory selection during checks and updates and validates the target before applying changes. Mobile widths are layout stress checks for this desktop app. Content dialogs and existing dense editors must remain reachable even at narrow widths. No user files or account information in screenshots.

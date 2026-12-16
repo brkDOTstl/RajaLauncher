@@ -1,13 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  EnhancedApplyResult,
+  EnhancedAssetUrls,
+  EnhancedManifest,
+  EnhancedUpdateCheckResult,
+  EnhancedUpdatePlan,
   EverythingStatus,
   GameInstance,
   GameScanResult,
   GameStateEvent,
+  InstalledEnhancedState,
   IrAccountEntry,
   IrLoginTestResult,
   JavaRuntimeInfo,
   LauncherData,
+  LauncherManifest,
+  LauncherSelfUpdateResult,
+  LauncherUpdateCheckResult,
   LocalTableInfo,
   ModAgentConfig,
   PlayerConfigPayload,
@@ -16,6 +25,7 @@ import type {
   PluginHttpRequest,
   PluginHttpResponse,
   PluginUiDescriptor,
+  RollbackResult,
   SkinDetailPayload,
   SkinListItem,
   SkinPropertyValues,
@@ -714,4 +724,66 @@ export const api = {
       modId,
       enabled,
     }),
+
+  // Online Installer, Incremental Updater & Launcher Self-Updater
+  getLauncherVersion: (): Promise<string> =>
+    isTauriEnv()
+      ? invoke<string>("get_launcher_version_cmd")
+      : Promise.resolve("0.1.0"),
+  getEnhancedInstallState: (
+    gameDir: string
+  ): Promise<InstalledEnhancedState | null> =>
+    isTauriEnv()
+      ? invoke<InstalledEnhancedState | null>("get_enhanced_install_state_cmd", {
+          gameDir,
+        })
+      : Promise.resolve(null),
+  checkEnhancedUpdate: (
+    gameDir: string | null,
+    includePrerelease: boolean
+  ): Promise<EnhancedUpdateCheckResult> =>
+    invoke<EnhancedUpdateCheckResult>("check_enhanced_update_cmd", {
+      gameDir,
+      includePrerelease,
+    }),
+  planEnhancedUpdate: (
+    gameDir: string,
+    manifest: EnhancedManifest
+  ): Promise<EnhancedUpdatePlan> =>
+    invoke<EnhancedUpdatePlan>("plan_enhanced_update_cmd", {
+      gameDir,
+      manifest,
+    }),
+  applyEnhancedUpdate: (params: {
+    gameDir: string;
+    manifest: EnhancedManifest;
+    assetUrls: EnhancedAssetUrls;
+    allowInPlaceAdopt: boolean;
+    allowModifiedOverwrite: boolean;
+    mirrorBaseUrl: string | null;
+    customInstanceName: string | null;
+    targetInstanceId?: string | null;
+    bindEnhancedCore?: boolean;
+  }): Promise<EnhancedApplyResult> =>
+    invoke<EnhancedApplyResult>("apply_enhanced_update_cmd", params),
+  cancelUpdater: (): Promise<void> =>
+    isTauriEnv() ? invoke<void>("cancel_updater_cmd") : Promise.resolve(),
+  rollbackEnhancedUpdate: (gameDir: string): Promise<RollbackResult> =>
+    invoke<RollbackResult>("rollback_enhanced_update_cmd", { gameDir }),
+  recoverEnhancedTransaction: (gameDir: string): Promise<boolean> =>
+    isTauriEnv()
+      ? invoke<boolean>("recover_enhanced_transaction_cmd", { gameDir })
+      : Promise.resolve(false),
+  checkLauncherUpdate: (
+    includePrerelease: boolean
+  ): Promise<LauncherUpdateCheckResult> =>
+    invoke<LauncherUpdateCheckResult>("check_launcher_update_cmd", {
+      includePrerelease,
+    }),
+  applyLauncherSelfUpdate: (params: {
+    manifest: LauncherManifest;
+    assetUrl: string;
+    mirrorBaseUrl: string | null;
+  }): Promise<LauncherSelfUpdateResult> =>
+    invoke<LauncherSelfUpdateResult>("apply_launcher_self_update_cmd", params),
 };

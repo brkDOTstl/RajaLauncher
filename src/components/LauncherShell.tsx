@@ -1,11 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, FolderOpen, FolderPlus, Languages, Menu, Moon, RefreshCw, Sun, X } from "lucide-react";
+import { ChevronLeft, ChevronDown, FolderOpen, FolderPlus, Languages, Menu, Moon, RefreshCw, Sun, X } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { DICT, LANGUAGE_LABELS, detectLanguageFromLocale } from "../i18n";
 import { launcherCopy } from "../i18n/launcher";
 import type { GameInstance, Language, LauncherData } from "../types";
 import { BrandMark } from "./ui";
-import { version } from "../../package.json";
 
 export interface LauncherLink {
   id: string;
@@ -58,6 +57,8 @@ interface Props {
   theme: "dark" | "light";
   tab: string;
   scanning: boolean;
+  version: string;
+  updaterBusy: boolean;
   running: boolean;
   links: LauncherLink[];
   onNavigate: (id: string) => void;
@@ -70,7 +71,7 @@ interface Props {
 }
 
 export function LauncherShell({
-  data, instance, language, theme, sysLocale, tab, scanning, running, links, onNavigate, onSwitch,
+  data, instance, language, theme, sysLocale, tab, scanning, running, links, version, updaterBusy, onNavigate, onSwitch,
   onToggleTheme, onChangeLanguage, onRescan, onAdd, notify, children,
 }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -87,12 +88,32 @@ export function LauncherShell({
     if (page.current) page.current.scrollTop = 0;
   }, [tab, instance?.id]);
 
+  const brand = (
+    <div className="rail-brand">
+      <BrandMark size={34}/>
+      <span>Raja<span>Launcher</span></span>
+    </div>
+  );
+  const preferences = (
+    <div className="rail-prefs">
+      <label className="rail-lang" title={c.language}>
+        <Languages size={16} aria-hidden="true"/>
+        <select aria-label={c.language} value={data?.language ?? "auto"} disabled={!data || updaterBusy}
+          onChange={e => onChangeLanguage(e.target.value).catch(error => notify(String(error), true))}>
+          <option value="auto">{t.app.languageAuto} ({LANGUAGE_LABELS[systemLanguage]})</option>
+          {(["zh", "ja", "en"] as const).map(l => <option key={l} value={l}>{LANGUAGE_LABELS[l]}</option>)}
+        </select>
+        <span>{LANGUAGE_LABELS[language]}</span>
+        <ChevronDown size={14} aria-hidden="true"/>
+      </label>
+      <button className="desk-icon" aria-label={themeLabel} title={themeLabel} onClick={onToggleTheme}>
+        {theme === "light" ? <Moon/> : <Sun/>}
+      </button>
+    </div>
+  );
   const rail = (
     <>
-      <div className="rail-brand">
-        <BrandMark size={34}/>
-        <span>Raja<span>Launcher</span></span>
-      </div>
+      {brand}
       <nav className="rail-nav" aria-label={c.menu}>
         {(["game", "extras", "plugins", "system"] as const).map(group => {
           const items = links.filter(item => item.group === group);
@@ -102,7 +123,7 @@ export function LauncherShell({
             {items.map(item => (
               <button key={item.id} type="button" title={item.detail || item.label}
                 className="rail-link" data-dest={item.id} aria-current={tab === item.id ? "page" : undefined}
-                disabled={!instance && !item.availableWithoutGame}
+                disabled={(!instance && !item.availableWithoutGame) || (updaterBusy && item.id !== "updates")}
                 onClick={() => { setMenuOpen(false); onNavigate(item.id); }}>
                 {item.icon}
                 <span>{item.label}</span>
@@ -114,29 +135,15 @@ export function LauncherShell({
         })}
       </nav>
       <div className="rail-foot">
-        <div className="rail-prefs">
-          <label className="rail-lang" title={c.language}>
-            <Languages size={16} aria-hidden="true"/>
-            <select aria-label={c.language} value={data?.language ?? "auto"} disabled={!data}
-              onChange={e => onChangeLanguage(e.target.value).catch(error => notify(String(error), true))}>
-              <option value="auto">{t.app.languageAuto} ({LANGUAGE_LABELS[systemLanguage]})</option>
-              {(["zh", "ja", "en"] as const).map(l => <option key={l} value={l}>{LANGUAGE_LABELS[l]}</option>)}
-            </select>
-            <span>{LANGUAGE_LABELS[language]}</span>
-            <ChevronDown size={14} aria-hidden="true"/>
-          </label>
-          <button className="desk-icon" aria-label={themeLabel} title={themeLabel} onClick={onToggleTheme}>
-            {theme === "light" ? <Moon/> : <Sun/>}
-          </button>
-        </div>
+        {preferences}
         <div className="rail-build">RajaLauncher <span>v{version}</span></div>
       </div>
     </>
   );
   return (
-    <div className="launcher-shell select-none" data-view={tab}>
+    <div className={"launcher-shell select-none" + (instance ? "" : " is-setup")} data-view={tab}>
       <aside className="desk-rail">{rail}</aside>
-      {menuOpen && (
+      {instance && menuOpen && (
         <LauncherDialog title={c.menu} onClose={() => setMenuOpen(false)} closeLabel={c.close}>
           <div className="mobile-rail">{rail}</div>
         </LauncherDialog>
@@ -148,7 +155,7 @@ export function LauncherShell({
             <>
               <label className="installation-select" title={instance.gameDir}>
                 <FolderOpen size={18} aria-hidden="true"/>
-                <select aria-label={c.directory} disabled={switching} value={instance.id}
+                <select aria-label={c.directory} disabled={switching || updaterBusy} value={instance.id}
                   onChange={async e => {
                     setSwitching(true);
                     try { await onSwitch(e.target.value); }
@@ -166,16 +173,25 @@ export function LauncherShell({
                 {instance.gameDir}
               </button>
               <div className="desk-head-actions">
-                <button type="button" className="desk-icon" disabled={scanning} onClick={onRescan}
+                <button type="button" className="desk-icon" disabled={scanning || updaterBusy} onClick={onRescan}
                   title={t.app.rescan} aria-label={t.app.rescan} aria-busy={scanning}>
                   <RefreshCw className={scanning ? "animate-spin" : ""}/>
                 </button>
-                <button type="button" className="desk-add" onClick={onAdd} title={t.app.addInstance} aria-label={c.add}>
+                <button type="button" className="desk-add" onClick={onAdd} disabled={updaterBusy} title={t.app.addInstance} aria-label={c.add}>
                   <FolderPlus size={16}/><span>{c.add}</span>
                 </button>
               </div>
             </>
-          ) : <span className="empty-heading">{c.directory}</span>}
+          ) : (
+            <>
+              {tab === "updates" ? (
+                <button className="desk-add" type="button" disabled={updaterBusy} aria-label={c.home} onClick={() => onNavigate("play")}>
+                  <ChevronLeft size={16}/><span>{c.home}</span>
+                </button>
+              ) : brand}
+              {preferences}
+            </>
+          )}
         </header>
         <main ref={page} className="desk-main">{children}</main>
       </div>
