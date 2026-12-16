@@ -2372,9 +2372,26 @@ pub fn plan_enhanced_install_or_update(
         }
     }
 
+    let old_managed_paths: HashSet<String> = installed_state
+        .as_ref()
+        .map(|st| {
+            st.components
+                .core
+                .managed_files
+                .iter()
+                .chain(st.components.deps.managed_files.iter())
+                .chain(st.components.runtime.managed_files.iter())
+                .filter_map(|e| validate_rel_path(&e.path).ok())
+                .map(|p| p.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut any_managed_exists = false;
     let mut any_untracked_differs = false;
     for (_, entry) in &all_managed {
+        let is_previously_managed = installed_state.is_some()
+            && old_managed_paths.contains(&entry.path.to_ascii_lowercase());
         let dest = game_dir.join(entry.path.replace('/', "\\"));
         match fs::symlink_metadata(&dest) {
             Ok(meta) => {
@@ -2388,20 +2405,18 @@ pub fn plan_enhanced_install_or_update(
                 if !meta.is_file() {
                     any_untracked_differs = true;
                     files_to_replace.push(entry.path.clone());
-                    if installed_state.is_none() {
-                        conflicts.push(InstallConflict {
-                            path: entry.path.clone(),
-                            local_sha256: None,
-                            expected_sha256: None,
-                            target_sha256: Some(entry.sha256.clone()),
-                            reason: "existing_path_is_not_file".to_string(),
-                        });
-                    }
+                    conflicts.push(InstallConflict {
+                        path: entry.path.clone(),
+                        local_sha256: None,
+                        expected_sha256: None,
+                        target_sha256: Some(entry.sha256.clone()),
+                        reason: "existing_path_is_not_file".to_string(),
+                    });
                 } else {
                     let (disk_sha, _) = sha256_file_hex(&dest)?;
                     if disk_sha != entry.sha256 {
                         files_to_replace.push(entry.path.clone());
-                        if installed_state.is_none() {
+                        if !is_previously_managed {
                             any_untracked_differs = true;
                             conflicts.push(InstallConflict {
                                 path: entry.path.clone(),
@@ -6754,5 +6769,200 @@ mod tests {
         assert!(!tmp.join(ROLLBACK_DIR).exists());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upgrade_detects_existing_untracked_file_conflict_for_newly_introduced_managed_path() {
+        block_on(async {
+        let tmp = std::env::temp_dir().join(format!("raja-upd-t331-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let jar_v1 = b"CORE_JAR_V1";
+        let dep_v1 = b"DEP_V1";
+        let rt_v1 = b"RT_V1";
+
+        let user_extra_dep = b"USER_CUSTOM_EXTRA_DEP";
+        let v2_extra_dep = b"ENHANCED_EXTRA_DEP_V2";
+        let same_dep = b"SAME_DEP_CONTENT";
+
+        let user_sha = sha256_bytes_hex(user_extra_dep);
+        let v2_sha = sha256_bytes_hex(v2_extra_dep);
+
+        // Fresh-install v1 (build_id = 1)
+        let (base1, m1, urls1, _, srv1) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", jar_v1)],
+                    &[],
+                    &[("lib/deps.jar", dep_v1)],
+                    &[("runtime/bin/java.exe", rt_v1)],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let mut data = LauncherData::default();
+        let cancel = AtomicBool::new(false);
+        let ep1 = EndpointConfig {
+            api_base_url: base1.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m1,
+            &urls1,
+            ApplyEnhancedOptions::default(),
+            &cancel,
+            false,
+            &mut data,
+            &ep1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base1, srv1);
+
+        // Write two untracked files into game_dir
+        fs::write(tmp.join("lib/extra-dep.jar"), user_extra_dep).unwrap();
+        fs::write(tmp.join("lib/same-dep.jar"), same_dep).unwrap();
+
+        // Plan upgrade to v2 (build_id = 2) introducing both newly managed files
+        let (base2, m2, urls2, _, srv2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", jar_v1)],
+                    &[],
+                    &[
+                        ("lib/deps.jar", dep_v1),
+                        ("lib/extra-dep.jar", v2_extra_dep),
+                        ("lib/same-dep.jar", same_dep),
+                    ],
+                    &[("runtime/bin/java.exe", rt_v1)],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.1",
+                    "21.0.5",
+                )
+            },
+            0,
+        );
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let plan = plan_enhanced_install_or_update(&tmp, &m2).unwrap();
+        assert_eq!(plan.mode, "upgrade");
+        assert!(
+            plan.files_to_replace
+                .iter()
+                .any(|p| p == "lib/extra-dep.jar"),
+            "expected lib/extra-dep.jar in files_to_replace: {:?}",
+            plan.files_to_replace
+        );
+        assert_eq!(plan.conflicts.len(), 1, "conflicts: {:?}", plan.conflicts);
+        assert_eq!(plan.conflicts[0].path, "lib/extra-dep.jar");
+        assert_eq!(plan.conflicts[0].reason, "existing_untracked_differs");
+        assert!(plan.conflicts[0].expected_sha256.is_none());
+        assert_eq!(plan.conflicts[0].local_sha256, Some(user_sha));
+        assert_eq!(plan.conflicts[0].target_sha256, Some(v2_sha));
+
+        // Apply with allow_modified_overwrite: false must fail without touching disk or state
+        let err = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions {
+                allow_modified_overwrite: false,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("explicit overwrite confirmation is required"),
+            "unexpected err: {}",
+            err
+        );
+        assert_eq!(
+            fs::read(tmp.join("lib/extra-dep.jar")).unwrap(),
+            user_extra_dep
+        );
+        assert_eq!(
+            read_installed_enhanced_state(&tmp)
+                .unwrap()
+                .unwrap()
+                .build_id,
+            1
+        );
+
+        // Apply with allow_modified_overwrite: true must succeed and allow rollback
+        let res2 = apply_enhanced_install_or_update_with_endpoints(
+            &tmp,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions {
+                allow_modified_overwrite: true,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base2, srv2);
+
+        assert_eq!(res2.applied_build_id, 2);
+        assert_eq!(
+            fs::read(tmp.join("lib/extra-dep.jar")).unwrap(),
+            v2_extra_dep
+        );
+        assert_eq!(
+            fs::read(tmp.join("lib/same-dep.jar")).unwrap(),
+            same_dep
+        );
+        assert_eq!(
+            read_installed_enhanced_state(&tmp)
+                .unwrap()
+                .unwrap()
+                .build_id,
+            2
+        );
+
+        let rb = rollback_last_enhanced_update(&tmp).unwrap();
+        assert_eq!(rb.restored_build_id, Some(1));
+        assert_eq!(
+            fs::read(tmp.join("lib/extra-dep.jar")).unwrap(),
+            user_extra_dep
+        );
+        assert_eq!(
+            read_installed_enhanced_state(&tmp)
+                .unwrap()
+                .unwrap()
+                .build_id,
+            1
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        });
     }
 }
