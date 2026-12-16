@@ -1,7 +1,17 @@
+/* Match compact Tailwind primitives used by older settings panels. */
+.launcher-shell :is(.rounded-md, [class~="rounded-[6px]"], [class~="rounded-[7px]"]) {
+  border-radius: var(--radius-control);
+}
+.launcher-shell :is(.rounded-lg, [class~="rounded-[8px]"], [class~="rounded-[9px]"]) {
+  border-radius: var(--radius-icon);
+}
+.launcher-shell :is(.rounded-xl, [class~="rounded-[10px]"]) { border-radius: var(--radius-tile); }
+.launcher-shell [class~="rounded-[5px]"] { border-radius: var(--radius-tag); }
+
 /* Window frame. All color and elevation roles are shared with the settings editors. */
 :root {
   --brand-ink: white;
-  --desk-radius: 16px;
+  --desk-radius: var(--radius-panel);
   --desk-gap: clamp(16px, 1.8vw, 24px);
   --desk-pad: clamp(20px, 2.45vw, 36px);
   --desk-width: 1180px;
@@ -21,7 +31,7 @@ body { margin: 0; }
 :where(.launcher-shell button):disabled, .launcher-shell select:disabled + span { opacity: .52; }
 :where(.launcher-shell) button { transition: transform 100ms var(--ease-desk), opacity 140ms; }
 :where(.launcher-shell) button:active:not(:disabled) { transform: translateY(1px); }
-:is(.fluent-btn-primary,.fluent-btn-secondary) { border-radius: 8px; }
+:is(.fluent-btn-primary,.fluent-btn-secondary) { border-radius: var(--radius-control); }
 :is(.fluent-btn-primary,.fluent-btn-secondary) svg { flex: none; }
 html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
 .launcher-shell {
@@ -73,7 +83,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   padding: 0 13px;
   gap: 12px;
   min-height: 42px;
-  border-radius: 9px;
+  border-radius: var(--radius-icon);
   margin-top: 3px;
   font-size: 14px;
   text-align: left;
@@ -90,7 +100,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   color: var(--text-secondary);
   text-align: center;
   font: 500 11px/19px "Cascadia Code", Consolas, monospace;
-  border-radius: 6px;
+  border-radius: var(--radius-tag);
 }
 .rail-link:hover:not(:disabled), .desk-icon:hover:not(:disabled), .desk-add:hover:not(:disabled),
 .rail-lang:hover, .installation-select:hover {
@@ -130,7 +140,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   min-height: 36px;
   font-size: 13px;
   font-weight: 500;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   color: var(--text-secondary);
 }
 .desk-icon { width: 36px; flex: none; }
@@ -227,7 +237,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   background: var(--bg-surface);
   border: 1px solid var(--border-default);
   box-shadow: var(--shadow-popover);
-  border-radius: 12px;
+  border-radius: var(--radius-tile);
   pointer-events: none;
   overflow-wrap: anywhere;
 }
@@ -293,7 +303,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
 .ready-state.inactive { color: #ffd284; }
 .ready-state.inactive i { background: currentColor; box-shadow: 0 0 0 4px #ffd2841a; }
 .banner-rule { height: 13px; width: 1px; background: #b3dbff45; }
-.version-link { color: #c3d9f0; gap: 6px; border-radius: 5px; min-height: 26px; padding: 0 6px; margin-left: -6px; }
+.version-link { color: #c3d9f0; gap: 6px; border-radius: var(--radius-tag); min-height: 26px; padding: 0 6px; margin-left: -6px; }
 .version-link:hover { background: #99cbff1f; color: white; }
 .title-block { gap: 14px; flex-wrap: wrap; margin-top: clamp(12px, 2.2vh, 22px); }
 .title-block h1 {
@@ -314,7 +324,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   color: #baf4ff;
   background: #34c8ff14;
   border: 1px solid #70d1fb48;
-  border-radius: 6px;
+  border-radius: var(--radius-tag);
   overflow-wrap: anywhere;
   max-width: 100%;
 }
@@ -330,7 +340,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   gap: 10px;
   font-size: 14px;
   font-weight: 600;
-  border-radius: 10px;
+  border-radius: var(--radius-icon);
   justify-content: center;
 }
 .launch-action {
@@ -358,7 +368,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   gap: 14px;
   padding: 6px clamp(14px, 1.75vw, 24px);
   position: relative;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   min-width: 0;
 }
 .launch-context button + button::before {
@@ -394,7 +404,7 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   border: 1px solid var(--warn-border);
   color: var(--warn-text);
   font-size: 13px;
-  border-radius: 8px;
+  border-radius: var(--radius-control);
 }
 .player-alert { margin-top: 14px; }
 .launch-columns {
@@ -513,7 +523,7 @@ button.panel-row:hover > svg:last-child { transform: translateX(3px); }
 .desk-choice {
   padding: 12px 14px;
   border: 1px solid var(--border-subtle);
-  border-radius: 10px;
+  border-radius: var(--radius-icon);
   background: var(--bg-surface-subtle);
   min-width: 0;
   text-align: left;
@@ -535,11 +545,11 @@ button.desk-choice:hover:not(:disabled) { border-color: var(--border-strong); ba
 .inline-toggle { font-size: 13px; }
 .dialog-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .dialog-actions .fluent-input { flex: 1 1 150px; }
-.desk-button { display: inline-flex; align-items: center; gap: 8px; justify-content: center; min-height: 36px; padding: 0 14px; border-radius: 8px; font-size: 13px; font-weight: 600; }
+.desk-button { display: inline-flex; align-items: center; gap: 8px; justify-content: center; min-height: 36px; padding: 0 14px; border-radius: var(--radius-control); font-size: 13px; font-weight: 600; }
 .desk-button svg { width: 16px; height: 16px; }
 .dialog-link { color: var(--accent-text); font-size: 13px; }
 .dialog-actions .dialog-link { margin-left: auto; }
-.command-preview { background: var(--bg-control); padding: 16px; border-radius: 8px; border: 1px solid var(--border-subtle); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.command-preview { background: var(--bg-control); padding: 16px; border-radius: var(--radius-control); border: 1px solid var(--border-subtle); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
 
 @media (max-width: 1080px) {
   .rail-brand { font-size: 16px; padding: 0 16px; }
@@ -709,7 +719,7 @@ button.desk-choice:hover:not(:disabled) { border-color: var(--border-strong); ba
   width: fit-content;
   max-width: 100%;
   padding: 4px;
-  border-radius: 10px;
+  border-radius: var(--radius-icon);
   border: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
   gap: 4px;
@@ -723,7 +733,7 @@ button.desk-choice:hover:not(:disabled) { border-color: var(--border-strong); ba
   min-height: 36px;
   font-size: 13px;
   font-weight: 600;
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   color: var(--text-secondary);
 }
 .channel-switch button:hover:not(:disabled) { color: var(--text-primary); }

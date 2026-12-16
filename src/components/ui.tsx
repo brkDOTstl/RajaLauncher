@@ -4,12 +4,12 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 /** Slanted note lanes echo the independent platter mark on the launch screen. */
 export const BrandMark: React.FC<{ size?: number }> = ({ size = 34 }) => (
   <svg aria-hidden="true" width={size} height={size} viewBox="0 0 36 36" fill="none" className="shrink-0">
-    <rect width="36" height="36" rx="10" fill="var(--accent)"/>
+    <rect width="36" height="36" rx="5" fill="var(--accent)"/>
     <g transform="translate(18 18) skewX(-12) translate(-18 -18)" fill="var(--brand-ink)">
-      <rect x="7" y="15" width="3.5" height="10" rx="1.5"/>
-      <rect x="13" y="9" width="3.5" height="18" rx="1.5"/>
-      <rect x="19" y="13" width="3.5" height="14" rx="1.5"/>
-      <rect x="25" y="9" width="3.5" height="10" rx="1.5"/>
+      <rect x="7" y="15" width="3.5" height="10" rx=".75"/>
+      <rect x="13" y="9" width="3.5" height="18" rx=".75"/>
+      <rect x="19" y="13" width="3.5" height="14" rx=".75"/>
+      <rect x="25" y="9" width="3.5" height="10" rx=".75"/>
     </g>
   </svg>
 );

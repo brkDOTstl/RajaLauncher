@@ -29,7 +29,7 @@ Segoe UI Variable, Segoe UI, Microsoft YaHei UI, Yu Gothic UI, system sans. Tech
 
 ## 4. Spacing and layout
 
-2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 56 and 64 px. Thin rules are 1 px. Radii 6, 8, 10, 12, 16 px or circular. Recessed controls, subtle flat card outline, floating shadow reserved for dialogs. Default window 1180 × 760, desktop minimum 960 × 640. Sidebar 184–216 px, content max 1180 px. Group essential actions above secondary options. Compact layouts below desktop use a collapsible navigator, wrapping controls and stacked sections. On short windows secondary content scrolls, with no page-level sideways scrolling.
+2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 56 and 64 px. Thin rules are 1 px. The owner prefers sharper corners. Use 3 px for badges, 4 px for fields and buttons, 5 px for icons and the primary action, 6 px for row groups, and 8 px for large panels. Keep status dots and switches round. Recessed controls, subtle flat card outline, floating shadow reserved for dialogs. Default window 1180 × 760, desktop minimum 960 × 640. Sidebar 184–216 px, content max 1180 px. Group essential actions above secondary options. Compact layouts below desktop use a collapsible navigator, wrapping controls and stacked sections. On short windows secondary content scrolls, with no page-level sideways scrolling.
 
 ## 5. Components
 

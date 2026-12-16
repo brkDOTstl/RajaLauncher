@@ -3,6 +3,11 @@
 
 :root {
   color-scheme: light;
+  --radius-tag: 3px;
+  --radius-control: 4px;
+  --radius-icon: 5px;
+  --radius-tile: 6px;
+  --radius-panel: 8px;
   --bg-sidebar: #f8fafc;
   --bg-canvas: #eff3f8;
   --bg-surface: #fff;
@@ -124,7 +129,7 @@ html.dark {
 .fluent-card {
   background-color: var(--bg-surface);
   box-shadow: var(--shadow-card);
-  border-radius: 12px;
+  border-radius: var(--radius-tile);
 }
 
 .fluent-input {
@@ -132,7 +137,7 @@ html.dark {
   border: 1px solid var(--border-default);
   border-bottom-color: var(--border-strong);
   color: var(--text-primary);
-  border-radius: 8px;
+  border-radius: var(--radius-control);
   transition: transform 100ms ease, opacity 140ms ease;
 }
 
