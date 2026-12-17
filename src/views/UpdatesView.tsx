@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Cpu,
   DownloadCloud,
   ExternalLink,
   FolderOpen,
@@ -32,6 +33,7 @@ import { launcherCopy } from "../i18n/launcher";
 import type { Language } from "../types";
 import type { Translations } from "../i18n";
 import type {
+  BundledRuntimeStatusResult,
   EnhancedApplyResult,
   EnhancedManifest,
   EnhancedUpdateCheckResult,
@@ -42,8 +44,12 @@ import type {
   UpdaterProgressEvent,
 } from "../types";
 
+export type UpdatesSection = "game" | "launcher" | "runtime";
+
 interface Props {
   language: Language;
+  section: UpdatesSection;
+  onSectionChange: (next: UpdatesSection) => void;
   onBusyChange: (busy: boolean) => void;
   t: Translations;
   activeInstance: GameInstance | null;
@@ -51,10 +57,13 @@ interface Props {
   launcherVersion: string;
   enhancedProgress: UpdaterProgressEvent | null;
   launcherProgress: UpdaterProgressEvent | null;
+  runtimeProgress: UpdaterProgressEvent | null;
   onClearEnhancedProgress: () => void;
   onClearLauncherProgress: () => void;
+  onClearRuntimeProgress: () => void;
   onEnhancedApplied: (result: EnhancedApplyResult) => Promise<void>;
   onEnhancedRolledBack: (gameDir: string) => Promise<void>;
+  onRuntimeUpdated: () => Promise<void>;
   onGoToPlay?: () => void;
   notify: (msg: string, isError?: boolean) => void;
 }
@@ -162,6 +171,8 @@ const ProgressPanel: React.FC<{
 
 export const UpdatesView: React.FC<Props> = ({
   language,
+  section,
+  onSectionChange,
   onBusyChange,
   t,
   activeInstance,
@@ -169,16 +180,18 @@ export const UpdatesView: React.FC<Props> = ({
   launcherVersion,
   enhancedProgress,
   launcherProgress,
+  runtimeProgress,
   onClearEnhancedProgress,
   onClearLauncherProgress,
+  onClearRuntimeProgress,
   onEnhancedApplied,
   onEnhancedRolledBack,
+  onRuntimeUpdated,
   onGoToPlay,
   notify,
 }) => {
   // === Section A: beatoraja Enhanced state ===
   const c = launcherCopy[language];
-  const [section, setSection] = useState<"game" | "launcher">("game");
   const [planDirectory, setPlanDirectory] = useState("");
   const [choosingFolder, setChoosingFolder] = useState(false);
   const [targetDir, setTargetDir] = useState<string>(
@@ -223,6 +236,15 @@ export const UpdatesView: React.FC<Props> = ({
   const [launcherCheck, setLauncherCheck] =
     useState<LauncherUpdateCheckResult | null>(null);
 
+  // === Section C: Standalone Java Runtime state ===
+  const [checkingRuntime, setCheckingRuntime] = useState(false);
+  const [installingRuntime, setInstallingRuntime] = useState(false);
+  const [runtimeStatus, setRuntimeStatus] =
+    useState<BundledRuntimeStatusResult | null>(null);
+  const [runtimeResultWarning, setRuntimeResultWarning] = useState<
+    string | null
+  >(null);
+
   const enhancedBusy =
     choosingFolder ||
     checkingEnhanced ||
@@ -230,7 +252,12 @@ export const UpdatesView: React.FC<Props> = ({
     applyingEnhanced ||
     rollingBack ||
     recoveringTx;
-  const anyUpdaterBusy = enhancedBusy || updatingLauncher || checkingLauncher;
+  const anyUpdaterBusy =
+    enhancedBusy ||
+    updatingLauncher ||
+    checkingLauncher ||
+    checkingRuntime ||
+    installingRuntime;
   React.useLayoutEffect(() => {
     onBusyChange(anyUpdaterBusy);
     return () => onBusyChange(false);
@@ -628,6 +655,104 @@ export const UpdatesView: React.FC<Props> = ({
     }
   };
 
+  const handleCheckRuntimeUpdate = useCallback(async () => {
+    if (checkingRuntime || installingRuntime) return;
+    setCheckingRuntime(true);
+    setRuntimeResultWarning(null);
+    try {
+      const res = await api.checkBundledRuntimeStatus(
+        activeInstance?.gameDir ?? null,
+        activeInstance?.selectedCoreJar ?? null,
+        includePrerelease
+      );
+      setRuntimeStatus(res);
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setCheckingRuntime(false);
+    }
+  }, [
+    checkingRuntime,
+    installingRuntime,
+    activeInstance?.gameDir,
+    activeInstance?.selectedCoreJar,
+    includePrerelease,
+    notify,
+  ]);
+
+  useEffect(() => {
+    setRuntimeStatus(null);
+    setRuntimeResultWarning(null);
+  }, [
+    activeInstance?.gameDir,
+    activeInstance?.selectedCoreJar,
+    includePrerelease,
+  ]);
+
+  useEffect(() => {
+    if (section === "runtime" && runtimeStatus === null && !checkingRuntime) {
+      void handleCheckRuntimeUpdate();
+    }
+  }, [section, runtimeStatus, checkingRuntime, handleCheckRuntimeUpdate]);
+
+  const handleInstallOrUpdateRuntime = async () => {
+    if (
+      !runtimeStatus ||
+      anyUpdaterBusy ||
+      gameRunning ||
+      mirrorInvalid
+    ) {
+      return;
+    }
+    setInstallingRuntime(true);
+    setCancelling(false);
+    setRuntimeResultWarning(null);
+    onClearRuntimeProgress();
+    try {
+      const res = await api.installBundledRuntime({
+        gameDir: activeInstance?.gameDir ?? null,
+        selectedCoreJar: activeInstance?.selectedCoreJar ?? null,
+        manifest: runtimeStatus.manifest,
+        runtimeAssetUrl: runtimeStatus.runtimeAssetUrl,
+        mirrorBaseUrl: trimmedMirror || null,
+        allowUpdateExisting: true,
+      });
+      onClearRuntimeProgress();
+      window.dispatchEvent(new Event("raja:bundled-runtime-updated"));
+      await onRuntimeUpdated();
+      const fresh = await api.checkBundledRuntimeStatus(
+        activeInstance?.gameDir ?? null,
+        activeInstance?.selectedCoreJar ?? null,
+        includePrerelease
+      );
+      setRuntimeStatus(fresh);
+
+      if (!res.compatibleWithPlay) {
+        const reason =
+          res.playIncompatibilityReason || t.runtime.bundledIncompatibleWarn;
+        setRuntimeResultWarning(reason);
+        notify(reason, true);
+      } else if (
+        !res.compatibleWithConfig &&
+        res.configIncompatibilityReason
+      ) {
+        setRuntimeResultWarning(res.configIncompatibilityReason);
+        notify(
+          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${res.runtimeVersion})`
+        );
+      } else {
+        notify(
+          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${res.runtimeVersion})`
+        );
+      }
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setInstallingRuntime(false);
+      setCancelling(false);
+    }
+  };
+
   const reasons: Record<string, string> = {
     existing_path_is_not_file: c.dirConflict,
     existing_untracked_differs: c.localFile,
@@ -643,10 +768,12 @@ export const UpdatesView: React.FC<Props> = ({
       <div className="max-w-[920px] mx-auto px-6 py-5 space-y-6">
         <PageHeader title={t.updates.title} subtitle={t.updates.subtitle} />
         <div className="channel-switch" role="group" aria-label={t.nav.updates}>
-          <button type="button" onClick={() => setSection("game")} disabled={anyUpdaterBusy}
+          <button type="button" onClick={() => onSectionChange("game")} disabled={anyUpdaterBusy}
             aria-pressed={section === "game"}><DownloadCloud size={16}/>{c.gameUpdate}</button>
-          <button type="button" onClick={() => setSection("launcher")} disabled={anyUpdaterBusy}
+          <button type="button" onClick={() => onSectionChange("launcher")} disabled={anyUpdaterBusy}
             aria-pressed={section === "launcher"}><RefreshCw size={16}/>{c.appUpdate}</button>
+          <button type="button" onClick={() => onSectionChange("runtime")} disabled={anyUpdaterBusy}
+            aria-pressed={section === "runtime"}><Cpu size={16}/>{c.runtimeUpdate}</button>
         </div>
 
         {/* =====================================================================
@@ -1372,6 +1499,175 @@ export const UpdatesView: React.FC<Props> = ({
           )}
         </section>
 
+        {/* =====================================================================
+            SECTION C: Standalone Bundled Java Runtime Installer & Updater
+           ===================================================================== */}
+        <section hidden={section !== "runtime"} className="space-y-3 pb-4">
+          <SectionTitle
+            right={
+              <span className="text-[11px] font-mono text-[var(--text-tertiary)]">
+                {t.updates.runtimeRepoHint}
+              </span>
+            }
+          >
+            {t.updates.runtimeSection}
+          </SectionTitle>
+
+          <div className="surface-card p-4 space-y-3.5">
+            {!activeInstance && (
+              <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+                {t.updates.runtimePortableHint}
+              </div>
+            )}
+
+            <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--text-tertiary)]">
+                  {t.updates.runtimeTargetPathLabel}
+                </span>
+                {checkingRuntime && (
+                  <Loader2 className="w-3.5 h-3.5 text-[var(--text-tertiary)] animate-spin" />
+                )}
+              </div>
+              <div className="text-[12px] font-mono text-[var(--text-primary)] break-all">
+                {runtimeStatus?.installTargetDir ||
+                  (activeInstance
+                    ? `${activeInstance.gameDir.replace(/[\\/]+$/, "")}\\runtime`
+                    : "runtime\\")}
+              </div>
+
+              {runtimeStatus && (
+                <div className="flex flex-wrap items-center gap-2 pt-1 text-[12px]">
+                  {runtimeStatus.bundledExists ? (
+                    <Badge tone="success">
+                      <CheckCircle2 className="w-3 h-3" />
+                      {t.updates.runtimeStatusInstalled}
+                      {runtimeStatus.installedRuntimeVersion
+                        ? ` (Java ${runtimeStatus.installedRuntimeVersion})`
+                        : ""}
+                    </Badge>
+                  ) : (
+                    <Badge tone="neutral">
+                      <XCircle className="w-3 h-3" />
+                      {t.updates.runtimeStatusMissing}
+                    </Badge>
+                  )}
+
+                  {runtimeStatus.bundledExists &&
+                    (runtimeStatus.updateAvailable ? (
+                      <Badge tone="accent">
+                        {t.updates.runtimeUpdateAvailable}
+                      </Badge>
+                    ) : (
+                      <Badge tone="success">
+                        {t.updates.runtimeUpToDate}
+                      </Badge>
+                    ))}
+
+                  <Badge tone="neutral" className="font-mono">
+                    {runtimeStatus.latestTag} · Java{" "}
+                    {runtimeStatus.latestRuntimeVersion}
+                  </Badge>
+                  <span className="text-[11px] font-mono text-[var(--text-tertiary)]">
+                    {runtimeStatus.runtimeAssetName} ·{" "}
+                    {formatBytes(runtimeStatus.runtimeSizeBytes)}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {runtimeStatus?.targetCoreCompatibilityWarning && (
+              <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-3 py-2 text-[12px] flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{runtimeStatus.targetCoreCompatibilityWarning}</span>
+              </div>
+            )}
+
+            {runtimeResultWarning && (
+              <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-3 py-2 text-[12px] flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{runtimeResultWarning}</span>
+              </div>
+            )}
+
+            {gameRunning && (
+              <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-3 py-2 text-[12px] flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{t.updates.gameRunningWarn}</span>
+              </div>
+            )}
+
+            {mirrorInvalid && (
+              <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-2 text-[12px]">
+                {t.updates.mirrorInvalidHttps}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                disabled={anyUpdaterBusy}
+                onClick={handleCheckRuntimeUpdate}
+                className="fluent-btn-secondary h-9 px-3.5 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    checkingRuntime ? "animate-spin" : ""
+                  }`}
+                />
+                {checkingRuntime
+                  ? t.updates.checking
+                  : t.updates.runtimeCheckBtn}
+              </button>
+
+              <button
+                type="button"
+                disabled={
+                  anyUpdaterBusy ||
+                  gameRunning ||
+                  mirrorInvalid ||
+                  !runtimeStatus
+                }
+                onClick={handleInstallOrUpdateRuntime}
+                className="fluent-btn-primary h-9 px-4 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
+              >
+                {installingRuntime ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <DownloadCloud className="w-3.5 h-3.5" />
+                )}
+                {installingRuntime
+                  ? t.updates.runtimeInstalling
+                  : !runtimeStatus?.bundledExists
+                  ? t.updates.runtimeInstallBtn
+                  : runtimeStatus.updateAvailable
+                  ? t.updates.runtimeUpdateBtn
+                  : t.updates.runtimeReinstallBtn}
+              </button>
+
+              {installingRuntime && (
+                <button
+                  type="button"
+                  disabled={cancelling}
+                  onClick={handleCancelUpdater}
+                  className="h-9 px-3 rounded-[7px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  {cancelling
+                    ? t.updates.cancelling
+                    : t.updates.cancelAction}
+                </button>
+              )}
+            </div>
+
+            <ProgressPanel
+              progress={runtimeProgress}
+              stageLabel={t.updates.progressStage}
+              active={installingRuntime}
+            />
+          </div>
+        </section>
+
         {/* Collapsible Advanced Section */}
         <ExpanderCard
           icon={<Settings2 className="w-4 h-4" />}
@@ -1432,6 +1728,7 @@ export const UpdatesView: React.FC<Props> = ({
                   setIncludePrerelease(value);
                   setEnhancedCheck(null);
                   setLauncherCheck(null);
+                  setRuntimeStatus(null);
                   setEnhancedPlan(null);
                   setConfirmGateChecked(false);
                 }}

@@ -37,6 +37,8 @@ pub const SELF_UPDATE_CLEANUP_ARG_PREFIX: &str = "--self-update-cleanup=";
 pub const ENHANCED_CORE_JAR_REL: &str = "lib/beatoraja-0.9.0.jar";
 
 pub const STATE_FILE: &str = ".raja-enhanced-state.json";
+pub const RUNTIME_STATE_FILE: &str = ".raja-runtime-state.json";
+pub const OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR: u16 = 17;
 pub const TX_FILE: &str = ".raja-enhanced-tx.json";
 pub const ROLLBACK_FILE: &str = ".raja-enhanced-rollback.json";
 pub const ROLLBACK_DIR: &str = ".raja-enhanced-rollback";
@@ -75,6 +77,7 @@ pub const CLIENT_PROTECTED_PATHS: &[&str] = &[
     "runtime/everything",
     ".raja-enhanced-state.json",
     ".raja-enhanced-tx.json",
+    ".raja-runtime-state.json",
 ];
 
 /// Hardcoded client-enforced paths that must always be preserved across runtime/core updates.
@@ -229,6 +232,55 @@ pub struct InstalledEnhancedState {
     pub commit_sha: String,
     pub installed_at: String,
     pub components: InstalledEnhancedComponents,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledStandaloneRuntimeState {
+    pub schema_version: u32,
+    pub tag: String,
+    pub build_id: u64,
+    pub version: String,
+    pub sha256: String,
+    pub installed_at: String,
+    #[serde(default)]
+    pub managed_files: Vec<ManifestFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundledRuntimeStatusResult {
+    pub bundled_exists: bool,
+    pub bundled_home_dir: String,
+    pub install_target_dir: String,
+    pub update_available: bool,
+    pub installed_runtime_version: Option<String>,
+    pub latest_tag: String,
+    pub latest_build_id: u64,
+    pub latest_runtime_version: String,
+    pub runtime_asset_name: String,
+    pub runtime_size_bytes: u64,
+    pub runtime_asset_url: String,
+    pub manifest: EnhancedManifest,
+    pub expected_java_major: u16,
+    pub target_core_play_java_major: Option<u16>,
+    pub target_core_config_java_major: Option<u16>,
+    pub target_core_requires_javafx_web: bool,
+    pub target_core_compatibility_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandaloneRuntimeInstallResult {
+    pub runtime_dir: String,
+    pub tag: String,
+    pub runtime_version: String,
+    pub files_written: usize,
+    pub installed_runtime: crate::models::JavaRuntimeInfo,
+    pub compatible_with_play: bool,
+    pub play_incompatibility_reason: Option<String>,
+    pub compatible_with_config: bool,
+    pub config_incompatibility_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1303,6 +1355,41 @@ pub fn get_enhanced_install_state(
     game_dir: &Path,
 ) -> Result<Option<InstalledEnhancedState>, String> {
     read_installed_enhanced_state(game_dir)
+}
+
+pub fn read_standalone_runtime_state(
+    target_root: &Path,
+) -> Result<Option<InstalledStandaloneRuntimeState>, String> {
+    let state_path = target_root.join(RUNTIME_STATE_FILE);
+    match fs::symlink_metadata(&state_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect {}: {}",
+                state_path.display(),
+                e
+            ))
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(format!(
+                    "Invalid runtime state file at {}",
+                    state_path.display()
+                ));
+            }
+        }
+    }
+    let raw = fs::read_to_string(&state_path)
+        .map_err(|e| format!("Failed reading {}: {}", state_path.display(), e))?;
+    let state: InstalledStandaloneRuntimeState = serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt {}: {}", state_path.display(), e))?;
+    if state.schema_version != 1 {
+        return Err(format!(
+            "Unsupported standalone runtime state schemaVersion {}",
+            state.schema_version
+        ));
+    }
+    Ok(Some(state))
 }
 
 fn restore_file_from_backup(backup_file: &Path, dest: &Path) -> Result<(), String> {
@@ -3577,6 +3664,644 @@ pub fn upsert_enhanced_instance(
     launcher_data.active_instance_id = Some(inst.id.clone());
     launcher_data.instances.push(inst.clone());
     inst
+}
+
+// === Standalone Bundled Runtime Status & Installer ===
+
+struct RuntimeStagingDirGuard(PathBuf);
+
+impl Drop for RuntimeStagingDirGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn resolve_runtime_target_root(
+    launcher_exe_dir: &Path,
+    game_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(gd) = game_dir {
+        if !gd.is_dir() {
+            return Err(format!("Game directory not found: {}", gd.display()));
+        }
+    }
+    if launcher_exe_dir
+        .join("runtime")
+        .join("bin")
+        .join("java.exe")
+        .is_file()
+    {
+        Ok(launcher_exe_dir.to_path_buf())
+    } else if let Some(gd) = game_dir {
+        Ok(gd.to_path_buf())
+    } else {
+        Ok(launcher_exe_dir.to_path_buf())
+    }
+}
+
+fn resolve_core_jar_path(game_dir: Option<&Path>, selected_core_jar: Option<&str>) -> Option<PathBuf> {
+    let raw = selected_core_jar.map(str::trim).filter(|s| !s.is_empty())?;
+    let p = Path::new(raw);
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        game_dir?.join(p)
+    };
+    if full.is_file() {
+        Some(full)
+    } else {
+        None
+    }
+}
+
+fn manifest_runtime_has_javafx_web(manifest: &EnhancedManifest) -> bool {
+    manifest.components.runtime.managed_files.iter().any(|e| {
+        let lower = e.path.to_ascii_lowercase();
+        lower.ends_with("/jfxwebkit.dll")
+            || lower.ends_with("/javafx.web.jmod")
+            || lower.contains("javafx.web")
+            || lower.contains("jfxwebkit")
+    })
+}
+
+#[derive(Debug, Default)]
+struct TargetCoreRuntimeRequirements {
+    play_java_major: Option<u16>,
+    config_java_major: Option<u16>,
+    requires_javafx_web: bool,
+    compatibility_warning: Option<String>,
+}
+
+fn inspect_target_core_runtime_requirements(
+    game_dir: Option<&Path>,
+    selected_core_jar: Option<&str>,
+    manifest: &EnhancedManifest,
+) -> TargetCoreRuntimeRequirements {
+    let Some(core_path) = resolve_core_jar_path(game_dir, selected_core_jar) else {
+        return TargetCoreRuntimeRequirements::default();
+    };
+    let play_target = crate::scanner::inspect_core_launch_target(&core_path, "play");
+    let config_target = crate::scanner::inspect_core_launch_target(&core_path, "config");
+
+    let play_java_major = play_target.required_java_major;
+    let config_java_major = config_target.required_java_major;
+    let requires_javafx_web = play_target.requires_javafx_web || config_target.requires_javafx_web;
+
+    let mut warnings = Vec::new();
+    let max_required_major = play_java_major
+        .unwrap_or(0)
+        .max(config_java_major.unwrap_or(0));
+    if max_required_major > OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR {
+        warnings.push(format!(
+            "Selected core requires Java {}+, while the official bundled runtime is Java {}",
+            max_required_major, OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR
+        ));
+    }
+    if requires_javafx_web && !manifest_runtime_has_javafx_web(manifest) {
+        warnings.push(
+            "Selected core requires javafx.web, which is not included in the official bundled runtime"
+                .to_string(),
+        );
+    }
+
+    TargetCoreRuntimeRequirements {
+        play_java_major,
+        config_java_major,
+        requires_javafx_web,
+        compatibility_warning: if warnings.is_empty() {
+            None
+        } else {
+            Some(format!("{}.", warnings.join("; ")))
+        },
+    }
+}
+
+fn inspect_core_runtime_compatibility(
+    runtime: &crate::models::JavaRuntimeInfo,
+    game_dir: Option<&Path>,
+    selected_core_jar: Option<&str>,
+) -> (bool, Option<String>, bool, Option<String>) {
+    let Some(core_path) = resolve_core_jar_path(game_dir, selected_core_jar) else {
+        return (true, None, true, None);
+    };
+    let play_target = crate::scanner::inspect_core_launch_target(&core_path, "play");
+    let config_target = crate::scanner::inspect_core_launch_target(&core_path, "config");
+
+    let play_reason = crate::runtime::runtime_incompatibility_reason_for_target(
+        runtime,
+        play_target.requires_javafx,
+        play_target.requires_javafx_web,
+        play_target.required_java_major,
+    );
+    let config_reason = crate::runtime::runtime_incompatibility_reason_for_target(
+        runtime,
+        config_target.requires_javafx,
+        config_target.requires_javafx_web,
+        config_target.required_java_major,
+    );
+
+    (
+        play_reason.is_none(),
+        play_reason,
+        config_reason.is_none(),
+        config_reason,
+    )
+}
+
+pub async fn check_bundled_runtime_status_with_endpoints_and_exe_dir(
+    launcher_exe_dir: &Path,
+    game_dir: Option<&Path>,
+    selected_core_jar: Option<&str>,
+    include_prerelease: bool,
+    endpoints: &EndpointConfig,
+) -> Result<BundledRuntimeStatusResult, String> {
+    let target_root = resolve_runtime_target_root(launcher_exe_dir, game_dir)?;
+    let install_target_dir = target_root.join("runtime");
+    let bundled = crate::runtime::discover_bundled_runtime(launcher_exe_dir, game_dir);
+
+    let enhanced =
+        check_enhanced_update_with_endpoints(game_dir, include_prerelease, endpoints).await?;
+    let runtime_comp = &enhanced.manifest.components.runtime;
+
+    let (update_available, installed_runtime_version) = if bundled.exists {
+        let bundled_version = if !bundled.version.is_empty() && bundled.version != "Unknown" {
+            Some(bundled.version.clone())
+        } else {
+            None
+        };
+        if let Some(st) = read_installed_enhanced_state(&target_root)? {
+            let upd = st.components.runtime.version != runtime_comp.version
+                || st.components.runtime.sha256 != runtime_comp.sha256;
+            (
+                upd,
+                bundled_version.or_else(|| Some(st.components.runtime.version.clone())),
+            )
+        } else if let Some(st) = read_standalone_runtime_state(&target_root)? {
+            let upd = st.version != runtime_comp.version || st.sha256 != runtime_comp.sha256;
+            (upd, bundled_version.or_else(|| Some(st.version.clone())))
+        } else {
+            let bundled_home = Path::new(&bundled.home_dir);
+            let mut checked_any = false;
+            let mut mismatch = false;
+            for (manifest_rel, local_path) in [
+                ("runtime/bin/java.exe", bundled_home.join("bin").join("java.exe")),
+                ("runtime/release", bundled_home.join("release")),
+            ] {
+                if let Some(expected) = runtime_comp
+                    .managed_files
+                    .iter()
+                    .find(|e| e.path.eq_ignore_ascii_case(manifest_rel))
+                {
+                    checked_any = true;
+                    match sha256_file_hex(&local_path) {
+                        Ok((local_sha, _)) if local_sha == expected.sha256 => {}
+                        _ => {
+                            mismatch = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            (if checked_any { mismatch } else { true }, bundled_version)
+        }
+    } else {
+        (false, None)
+    };
+
+    let core_reqs =
+        inspect_target_core_runtime_requirements(game_dir, selected_core_jar, &enhanced.manifest);
+
+    Ok(BundledRuntimeStatusResult {
+        bundled_exists: bundled.exists,
+        bundled_home_dir: bundled.home_dir,
+        install_target_dir: install_target_dir.to_string_lossy().to_string(),
+        update_available,
+        installed_runtime_version,
+        latest_tag: enhanced.manifest.tag.clone(),
+        latest_build_id: enhanced.manifest.build_id,
+        latest_runtime_version: runtime_comp.version.clone(),
+        runtime_asset_name: runtime_comp.asset.clone(),
+        runtime_size_bytes: runtime_comp.size,
+        runtime_asset_url: enhanced.asset_urls.runtime.clone(),
+        manifest: enhanced.manifest,
+        expected_java_major: OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR,
+        target_core_play_java_major: core_reqs.play_java_major,
+        target_core_config_java_major: core_reqs.config_java_major,
+        target_core_requires_javafx_web: core_reqs.requires_javafx_web,
+        target_core_compatibility_warning: core_reqs.compatibility_warning,
+    })
+}
+
+pub async fn check_bundled_runtime_status(
+    game_dir: Option<&Path>,
+    selected_core_jar: Option<&str>,
+    include_prerelease: bool,
+) -> Result<BundledRuntimeStatusResult, String> {
+    check_bundled_runtime_status_with_endpoints_and_exe_dir(
+        &crate::runtime::exe_dir(),
+        game_dir,
+        selected_core_jar,
+        include_prerelease,
+        &EndpointConfig::official(),
+    )
+    .await
+}
+
+fn commit_staged_runtime(
+    target_root: &Path,
+    extract_dir: &Path,
+    backup_dir: &Path,
+    managed_files: &[ManifestFileEntry],
+    prune_targets: &[String],
+    cancel_flag: &AtomicBool,
+) -> Result<usize, String> {
+    let mut backed_up: Vec<(String, PathBuf)> = Vec::new();
+    let mut backed_up_seen: HashSet<String> = HashSet::new();
+    let mut created_files: Vec<String> = Vec::new();
+
+    for entry in managed_files {
+        let clean = validate_rel_path(&entry.path)?;
+        ensure_no_symlink_or_reparse(target_root, &clean)?;
+        let dest = target_root.join(clean.replace('/', "\\"));
+        probe_file_writable_unlocked(&dest)?;
+        if dest.is_file() {
+            let key = clean.to_ascii_lowercase();
+            if backed_up_seen.insert(key) {
+                let backup_dest = backup_dir.join(clean.replace('/', "\\"));
+                if let Some(parent) = backup_dest.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed creating runtime backup dir: {}", e))?;
+                }
+                fs::copy(&dest, &backup_dest).map_err(|e| {
+                    format!("Failed backing up existing runtime file '{}': {}", clean, e)
+                })?;
+                backed_up.push((clean, backup_dest));
+            }
+        } else {
+            created_files.push(clean);
+        }
+    }
+
+    for prune_rel in prune_targets {
+        let clean = validate_rel_path(prune_rel)?;
+        if !is_valid_runtime_managed_path(&clean) || is_client_protected_or_preserved_path(&clean) {
+            continue;
+        }
+        ensure_no_symlink_or_reparse(target_root, &clean)?;
+        let dest = target_root.join(clean.replace('/', "\\"));
+        probe_file_writable_unlocked(&dest)?;
+        if dest.is_file() {
+            let key = clean.to_ascii_lowercase();
+            if backed_up_seen.insert(key) {
+                let backup_dest = backup_dir.join(clean.replace('/', "\\"));
+                if let Some(parent) = backup_dest.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed creating runtime backup dir: {}", e))?;
+                }
+                fs::copy(&dest, &backup_dest).map_err(|e| {
+                    format!("Failed backing up obsolete runtime file '{}': {}", clean, e)
+                })?;
+                backed_up.push((clean, backup_dest));
+            }
+        }
+    }
+
+    let apply_result: Result<usize, String> = (|| {
+        for prune_rel in prune_targets {
+            if cancel_flag.load(AtomicOrdering::SeqCst) {
+                return Err("Update cancelled by user".to_string());
+            }
+            let _ = safe_remove_managed_file(target_root, prune_rel)?;
+        }
+
+        let mut files_written = 0usize;
+        for entry in managed_files {
+            if cancel_flag.load(AtomicOrdering::SeqCst) {
+                return Err("Update cancelled by user".to_string());
+            }
+            let clean = validate_rel_path(&entry.path)?;
+            let staged_src = extract_dir.join(clean.replace('/', "\\"));
+            let dest = target_root.join(clean.replace('/', "\\"));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("Failed creating runtime dir {}: {}", parent.display(), e)
+                })?;
+            }
+            fs::rename(&staged_src, &dest).map_err(|e| {
+                format!(
+                    "Failed installing runtime file {} -> {}: {}",
+                    staged_src.display(),
+                    dest.display(),
+                    e
+                )
+            })?;
+            files_written += 1;
+        }
+        Ok(files_written)
+    })();
+
+    match apply_result {
+        Ok(files_written) => Ok(files_written),
+        Err(apply_err) => {
+            for created in &created_files {
+                let _ = safe_remove_managed_file(target_root, created);
+            }
+            for (rel_path, backup_src) in &backed_up {
+                let dst = target_root.join(rel_path.replace('/', "\\"));
+                let _ = restore_file_from_backup(backup_src, &dst);
+            }
+            Err(apply_err)
+        }
+    }
+}
+
+pub async fn install_bundled_runtime_with_endpoints_and_exe_dir<F, G>(
+    launcher_exe_dir: &Path,
+    game_dir: Option<&Path>,
+    selected_core_jar: Option<&str>,
+    manifest: &EnhancedManifest,
+    runtime_asset_url: &str,
+    mirror_base_url: Option<&str>,
+    allow_update_existing: bool,
+    cancel_flag: &AtomicBool,
+    is_game_running: G,
+    endpoints: &EndpointConfig,
+    progress_cb: F,
+) -> Result<StandaloneRuntimeInstallResult, String>
+where
+    F: Fn(&UpdaterProgressEvent),
+    G: Fn() -> bool,
+{
+    if is_game_running() {
+        return Err(
+            "Cannot install or update runtime while game is running. Stop the game first."
+                .to_string(),
+        );
+    }
+    if cancel_flag.load(AtomicOrdering::SeqCst) {
+        return Err("Update cancelled by user".to_string());
+    }
+
+    let target_root = resolve_runtime_target_root(launcher_exe_dir, game_dir)?;
+    if !target_root.is_dir() {
+        return Err(format!(
+            "Target directory not found: {}",
+            target_root.display()
+        ));
+    }
+    ensure_no_symlink_or_reparse(&target_root, "runtime")?;
+    ensure_no_symlink_or_reparse(&target_root, RUNTIME_STATE_FILE)?;
+    if target_root.join(STATE_FILE).exists() {
+        ensure_no_symlink_or_reparse(&target_root, STATE_FILE)?;
+    }
+
+    let bundled = crate::runtime::discover_bundled_runtime(launcher_exe_dir, game_dir);
+    if !allow_update_existing && bundled.exists {
+        return Err(format!(
+            "Bundled Java runtime already exists at {}; use Install & Updates -> Runtime updates to update it.",
+            bundled.home_dir
+        ));
+    }
+
+    validate_enhanced_manifest(manifest)?;
+    let allow_test_http = endpoints.allows_test_http();
+    validate_official_url(runtime_asset_url, allow_test_http)?;
+
+    let runtime_comp = &manifest.components.runtime;
+    for entry in &runtime_comp.managed_files {
+        let clean = validate_rel_path(&entry.path)?;
+        if !path_matches_prefix_ci(&clean, "runtime") || !is_valid_runtime_managed_path(&clean) {
+            return Err(format!(
+                "Manifest security violation: runtime managed file '{}' is outside runtime/",
+                clean
+            ));
+        }
+        if is_client_protected_or_preserved_path(&clean) {
+            return Err(format!(
+                "Manifest security violation: runtime managed file '{}' intersects protected/preserved path",
+                clean
+            ));
+        }
+        ensure_no_symlink_or_reparse(&target_root, &clean)?;
+        probe_file_writable_unlocked(&target_root.join(clean.replace('/', "\\")))?;
+    }
+
+    let staging_dir = target_root.join(format!(".raja-runtime-staging-{}", Uuid::new_v4()));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("Failed creating runtime staging dir: {}", e))?;
+    let _staging_guard = RuntimeStagingDirGuard(staging_dir.clone());
+    let download_dir = staging_dir.join("downloads");
+    let extract_dir = staging_dir.join("extracted");
+    let backup_dir = staging_dir.join("backup");
+    fs::create_dir_all(&download_dir)
+        .map_err(|e| format!("Failed creating runtime download dir: {}", e))?;
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Failed creating runtime extract dir: {}", e))?;
+    fs::create_dir_all(&backup_dir)
+        .map_err(|e| format!("Failed creating runtime backup dir: {}", e))?;
+
+    let (fetch_url, extra_host) =
+        rewrite_asset_url_with_mirror(runtime_asset_url, mirror_base_url, allow_test_http)?;
+    let client = build_http_client(600, extra_host, allow_test_http)?;
+
+    let zip_dest = download_dir.join(&runtime_comp.asset);
+    let stage_msg = format!("Downloading runtime ({})", runtime_comp.asset);
+    download_verified_file(
+        &client,
+        &fetch_url,
+        &zip_dest,
+        runtime_comp.size,
+        &runtime_comp.sha256,
+        cancel_flag,
+        "runtime",
+        &stage_msg,
+        0,
+        runtime_comp.size,
+        &progress_cb,
+    )
+    .await?;
+
+    emit_progress(
+        &progress_cb,
+        "runtime",
+        "extracting",
+        format!("Verifying and extracting {}", runtime_comp.asset),
+        runtime_comp.size,
+        runtime_comp.size,
+    );
+    verify_and_extract_component_zip(&zip_dest, runtime_comp, &extract_dir, cancel_flag)?;
+
+    if !extract_dir
+        .join("runtime")
+        .join("bin")
+        .join("java.exe")
+        .is_file()
+    {
+        return Err(
+            "Runtime archive does not contain runtime/bin/java.exe; aborting before modifying target."
+                .to_string(),
+        );
+    }
+
+    if cancel_flag.load(AtomicOrdering::SeqCst) {
+        return Err("Update cancelled by user".to_string());
+    }
+    if is_game_running() {
+        return Err(
+            "Cannot install or update runtime while game is running. Stop the game first."
+                .to_string(),
+        );
+    }
+
+    let previous_standalone_state = read_standalone_runtime_state(&target_root)?;
+    let previous_enhanced_state = read_installed_enhanced_state(&target_root)?;
+
+    let mut prune_targets = Vec::new();
+    if allow_update_existing {
+        let old_entries: &[ManifestFileEntry] = if let Some(st) = &previous_standalone_state {
+            &st.managed_files
+        } else if let Some(st) = &previous_enhanced_state {
+            &st.components.runtime.managed_files
+        } else {
+            &[]
+        };
+
+        let new_paths: HashSet<String> = runtime_comp
+            .managed_files
+            .iter()
+            .filter_map(|e| validate_rel_path(&e.path).ok())
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+
+        for old_e in old_entries {
+            let Ok(clean) = validate_rel_path(&old_e.path) else {
+                continue;
+            };
+            if !is_valid_runtime_managed_path(&clean)
+                || is_client_protected_or_preserved_path(&clean)
+                || new_paths.contains(&clean.to_ascii_lowercase())
+            {
+                continue;
+            }
+            ensure_no_symlink_or_reparse(&target_root, &clean)?;
+            let dest = target_root.join(clean.replace('/', "\\"));
+            if dest.is_file() {
+                probe_file_writable_unlocked(&dest)?;
+                if let Ok((disk_sha, _)) = sha256_file_hex(&dest) {
+                    if disk_sha == old_e.sha256 {
+                        prune_targets.push(clean);
+                    }
+                }
+            }
+        }
+    }
+
+    emit_progress(
+        &progress_cb,
+        "runtime",
+        "applying",
+        "Installing runtime files",
+        runtime_comp.size,
+        runtime_comp.size,
+    );
+    let files_written = commit_staged_runtime(
+        &target_root,
+        &extract_dir,
+        &backup_dir,
+        &runtime_comp.managed_files,
+        &prune_targets,
+        cancel_flag,
+    )?;
+
+    let runtime_dir = target_root.join("runtime");
+    let installed_runtime = crate::runtime::inspect_java_home("bundled", &runtime_dir);
+    if !installed_runtime.exists {
+        return Err(format!(
+            "Runtime installation completed, but {} was not found",
+            runtime_dir.join("bin").join("java.exe").display()
+        ));
+    }
+
+    let standalone_state = InstalledStandaloneRuntimeState {
+        schema_version: 1,
+        tag: manifest.tag.clone(),
+        build_id: manifest.build_id,
+        version: runtime_comp.version.clone(),
+        sha256: runtime_comp.sha256.clone(),
+        installed_at: Utc::now().to_rfc3339(),
+        managed_files: runtime_comp.managed_files.clone(),
+    };
+    write_json_atomic(&target_root.join(RUNTIME_STATE_FILE), &standalone_state)?;
+
+    if let Some(mut enh_state) = previous_enhanced_state {
+        enh_state.components.runtime = InstalledComponentState {
+            version: runtime_comp.version.clone(),
+            sha256: runtime_comp.sha256.clone(),
+            managed_files: runtime_comp.managed_files.clone(),
+        };
+        write_json_atomic(&target_root.join(STATE_FILE), &enh_state)?;
+    }
+
+    let (
+        compatible_with_play,
+        play_incompatibility_reason,
+        compatible_with_config,
+        config_incompatibility_reason,
+    ) = inspect_core_runtime_compatibility(&installed_runtime, game_dir, selected_core_jar);
+
+    emit_progress(
+        &progress_cb,
+        "runtime",
+        "completed",
+        format!("Installed bundled runtime ({})", manifest.tag),
+        runtime_comp.size,
+        runtime_comp.size,
+    );
+
+    Ok(StandaloneRuntimeInstallResult {
+        runtime_dir: runtime_dir.to_string_lossy().to_string(),
+        tag: manifest.tag.clone(),
+        runtime_version: runtime_comp.version.clone(),
+        files_written,
+        installed_runtime,
+        compatible_with_play,
+        play_incompatibility_reason,
+        compatible_with_config,
+        config_incompatibility_reason,
+    })
+}
+
+pub async fn install_bundled_runtime<F, G>(
+    game_dir: Option<&Path>,
+    selected_core_jar: Option<&str>,
+    manifest: &EnhancedManifest,
+    runtime_asset_url: &str,
+    mirror_base_url: Option<&str>,
+    allow_update_existing: bool,
+    cancel_flag: &AtomicBool,
+    is_game_running: G,
+    progress_cb: F,
+) -> Result<StandaloneRuntimeInstallResult, String>
+where
+    F: Fn(&UpdaterProgressEvent),
+    G: Fn() -> bool,
+{
+    install_bundled_runtime_with_endpoints_and_exe_dir(
+        &crate::runtime::exe_dir(),
+        game_dir,
+        selected_core_jar,
+        manifest,
+        runtime_asset_url,
+        mirror_base_url,
+        allow_update_existing,
+        cancel_flag,
+        is_game_running,
+        &EndpointConfig::official(),
+        progress_cb,
+    )
+    .await
 }
 
 // === Independent Launcher Self-Update ===
@@ -6963,6 +7688,820 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    fn build_synthetic_class_bytes(major: u16, super_class_internal: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // minor
+        out.extend_from_slice(&major.to_be_bytes()); // major
+        out.extend_from_slice(&3u16.to_be_bytes()); // cp_count = 3 (entries 1..=2)
+        // #1 CONSTANT_Utf8
+        out.push(1);
+        let sc = super_class_internal.as_bytes();
+        out.extend_from_slice(&(sc.len() as u16).to_be_bytes());
+        out.extend_from_slice(sc);
+        // #2 CONSTANT_Class -> #1
+        out.push(7);
+        out.extend_from_slice(&1u16.to_be_bytes());
+        // access_flags, this_class, super_class
+        out.extend_from_slice(&0x0021u16.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn standalone_runtime_install_distinct_exe_dir_preserves_files_and_syncs_enhanced_plan() {
+        block_on(async {
+        let root = std::env::temp_dir().join(format!("raja-rt-s1-{}", Uuid::new_v4()));
+        let exe_dir = root.join("launcher-exe");
+        let game_dir = root.join("game-dir");
+        fs::create_dir_all(exe_dir.join("runtime/everything")).unwrap();
+        fs::create_dir_all(game_dir.join("runtime/everything")).unwrap();
+
+        let exe_es = b"EXE_ES_EXE";
+        let game_es = b"GAME_ES_EXE";
+        let rt_license = b"USER_RUNTIME_LICENSE";
+        let rt_readme = b"USER_RUNTIME_README";
+        let config_sys = b"{\"resolution\":\"1920x1080\"}";
+        let legacy_jar = b"LEGACY_BEATORAJA_JAR";
+
+        fs::write(exe_dir.join("runtime/everything/es.exe"), exe_es).unwrap();
+        fs::write(game_dir.join("runtime/everything/es.exe"), game_es).unwrap();
+        fs::write(game_dir.join("runtime/LICENSE"), rt_license).unwrap();
+        fs::write(game_dir.join("runtime/readme.txt"), rt_readme).unwrap();
+        fs::write(game_dir.join("config_sys.json"), config_sys).unwrap();
+        fs::write(game_dir.join("beatoraja.jar"), legacy_jar).unwrap();
+
+        let core_bytes = b"CORE_V1";
+        let dep_bytes = b"DEP_V1";
+        let java_bytes = b"JAVA_EXE_17";
+        let release_bytes =
+            b"JAVA_VERSION=\"17.0.10\"\nIMPLEMENTOR=\"BellSoft\"\nMODULES=\"java.base javafx.controls javafx.graphics\"\n";
+
+        let (base_url, manifest, asset_urls, _, srv) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", core_bytes)],
+                    &[],
+                    &[("lib/gdx.jar", dep_bytes)],
+                    &[
+                        ("runtime/bin/java.exe", java_bytes),
+                        ("runtime/release", release_bytes),
+                    ],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "17.0.10",
+                )
+            },
+            0,
+        );
+        let endpoints = EndpointConfig {
+            api_base_url: base_url.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let status = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            false,
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        assert!(!status.bundled_exists);
+        assert_eq!(
+            PathBuf::from(&status.install_target_dir),
+            game_dir.join("runtime")
+        );
+
+        let cancel = AtomicBool::new(false);
+        let stages = std::sync::Mutex::new(Vec::new());
+        let res = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            &manifest,
+            &asset_urls.runtime,
+            None,
+            false,
+            &cancel,
+            || false,
+            &endpoints,
+            |evt| {
+                assert_eq!(evt.scope, "runtime");
+                stages.lock().unwrap().push(evt.stage.clone());
+            },
+        )
+        .await
+        .unwrap();
+
+        stop_mock_server(&base_url, srv);
+
+        assert_eq!(PathBuf::from(&res.runtime_dir), game_dir.join("runtime"));
+        assert!(res.installed_runtime.exists);
+        assert_eq!(res.installed_runtime.version, "17.0.10");
+        assert!(stages.lock().unwrap().iter().any(|s| s == "completed"));
+
+        let discovered = crate::runtime::discover_runtimes_with_exe_dir(&exe_dir, &game_dir, None);
+        let bundled = discovered.iter().find(|r| r.source == "bundled").unwrap();
+        assert!(bundled.exists);
+        assert_eq!(PathBuf::from(&bundled.home_dir), game_dir.join("runtime"));
+
+        // Protected/preserved files untouched
+        assert_eq!(fs::read(exe_dir.join("runtime/everything/es.exe")).unwrap(), exe_es);
+        assert_eq!(fs::read(game_dir.join("runtime/everything/es.exe")).unwrap(), game_es);
+        assert_eq!(fs::read(game_dir.join("runtime/LICENSE")).unwrap(), rt_license);
+        assert_eq!(fs::read(game_dir.join("runtime/readme.txt")).unwrap(), rt_readme);
+        assert_eq!(fs::read(game_dir.join("config_sys.json")).unwrap(), config_sys);
+        assert_eq!(fs::read(game_dir.join("beatoraja.jar")).unwrap(), legacy_jar);
+
+        // .raja-enhanced-state.json must be absent, .raja-runtime-state.json must be present
+        assert!(!game_dir.join(STATE_FILE).exists());
+        let rt_state = read_standalone_runtime_state(&game_dir).unwrap().unwrap();
+        assert_eq!(rt_state.schema_version, 1);
+        assert_eq!(rt_state.tag, manifest.tag);
+        assert_eq!(rt_state.version, manifest.components.runtime.version);
+
+        // Subsequent plan_enhanced_install_or_update sees 0 runtime conflicts and omits "runtime"
+        let plan = plan_enhanced_install_or_update(&game_dir, &manifest).unwrap();
+        assert!(
+            plan.conflicts
+                .iter()
+                .all(|c| !c.path.to_ascii_lowercase().starts_with("runtime/")),
+            "unexpected runtime conflicts: {:?}",
+            plan.conflicts
+        );
+        assert!(
+            !plan.components_to_download.iter().any(|c| c == "runtime"),
+            "runtime should not need download: {:?}",
+            plan.components_to_download
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn standalone_runtime_compatibility_checks_java_21_vs_java_17_jars() {
+        block_on(async {
+        let root = std::env::temp_dir().join(format!("raja-rt-compat-{}", Uuid::new_v4()));
+        let exe_dir = root.join("exe");
+        let game_dir_21 = root.join("game21");
+        let game_dir_17 = root.join("game17");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&game_dir_21).unwrap();
+        fs::create_dir_all(&game_dir_17).unwrap();
+
+        let class_21 = build_synthetic_class_bytes(65, "javafx/application/Application");
+        let class_17 = build_synthetic_class_bytes(61, "javafx/application/Application");
+        let jar_21_bytes = build_zip_bytes(&[("bms/player/beatoraja/MainLoader.class", &class_21)]);
+        let jar_17_bytes = build_zip_bytes(&[("bms/player/beatoraja/MainLoader.class", &class_17)]);
+        fs::write(game_dir_21.join("beatoraja-21.jar"), &jar_21_bytes).unwrap();
+        fs::write(game_dir_17.join("beatoraja-17.jar"), &jar_17_bytes).unwrap();
+
+        let java_bytes = b"JAVA_EXE_17";
+        let release_bytes =
+            b"JAVA_VERSION=\"17.0.10\"\nMODULES=\"java.base javafx.controls javafx.graphics\"\n";
+
+        let (base_url, manifest, asset_urls, _, srv) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"CORE")],
+                    &[],
+                    &[("lib/gdx.jar", b"DEP")],
+                    &[
+                        ("runtime/bin/java.exe", java_bytes),
+                        ("runtime/release", release_bytes),
+                    ],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "17.0.10",
+                )
+            },
+            0,
+        );
+        let endpoints = EndpointConfig {
+            api_base_url: base_url.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let status_21 = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir_21),
+            Some("beatoraja-21.jar"),
+            false,
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_21.target_core_play_java_major, Some(21));
+        assert!(status_21.target_core_compatibility_warning.is_some());
+
+        let status_17 = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir_17),
+            Some("beatoraja-17.jar"),
+            false,
+            &endpoints,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_17.target_core_play_java_major, Some(17));
+        assert!(status_17.target_core_compatibility_warning.is_none());
+
+        let cancel = AtomicBool::new(false);
+        let res_21 = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir_21),
+            Some("beatoraja-21.jar"),
+            &manifest,
+            &asset_urls.runtime,
+            None,
+            false,
+            &cancel,
+            || false,
+            &endpoints,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!res_21.compatible_with_play);
+        assert!(res_21.play_incompatibility_reason.is_some());
+
+        let res_17 = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir_17),
+            Some("beatoraja-17.jar"),
+            &manifest,
+            &asset_urls.runtime,
+            None,
+            false,
+            &cancel,
+            || false,
+            &endpoints,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base_url, srv);
+        assert!(res_17.compatible_with_play);
+        assert!(res_17.play_incompatibility_reason.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn standalone_runtime_existing_detection_update_available_refuses_overwrite_and_missing_dir() {
+        block_on(async {
+        let root = std::env::temp_dir().join(format!("raja-rt-exist-{}", Uuid::new_v4()));
+        let exe_dir = root.join("exe");
+        let game_dir = root.join("game");
+        let missing_dir = root.join("does-not-exist");
+        fs::create_dir_all(exe_dir.join("runtime/bin")).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+
+        // Pre-existing v1 bundled runtime in exe_dir/runtime
+        fs::write(exe_dir.join("runtime/bin/java.exe"), b"JAVA_V1").unwrap();
+        fs::write(
+            exe_dir.join("runtime/release"),
+            b"JAVA_VERSION=\"17.0.9\"\nMODULES=\"java.base javafx.controls\"\n",
+        )
+        .unwrap();
+
+        let (base_v2, manifest_v2, urls_v2, _, srv_v2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"CORE_V2")],
+                    &[],
+                    &[("lib/gdx.jar", b"DEP_V2")],
+                    &[
+                        ("runtime/bin/java.exe", b"JAVA_V2"),
+                        ("runtime/release", b"JAVA_VERSION=\"17.0.10\"\n"),
+                    ],
+                    vec![],
+                    "0.9.0-b2",
+                    "1.0.0",
+                    "17.0.10",
+                )
+            },
+            0,
+        );
+        let ep_v2 = EndpointConfig {
+            api_base_url: base_v2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        // Missing/non-dir game_dir returns clean error
+        let missing_err = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&missing_dir),
+            None,
+            false,
+            &ep_v2,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_err.contains("Game directory not found"), "err={}", missing_err);
+
+        let cancel = AtomicBool::new(false);
+        let install_missing_err = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&missing_dir),
+            None,
+            &manifest_v2,
+            &urls_v2.runtime,
+            None,
+            false,
+            &cancel,
+            || false,
+            &ep_v2,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            install_missing_err.contains("Game directory not found"),
+            "err={}",
+            install_missing_err
+        );
+
+        // Existing exe_dir/runtime sets bundled_exists == true and detects update_available == true on v2 manifest
+        let status = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            false,
+            &ep_v2,
+        )
+        .await
+        .unwrap();
+        assert!(status.bundled_exists);
+        assert!(status.update_available);
+        assert_eq!(
+            PathBuf::from(&status.bundled_home_dir),
+            exe_dir.join("runtime")
+        );
+
+        // allow_update_existing == false refuses overwrite
+        let overwrite_err = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            &manifest_v2,
+            &urls_v2.runtime,
+            None,
+            false,
+            &cancel,
+            || false,
+            &ep_v2,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            overwrite_err.contains("already exists"),
+            "unexpected err: {}",
+            overwrite_err
+        );
+
+        stop_mock_server(&base_v2, srv_v2);
+        let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn standalone_runtime_sha256_mismatch_fails_closed_cleans_staging_and_preserves_files() {
+        block_on(async {
+        let root = std::env::temp_dir().join(format!("raja-rt-sha-{}", Uuid::new_v4()));
+        let exe_dir = root.join("exe");
+        let game_dir = root.join("game");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(game_dir.join("runtime/everything")).unwrap();
+        let es_bytes = b"KEEP_EVERYTHING_ES";
+        fs::write(game_dir.join("runtime/everything/es.exe"), es_bytes).unwrap();
+
+        let (base_url, manifest, asset_urls, _, srv) = build_routes_for_server(
+            |b| {
+                let (m, urls, mut routes) = build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"CORE")],
+                    &[],
+                    &[("lib/gdx.jar", b"DEP")],
+                    &[("runtime/bin/java.exe", b"GOOD_JAVA")],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "17.0.10",
+                );
+                let bad_zip = build_zip_bytes(&[("runtime/bin/java.exe", b"TAMPERED!")]);
+                let rt_path = format!("/assets/{}", m.components.runtime.asset);
+                routes.insert(rt_path, (200, "application/zip".to_string(), bad_zip));
+                (m, urls, routes)
+            },
+            0,
+        );
+        let endpoints = EndpointConfig {
+            api_base_url: base_url.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let err = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            &manifest,
+            &asset_urls.runtime,
+            None,
+            false,
+            &cancel,
+            || false,
+            &endpoints,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        stop_mock_server(&base_url, srv);
+
+        assert!(
+            err.contains("SHA-256") || err.contains("size mismatch") || err.contains("exceeded"),
+            "unexpected err: {}",
+            err
+        );
+        assert_eq!(fs::read(game_dir.join("runtime/everything/es.exe")).unwrap(), es_bytes);
+        assert!(!game_dir.join("runtime/bin/java.exe").exists());
+        assert!(!game_dir.join(RUNTIME_STATE_FILE).exists());
+        let has_leftover_staging = fs::read_dir(&game_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".raja-runtime-staging-"));
+        assert!(!has_leftover_staging, "staging directory was not cleaned up");
+
+        let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn standalone_runtime_update_existing_prunes_preserves_and_updates_states_and_rollback() {
+        block_on(async {
+        let root = std::env::temp_dir().join(format!("raja-rt-upd-{}", Uuid::new_v4()));
+        let exe_dir = root.join("exe");
+        let game_dir = root.join("game");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(game_dir.join("runtime/everything")).unwrap();
+
+        let es_bytes = b"ES_EXE_KEEP";
+        let lic_bytes = b"LICENSE_KEEP";
+        let readme_bytes = b"README_KEEP";
+        let user_extra_bytes = b"USER_EXTRA_KEEP";
+        fs::write(game_dir.join("runtime/everything/es.exe"), es_bytes).unwrap();
+        fs::write(game_dir.join("runtime/LICENSE"), lic_bytes).unwrap();
+        fs::write(game_dir.join("runtime/readme.txt"), readme_bytes).unwrap();
+        fs::write(game_dir.join("runtime/custom-user-note.txt"), user_extra_bytes).unwrap();
+
+        // Install v1
+        let (base1, m1, urls1, _, srv1) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"CORE_V1")],
+                    &[],
+                    &[("lib/gdx.jar", b"DEP_V1")],
+                    &[
+                        ("runtime/bin/java.exe", b"JAVA_V1"),
+                        ("runtime/lib/old-only.txt", b"OLD_V1"),
+                        ("runtime/release", b"JAVA_VERSION=\"17.0.9\"\n"),
+                    ],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "17.0.9",
+                )
+            },
+            0,
+        );
+        let ep1 = EndpointConfig {
+            api_base_url: base1.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let cancel = AtomicBool::new(false);
+        install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            &m1,
+            &urls1.runtime,
+            None,
+            false,
+            &cancel,
+            || false,
+            &ep1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base1, srv1);
+        assert!(game_dir.join("runtime/lib/old-only.txt").is_file());
+
+        // Check v1 status -> up to date
+        let (base2, m2, urls2, _, srv2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"CORE_V2")],
+                    &[],
+                    &[("lib/gdx.jar", b"DEP_V2")],
+                    &[
+                        ("runtime/bin/java.exe", b"JAVA_V2"),
+                        ("runtime/lib/new-v2.txt", b"NEW_V2"),
+                        ("runtime/release", b"JAVA_VERSION=\"17.0.10\"\n"),
+                    ],
+                    vec![],
+                    "0.9.0-b2",
+                    "1.0.0",
+                    "17.0.10",
+                )
+            },
+            0,
+        );
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let status2 = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            false,
+            &ep2,
+        )
+        .await
+        .unwrap();
+        assert!(status2.bundled_exists);
+        assert!(status2.update_available);
+        assert_eq!(status2.installed_runtime_version.as_deref(), Some("17.0.9"));
+
+        // Update existing v1 -> v2 (standalone mode: .raja-enhanced-state.json still absent)
+        let res2 = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            &m2,
+            &urls2.runtime,
+            None,
+            true,
+            &cancel,
+            || false,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.installed_runtime.version, "17.0.10");
+        assert!(!game_dir.join("runtime/lib/old-only.txt").exists());
+        assert_eq!(fs::read(game_dir.join("runtime/lib/new-v2.txt")).unwrap(), b"NEW_V2");
+        assert_eq!(fs::read(game_dir.join("runtime/everything/es.exe")).unwrap(), es_bytes);
+        assert_eq!(fs::read(game_dir.join("runtime/LICENSE")).unwrap(), lic_bytes);
+        assert_eq!(fs::read(game_dir.join("runtime/readme.txt")).unwrap(), readme_bytes);
+        assert_eq!(fs::read(game_dir.join("runtime/custom-user-note.txt")).unwrap(), user_extra_bytes);
+        assert!(!game_dir.join(STATE_FILE).exists());
+
+        let rt_state2 = read_standalone_runtime_state(&game_dir).unwrap().unwrap();
+        assert_eq!(rt_state2.build_id, 2);
+        assert_eq!(rt_state2.version, m2.components.runtime.version);
+
+        // Now test updating when .raja-enhanced-state.json ALREADY exists:
+        // write v1-like .raja-enhanced-state.json with custom core/deps, then apply v2 runtime update
+        let fake_enh_state = build_installed_state(&m1);
+        write_json_atomic(&game_dir.join(STATE_FILE), &fake_enh_state).unwrap();
+        install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            &m2,
+            &urls2.runtime,
+            None,
+            true,
+            &cancel,
+            || false,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base2, srv2);
+
+        let after_enh = read_installed_enhanced_state(&game_dir).unwrap().unwrap();
+        assert_eq!(after_enh.build_id, m1.build_id);
+        assert_eq!(after_enh.tag, m1.tag);
+        assert_eq!(after_enh.commit_sha, m1.commit_sha);
+        assert_eq!(after_enh.components.core, fake_enh_state.components.core);
+        assert_eq!(after_enh.components.deps, fake_enh_state.components.deps);
+        assert_eq!(
+            after_enh.components.runtime.version,
+            m2.components.runtime.version
+        );
+        assert_eq!(
+            after_enh.components.runtime.sha256,
+            m2.components.runtime.sha256
+        );
+        assert_eq!(
+            after_enh.components.runtime.managed_files,
+            m2.components.runtime.managed_files
+        );
+
+        // Verify rollback on mid-copy failure restores existing files and removes newly created files
+        let extract_dir = root.join("fail-extract");
+        let backup_dir = root.join("fail-backup");
+        fs::create_dir_all(extract_dir.join("runtime/bin")).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(extract_dir.join("runtime/bin/java.exe"), b"BROKEN_PARTIAL").unwrap();
+        let fail_entries = vec![
+            make_entry("runtime/bin/java.exe", b"BROKEN_PARTIAL"),
+            make_entry("runtime/lib/new-created.txt", b"NEW_CREATED"),
+        ];
+        let prune_v2 = vec!["runtime/lib/new-v2.txt".to_string()];
+        let rollback_err = commit_staged_runtime(
+            &game_dir,
+            &extract_dir,
+            &backup_dir,
+            &fail_entries,
+            &prune_v2,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(rollback_err.contains("Failed installing runtime file"));
+        assert_eq!(fs::read(game_dir.join("runtime/bin/java.exe")).unwrap(), b"JAVA_V2");
+        assert_eq!(fs::read(game_dir.join("runtime/lib/new-v2.txt")).unwrap(), b"NEW_V2");
+        assert!(!game_dir.join("runtime/lib/new-created.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn standalone_runtime_pure_portable_exe_mode_installs_and_updates_without_game_dir() {
+        block_on(async {
+        let root = std::env::temp_dir().join(format!("raja-rt-portable-{}", Uuid::new_v4()));
+        let exe_dir = root.join("portable-exe");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        let (base1, m1, urls1, _, srv1) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b1",
+                    1,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"CORE_V1")],
+                    &[],
+                    &[("lib/gdx.jar", b"DEP_V1")],
+                    &[
+                        ("runtime/bin/java.exe", b"PORTABLE_JAVA_V1"),
+                        ("runtime/release", b"JAVA_VERSION=\"17.0.9\"\n"),
+                    ],
+                    vec![],
+                    "0.9.0-b1",
+                    "1.0.0",
+                    "17.0.9",
+                )
+            },
+            0,
+        );
+        let ep1 = EndpointConfig {
+            api_base_url: base1.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let status1 = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            None,
+            None,
+            false,
+            &ep1,
+        )
+        .await
+        .unwrap();
+        assert!(!status1.bundled_exists);
+        assert_eq!(
+            PathBuf::from(&status1.install_target_dir),
+            exe_dir.join("runtime")
+        );
+
+        let cancel = AtomicBool::new(false);
+        let res1 = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            None,
+            None,
+            &m1,
+            &urls1.runtime,
+            None,
+            false,
+            &cancel,
+            || false,
+            &ep1,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base1, srv1);
+        assert_eq!(PathBuf::from(&res1.runtime_dir), exe_dir.join("runtime"));
+        assert!(res1.installed_runtime.exists);
+        assert!(exe_dir.join(RUNTIME_STATE_FILE).is_file());
+        assert!(!exe_dir.join(STATE_FILE).exists());
+
+        // Update portable runtime v1 -> v2 with game_dir: None
+        let (base2, m2, urls2, _, srv2) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b2",
+                    2,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"CORE_V2")],
+                    &[],
+                    &[("lib/gdx.jar", b"DEP_V2")],
+                    &[
+                        ("runtime/bin/java.exe", b"PORTABLE_JAVA_V2"),
+                        ("runtime/release", b"JAVA_VERSION=\"17.0.10\"\n"),
+                    ],
+                    vec![],
+                    "0.9.0-b2",
+                    "1.0.0",
+                    "17.0.10",
+                )
+            },
+            0,
+        );
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        let status2 = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            None,
+            None,
+            false,
+            &ep2,
+        )
+        .await
+        .unwrap();
+        assert!(status2.bundled_exists);
+        assert!(status2.update_available);
+
+        let res2 = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            None,
+            None,
+            &m2,
+            &urls2.runtime,
+            None,
+            true,
+            &cancel,
+            || false,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base2, srv2);
+        assert_eq!(res2.installed_runtime.version, "17.0.10");
+        assert_eq!(
+            fs::read(exe_dir.join("runtime/bin/java.exe")).unwrap(),
+            b"PORTABLE_JAVA_V2"
+        );
+        assert!(!exe_dir.join(STATE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
         });
     }
 }

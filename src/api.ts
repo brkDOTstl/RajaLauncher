@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BundledRuntimeStatusResult,
   EnhancedApplyResult,
   EnhancedAssetUrls,
   EnhancedManifest,
@@ -32,6 +33,7 @@ import type {
   SkinSlotConfig,
   SongDbStats,
   SongScanSummary,
+  StandaloneRuntimeInstallResult,
   SysConfigPayload,
   TableEntryInfo,
   TableUpdateBatchResult,
@@ -786,4 +788,106 @@ export const api = {
     mirrorBaseUrl: string | null;
   }): Promise<LauncherSelfUpdateResult> =>
     invoke<LauncherSelfUpdateResult>("apply_launcher_self_update_cmd", params),
+  checkBundledRuntimeStatus: (
+    gameDir: string | null,
+    selectedCoreJar: string | null,
+    includePrerelease: boolean
+  ): Promise<BundledRuntimeStatusResult> => {
+    if (!isTauriEnv()) {
+      const bundledRt = mockScan.runtimes.find((r) => r.source === "bundled");
+      const trimmedDir = (gameDir ?? "C:\\RajaLauncher").replace(/[\\/]+$/, "");
+      const installTargetDir = `${trimmedDir}\\runtime`;
+      return Promise.resolve({
+        bundledExists: Boolean(bundledRt?.exists),
+        bundledHomeDir: bundledRt?.homeDir || installTargetDir,
+        installTargetDir,
+        updateAvailable: false,
+        installedRuntimeVersion: bundledRt?.exists ? bundledRt.version : null,
+        latestTag: "enhanced-preview",
+        latestBuildId: 1,
+        latestRuntimeVersion: "17.0.14",
+        runtimeAssetName: "beatoraja-enhanced-runtime-win-x64.zip",
+        runtimeSizeBytes: 68 * 1024 * 1024,
+        runtimeAssetUrl: "https://github.com/brkDOTstl/beatoraja/releases/latest",
+        manifest: {
+          schemaVersion: 1,
+          channel: "enhanced",
+          repo: "brkDOTstl/beatoraja",
+          platform: "windows-x64",
+          tag: "enhanced-preview",
+          buildId: 1,
+          gameVersion: "0.9.0",
+          commitSha: "0000000",
+          publishedAt: "2026-01-01T00:00:00Z",
+          minLauncherVersion: "0.1.0",
+          components: {
+            core: {
+              version: "0.9.0",
+              asset: "core.zip",
+              size: 0,
+              sha256: "",
+              managedFiles: [],
+              seedFiles: [],
+              preservePaths: [],
+              ensureDirs: [],
+            },
+            deps: {
+              version: "0.9.0",
+              asset: "deps.zip",
+              size: 0,
+              sha256: "",
+              managedFiles: [],
+              seedFiles: [],
+              preservePaths: [],
+              ensureDirs: [],
+            },
+            runtime: {
+              version: "17.0.14",
+              asset: "beatoraja-enhanced-runtime-win-x64.zip",
+              size: 68 * 1024 * 1024,
+              sha256: "",
+              managedFiles: [],
+              seedFiles: [],
+              preservePaths: [],
+              ensureDirs: [],
+            },
+          },
+          protectedPaths: [],
+          ensureDirs: [],
+        },
+        expectedJavaMajor: 17,
+        targetCorePlayJavaMajor: null,
+        targetCoreConfigJavaMajor: null,
+        targetCoreRequiresJavafxWeb: false,
+        targetCoreCompatibilityWarning: null,
+      });
+    }
+    return invoke<BundledRuntimeStatusResult>("check_bundled_runtime_status_cmd", {
+      gameDir: gameDir ?? null,
+      selectedCoreJar: selectedCoreJar ?? null,
+      includePrerelease,
+    });
+  },
+  installBundledRuntime: (params: {
+    gameDir: string | null;
+    selectedCoreJar: string | null;
+    manifest: EnhancedManifest;
+    runtimeAssetUrl: string;
+    mirrorBaseUrl: string | null;
+    allowUpdateExisting: boolean;
+  }): Promise<StandaloneRuntimeInstallResult> => {
+    if (!isTauriEnv()) {
+      return Promise.reject(
+        new Error("Bundled runtime installation is only available in the desktop app.")
+      );
+    }
+    return invoke<StandaloneRuntimeInstallResult>("install_bundled_runtime_cmd", {
+      gameDir: params.gameDir ?? null,
+      selectedCoreJar: params.selectedCoreJar ?? null,
+      manifest: params.manifest,
+      runtimeAssetUrl: params.runtimeAssetUrl,
+      mirrorBaseUrl: params.mirrorBaseUrl ?? null,
+      allowUpdateExisting: params.allowUpdateExisting,
+    });
+  },
 };

@@ -13,6 +13,12 @@ import {
   Volume2,
   Keyboard,
   Activity,
+  DownloadCloud,
+  RefreshCw,
+  Loader2,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { api } from "../api";
 import {
@@ -29,16 +35,43 @@ import {
   hasExplicitGcCollectorFlag,
   normalizeGcPreset,
   normalizeWasapiMode,
+  type BundledRuntimeStatusResult,
   type GameInstance,
   type GameScanResult,
+  type UpdaterProgressEvent,
   type WasapiMode,
 } from "../types";
+
+const bundledStatusCache = new Map<string, BundledRuntimeStatusResult>();
+
+function makeBundledCacheKey(
+  gameDir: string,
+  selectedCoreJar: string | null | undefined,
+  bundledExists: boolean
+): string {
+  return `${gameDir.toLowerCase()}|${(selectedCoreJar ?? "").toLowerCase()}|${bundledExists ? "1" : "0"}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
 
 interface Props {
   t: Translations;
   instance: GameInstance;
   scan: GameScanResult | null;
   activePlayerId: string;
+  gameRunning: boolean;
+  runtimeProgress: UpdaterProgressEvent | null;
+  onClearRuntimeProgress: () => void;
+  onBusyChange: (busy: boolean) => void;
+  onGoToUpdates: () => void;
   onUpdateInstance: (next: GameInstance) => Promise<void>;
   onRemoveInstance: () => Promise<void>;
   onRescan: () => Promise<void>;
@@ -50,6 +83,11 @@ export const RuntimeView: React.FC<Props> = ({
   instance,
   scan,
   activePlayerId,
+  gameRunning,
+  runtimeProgress,
+  onClearRuntimeProgress,
+  onBusyChange,
+  onGoToUpdates,
   onUpdateInstance,
   onRemoveInstance,
   onRescan,
@@ -98,6 +136,163 @@ export const RuntimeView: React.FC<Props> = ({
   const windowsRawKeyboard = Boolean(instance.windowsRawKeyboard);
   const audioDiagnostics = Boolean(instance.audioDiagnostics);
   const perfOverrides = getPerfFlagOverrides(instance);
+
+  const bundledRuntime = React.useMemo(
+    () => scan?.runtimes.find((rt) => rt.source === "bundled") ?? null,
+    [scan?.runtimes]
+  );
+  const bundledExists = Boolean(bundledRuntime?.exists);
+  const cacheKey = makeBundledCacheKey(
+    instance.gameDir,
+    instance.selectedCoreJar,
+    bundledExists
+  );
+
+  const [bundledStatus, setBundledStatus] =
+    React.useState<BundledRuntimeStatusResult | null>(() =>
+      scan ? bundledStatusCache.get(cacheKey) ?? null : null
+    );
+  const [checkingStatus, setCheckingStatus] = React.useState(false);
+  const [checkError, setCheckError] = React.useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = React.useState(0);
+
+  const [downloadingRuntime, setDownloadingRuntime] = React.useState(false);
+  const [cancellingDownload, setCancellingDownload] = React.useState(false);
+  const [showMirror, setShowMirror] = React.useState(false);
+  const [mirrorUrl, setMirrorUrl] = React.useState("");
+  const [installWarning, setInstallWarning] = React.useState<string | null>(
+    null
+  );
+
+  React.useLayoutEffect(() => {
+    onBusyChange(downloadingRuntime);
+    return () => onBusyChange(false);
+  }, [downloadingRuntime, onBusyChange]);
+
+  React.useEffect(() => {
+    setInstallWarning(null);
+  }, [instance.id, instance.gameDir, instance.selectedCoreJar]);
+
+  React.useEffect(() => {
+    const onExternalUpdate = () => {
+      bundledStatusCache.clear();
+      setRetryNonce((n) => n + 1);
+    };
+    window.addEventListener("raja:bundled-runtime-updated", onExternalUpdate);
+    return () =>
+      window.removeEventListener(
+        "raja:bundled-runtime-updated",
+        onExternalUpdate
+      );
+  }, []);
+
+  React.useEffect(() => {
+    if (!scan) return;
+    const cached = bundledStatusCache.get(cacheKey);
+    if (cached) {
+      setBundledStatus(cached);
+      setCheckError(null);
+      setCheckingStatus(false);
+      return;
+    }
+    let cancelled = false;
+    setCheckingStatus(true);
+    setCheckError(null);
+    setBundledStatus(null);
+    api
+      .checkBundledRuntimeStatus(
+        instance.gameDir,
+        instance.selectedCoreJar ?? null,
+        false
+      )
+      .then((res) => {
+        if (cancelled) return;
+        bundledStatusCache.set(cacheKey, res);
+        setBundledStatus(res);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setCheckError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingStatus(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scan, cacheKey, instance.gameDir, instance.selectedCoreJar, retryNonce]);
+
+  const trimmedMirror = mirrorUrl.trim();
+  const mirrorInvalid =
+    trimmedMirror.length > 0 && !trimmedMirror.startsWith("https://");
+
+  const handleRetryStatusCheck = () => {
+    bundledStatusCache.delete(cacheKey);
+    setRetryNonce((n) => n + 1);
+  };
+
+  const handleDownloadBundledRuntime = async () => {
+    if (
+      gameRunning ||
+      !bundledStatus ||
+      checkingStatus ||
+      downloadingRuntime ||
+      mirrorInvalid
+    ) {
+      return;
+    }
+    setDownloadingRuntime(true);
+    setCancellingDownload(false);
+    setInstallWarning(null);
+    onClearRuntimeProgress();
+    try {
+      const res = await api.installBundledRuntime({
+        gameDir: instance.gameDir,
+        selectedCoreJar: instance.selectedCoreJar ?? null,
+        manifest: bundledStatus.manifest,
+        runtimeAssetUrl: bundledStatus.runtimeAssetUrl,
+        mirrorBaseUrl: trimmedMirror || null,
+        allowUpdateExisting: false,
+      });
+      bundledStatusCache.clear();
+      onClearRuntimeProgress();
+      await onRescan();
+      setRetryNonce((n) => n + 1);
+
+      if (!res.compatibleWithPlay) {
+        const reason =
+          res.playIncompatibilityReason || t.runtime.bundledIncompatibleWarn;
+        setInstallWarning(reason);
+        notify(reason, true);
+      } else if (
+        !res.compatibleWithConfig &&
+        res.configIncompatibilityReason
+      ) {
+        setInstallWarning(res.configIncompatibilityReason);
+        notify(
+          `${t.runtime.bundledInstallSuccess} (${res.tag} · Java ${res.runtimeVersion})`
+        );
+      } else {
+        notify(
+          `${t.runtime.bundledInstallSuccess} (${res.tag} · Java ${res.runtimeVersion})`
+        );
+      }
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setDownloadingRuntime(false);
+      setCancellingDownload(false);
+    }
+  };
+
+  const handleCancelDownload = async () => {
+    setCancellingDownload(true);
+    try {
+      await api.cancelUpdater();
+    } catch (e) {
+      notify(String(e), true);
+    }
+  };
 
   const sourceLabel = (src: string) => {
     switch (src) {
@@ -175,19 +370,21 @@ export const RuntimeView: React.FC<Props> = ({
             {t.runtime.javaSection}
           </SectionTitle>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 items-start">
             {(scan?.runtimes || []).map((rt) => {
               const selected = instance.runtimeMode === rt.source;
+              const isBundled = rt.source === "bundled";
+              const targetDirDisplay =
+                bundledStatus?.installTargetDir || `${instance.gameDir}\\runtime`;
+              const pct = Math.max(
+                0,
+                Math.min(100, runtimeProgress?.percent ?? 0)
+              );
+
               return (
-                <button
+                <div
                   key={rt.source + rt.homeDir}
-                  onClick={() =>
-                    onUpdateInstance({
-                      ...instance,
-                      runtimeMode: rt.source,
-                    })
-                  }
-                  className={`relative text-left p-3.5 rounded-[10px] border transition ${
+                  className={`relative rounded-[10px] border transition flex flex-col ${
                     selected
                       ? "bg-[var(--accent-soft)]/35 border-[var(--accent)] shadow-[0_1px_3px_rgba(0,103,192,0.1)]"
                       : "bg-[var(--bg-surface)] border-[var(--border-subtle)] hover:border-[var(--border-strong)] shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
@@ -196,38 +393,238 @@ export const RuntimeView: React.FC<Props> = ({
                   {selected && (
                     <span className="absolute left-0 top-3 bottom-3 w-[3px] rounded-r-full bg-[var(--accent)]" />
                   )}
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                      {sourceLabel(rt.source)}
-                    </span>
-                    {rt.exists ? (
-                      rt.hasJavafx ? (
-                        <Badge tone="success">
-                          <CheckCircle2 className="w-3 h-3" />
-                          {t.runtime.javafxOk}
-                        </Badge>
+                  <button
+                    type="button"
+                    disabled={downloadingRuntime}
+                    onClick={() =>
+                      onUpdateInstance({
+                        ...instance,
+                        runtimeMode: rt.source,
+                      })
+                    }
+                    className="w-full text-left p-3.5 disabled:opacity-70 disabled:cursor-not-allowed"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                        {sourceLabel(rt.source)}
+                      </span>
+                      {rt.exists ? (
+                        rt.hasJavafx ? (
+                          <Badge tone="success">
+                            <CheckCircle2 className="w-3 h-3" />
+                            {t.runtime.javafxOk}
+                          </Badge>
+                        ) : (
+                          <Badge tone="warn">
+                            <AlertTriangle className="w-3 h-3" />
+                            {t.runtime.javafxMissing}
+                          </Badge>
+                        )
                       ) : (
-                        <Badge tone="warn">
-                          <AlertTriangle className="w-3 h-3" />
-                          {t.runtime.javafxMissing}
+                        <Badge tone="neutral">
+                          <XCircle className="w-3 h-3" />
+                          {t.runtime.notFound}
                         </Badge>
-                      )
-                    ) : (
-                      <Badge tone="neutral">
-                        <XCircle className="w-3 h-3" />
-                        {t.runtime.notFound}
-                      </Badge>
+                      )}
+                    </div>
+                    <div className="text-[12px] text-[var(--text-secondary)]">
+                      {rt.exists
+                        ? `Java ${rt.version}${rt.implementor ? ` · ${rt.implementor}` : ""}`
+                        : "—"}
+                    </div>
+                    <div className="text-[11px] font-mono text-[var(--text-tertiary)] truncate mt-1">
+                      {rt.homeDir}
+                    </div>
+                  </button>
+
+                  {isBundled && !rt.exists && (
+                    <div className="px-3.5 pb-3.5 pt-2.5 border-t border-[var(--border-subtle)] space-y-2.5">
+                      {bundledStatus?.targetCoreCompatibilityWarning && (
+                        <div className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span className="leading-snug">
+                            {bundledStatus.targetCoreCompatibilityWarning}
+                          </span>
+                        </div>
+                      )}
+
+                      {installWarning && (
+                        <div className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span className="leading-snug">{installWarning}</span>
+                        </div>
+                      )}
+
+                      {gameRunning && (
+                        <div className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-1.5 text-[11.5px] flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>{t.runtime.bundledGameRunningWarn}</span>
+                        </div>
+                      )}
+
+                      {/* Mirror toggle & collapsible input */}
+                      <div className="space-y-1.5">
+                        <button
+                          type="button"
+                          disabled={downloadingRuntime}
+                          onClick={() => setShowMirror((v) => !v)}
+                          className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 disabled:opacity-50"
+                        >
+                          {showMirror ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          )}
+                          <span>{t.runtime.bundledMirrorToggle}</span>
+                        </button>
+                        {showMirror && (
+                          <div className="space-y-1">
+                            <input
+                              type="url"
+                              value={mirrorUrl}
+                              disabled={downloadingRuntime}
+                              onChange={(e) => setMirrorUrl(e.target.value)}
+                              placeholder={t.runtime.bundledMirrorPlaceholder}
+                              className="fluent-input w-full h-7 px-2 text-[11px] font-mono"
+                            />
+                            {mirrorInvalid && (
+                              <div className="text-[11px] text-[var(--danger-text)]">
+                                {t.runtime.bundledMirrorInvalid}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Download progress bar */}
+                      {downloadingRuntime && (
+                        <div className="rounded-[7px] border border-[var(--accent-border)] bg-[var(--accent-soft)]/50 px-2.5 py-2 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-[var(--text-primary)] truncate">
+                              {runtimeProgress?.message ||
+                                t.runtime.downloadingBundled}
+                            </span>
+                            <span className="font-mono text-[var(--text-secondary)] tabular-nums shrink-0">
+                              {runtimeProgress && runtimeProgress.totalBytes > 0
+                                ? `${formatBytes(runtimeProgress.currentBytes)} / ${formatBytes(runtimeProgress.totalBytes)} (${pct.toFixed(0)}%)`
+                                : `${pct.toFixed(0)}%`}
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full origin-left rounded-full bg-[var(--accent)] transition-transform duration-150"
+                              style={{ transform: `scaleX(${pct / 100})` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Footer row: info on left, primary Download (or Cancel) at bottom-right */}
+                      <div className="flex items-end justify-between gap-2.5 pt-0.5">
+                        <div className="min-w-0 flex-1 space-y-0.5 text-[11px]">
+                          <div
+                            className="font-mono text-[var(--text-tertiary)] truncate"
+                            title={targetDirDisplay}
+                          >
+                            {t.runtime.bundledTargetDir}: {targetDirDisplay}
+                          </div>
+                          {checkingStatus ? (
+                            <div className="text-[var(--text-secondary)] flex items-center gap-1.5">
+                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                              <span>{t.runtime.bundledChecking}</span>
+                            </div>
+                          ) : checkError ? (
+                            <div className="text-[var(--danger-text)] flex flex-wrap items-center gap-1.5">
+                              <span className="truncate" title={checkError}>
+                                {t.runtime.bundledCheckFailed}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleRetryStatusCheck}
+                                className="inline-flex items-center gap-1 underline font-medium text-[var(--accent-text)]"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                {t.runtime.bundledRetryCheck}
+                              </button>
+                            </div>
+                          ) : bundledStatus ? (
+                            <div className="text-[var(--text-secondary)] font-mono truncate">
+                              {bundledStatus.latestTag} · Java{" "}
+                              {bundledStatus.latestRuntimeVersion} ·{" "}
+                              {t.runtime.bundledSizeLabel}{" "}
+                              {formatBytes(bundledStatus.runtimeSizeBytes)}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {downloadingRuntime ? (
+                            <button
+                              type="button"
+                              disabled={cancellingDownload}
+                              onClick={handleCancelDownload}
+                              className="h-7 px-2.5 rounded-[6px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-[11.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              {cancellingDownload
+                                ? t.runtime.bundledCancelling
+                                : t.runtime.bundledCancel}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={
+                                gameRunning ||
+                                !bundledStatus ||
+                                checkingStatus ||
+                                downloadingRuntime ||
+                                mirrorInvalid
+                              }
+                              onClick={handleDownloadBundledRuntime}
+                              className="fluent-btn-primary h-7 px-3 rounded-[6px] text-[11.5px] font-medium inline-flex items-center gap-1.5 disabled:opacity-40"
+                            >
+                              <DownloadCloud className="w-3.5 h-3.5" />
+                              {t.runtime.downloadBundled}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {isBundled &&
+                    rt.exists &&
+                    (installWarning || bundledStatus?.updateAvailable) && (
+                      <div className="px-3.5 pb-3 pt-2 border-t border-[var(--border-subtle)] space-y-2">
+                        {installWarning && (
+                          <div className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span className="leading-snug">
+                              {installWarning}
+                            </span>
+                          </div>
+                        )}
+                        {bundledStatus?.updateAvailable && (
+                          <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                            <span className="text-[var(--accent-text)] font-medium truncate">
+                              {t.runtime.bundledUpdateAvailable}:{" "}
+                              <span className="font-mono">
+                                {bundledStatus.latestTag}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={onGoToUpdates}
+                              className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                            >
+                              {t.runtime.bundledGoToUpdates}
+                              <ArrowRight className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
-                  </div>
-                  <div className="text-[12px] text-[var(--text-secondary)]">
-                    {rt.exists
-                      ? `Java ${rt.version}${rt.implementor ? ` · ${rt.implementor}` : ""}`
-                      : "—"}
-                  </div>
-                  <div className="text-[11px] font-mono text-[var(--text-tertiary)] truncate mt-1">
-                    {rt.homeDir}
-                  </div>
-                </button>
+                </div>
               );
             })}
           </div>

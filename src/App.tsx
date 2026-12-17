@@ -82,6 +82,7 @@ type TabId =
   | "updates"
   | `plugin:${string}`;
 type SettingsSubTab = "display" | "audio" | "player" | "extra";
+type UpdatesSection = "game" | "launcher" | "runtime";
 type ThemeMode = "light" | "dark";
 
 const PLUGIN_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -139,6 +140,7 @@ export default function App() {
   const [sysLocale, setSysLocale] = useState("zh-CN");
   const [tab, setTab] = useState<TabId>("play");
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>("display");
+  const [updatesSection, setUpdatesSection] = useState<UpdatesSection>("game");
   const [scan, setScan] = useState<GameScanResult | null>(null);
   const [launchPlayerId, setLaunchPlayerId] = useState("");
   const [activePlayerId, setActivePlayerId] = useState("");
@@ -156,6 +158,7 @@ export default function App() {
   const [updaterBusy, setUpdaterBusy] = useState(false);
   const [enhancedProgress, setEnhancedProgress] = useState<UpdaterProgressEvent | null>(null);
   const [launcherProgress, setLauncherProgress] = useState<UpdaterProgressEvent | null>(null);
+  const [runtimeProgress, setRuntimeProgress] = useState<UpdaterProgressEvent | null>(null);
   const [loadError, setLoadError] = useState("");
   const [loadAttempt, setLoadAttempt] = useState(0);
   const scanVersion = useRef(0);
@@ -217,6 +220,8 @@ export default function App() {
       (e) => {
         if (e.payload.scope === "launcher") {
           setLauncherProgress(e.payload);
+        } else if (e.payload.scope === "runtime") {
+          setRuntimeProgress(e.payload);
         } else {
           setEnhancedProgress(e.payload);
         }
@@ -452,6 +457,14 @@ export default function App() {
       React.startTransition(() => setTab("settings"));
       return;
     }
+    if (next.startsWith("updates:")) {
+      const sec = next.slice("updates:".length) as UpdatesSection;
+      if (sec === "game" || sec === "launcher" || sec === "runtime") {
+        setUpdatesSection(sec);
+      }
+      React.startTransition(() => setTab("updates"));
+      return;
+    }
     React.startTransition(() => setTab(next as TabId));
   }, []);
 
@@ -599,16 +612,23 @@ export default function App() {
           <UpdatesView
             t={t}
             language={effectiveLang}
+            section={updatesSection}
+            onSectionChange={setUpdatesSection}
             onBusyChange={setUpdaterBusy}
             activeInstance={activeInstance}
             gameRunning={gameState.running}
             launcherVersion={launcherVersion}
             enhancedProgress={enhancedProgress}
             launcherProgress={launcherProgress}
+            runtimeProgress={runtimeProgress}
             onClearEnhancedProgress={() => setEnhancedProgress(null)}
             onClearLauncherProgress={() => setLauncherProgress(null)}
+            onClearRuntimeProgress={() => setRuntimeProgress(null)}
             onEnhancedApplied={handleEnhancedApplied}
             onEnhancedRolledBack={handleEnhancedRolledBack}
+            onRuntimeUpdated={() =>
+              activeInstance ? runScan(activeInstance.id) : Promise.resolve()
+            }
             onGoToPlay={activeInstance ? () => setTab("play") : undefined}
             notify={notify}
           />
@@ -734,6 +754,11 @@ export default function App() {
                 instance={activeInstance}
                 scan={scan}
                 activePlayerId={activePlayerId}
+                gameRunning={gameState.running}
+                runtimeProgress={runtimeProgress}
+                onClearRuntimeProgress={() => setRuntimeProgress(null)}
+                onBusyChange={setUpdaterBusy}
+                onGoToUpdates={() => handleNavigate("updates:runtime")}
                 onUpdateInstance={handleUpdateInstance}
                 onRemoveInstance={handleRemoveInstance}
                 onRescan={() => runScan(activeInstance.id)}

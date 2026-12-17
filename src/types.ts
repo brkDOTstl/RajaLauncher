@@ -822,3 +822,35 @@ export interface LauncherSelfUpdateResult {
   backupPath: string;
   relaunchSpawned: boolean;
 }
+
+export interface BundledRuntimeStatusResult {
+  bundledExists: boolean;
+  bundledHomeDir: string;
+  installTargetDir: string;
+  updateAvailable: boolean;
+  installedRuntimeVersion: string | null;
+  latestTag: string;
+  latestBuildId: number;
+  latestRuntimeVersion: string;
+  runtimeAssetName: string;
+  runtimeSizeBytes: number;
+  runtimeAssetUrl: string;
+  manifest: EnhancedManifest;
+  expectedJavaMajor: number;
+  targetCorePlayJavaMajor: number | null;
+  targetCoreConfigJavaMajor: number | null;
+  targetCoreRequiresJavafxWeb: boolean;
+  targetCoreCompatibilityWarning: string | null;
+}
+
+export interface StandaloneRuntimeInstallResult {
+  runtimeDir: string;
+  tag: string;
+  runtimeVersion: string;
+  filesWritten: number;
+  installedRuntime: JavaRuntimeInfo;
+  compatibleWithPlay: boolean;
+  playIncompatibilityReason: string | null;
+  compatibleWithConfig: boolean;
+  configIncompatibilityReason: string | null;
+}

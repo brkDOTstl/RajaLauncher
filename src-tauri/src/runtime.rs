@@ -253,28 +253,52 @@ pub fn inspect_custom_java(custom_path: &str) -> JavaRuntimeInfo {
     inspect_java_home("custom", &p)
 }
 
-/// Discovers all candidate Java runtimes relevant to a game directory.
-pub fn discover_runtimes(
+/// Resolves the bundled `./runtime` directory path, preferring `launcher_exe_dir/runtime`
+/// if `bin/java.exe` exists there, else `game_dir/runtime` if `bin/java.exe` exists there,
+/// else `launcher_exe_dir/runtime`.
+pub fn resolve_bundled_runtime_dir(launcher_exe_dir: &Path, game_dir: Option<&Path>) -> PathBuf {
+    let exe_runtime = launcher_exe_dir.join("runtime");
+    if exe_runtime.join("bin").join("java.exe").is_file() {
+        exe_runtime
+    } else if let Some(gd) = game_dir {
+        let game_runtime = gd.join("runtime");
+        if game_runtime.join("bin").join("java.exe").is_file() {
+            game_runtime
+        } else {
+            exe_runtime
+        }
+    } else {
+        exe_runtime
+    }
+}
+
+/// Discovers only the bundled Java runtime for `launcher_exe_dir` and optional `game_dir`.
+pub fn discover_bundled_runtime(
+    launcher_exe_dir: &Path,
+    game_dir: Option<&Path>,
+) -> JavaRuntimeInfo {
+    let bundled = resolve_bundled_runtime_dir(launcher_exe_dir, game_dir);
+    inspect_java_home("bundled", &bundled)
+}
+
+/// Discovers all candidate Java runtimes relevant to a game directory using an explicit launcher executable directory.
+pub fn discover_runtimes_with_exe_dir(
+    launcher_exe_dir: &Path,
     game_dir: &Path,
     custom_java_path: Option<&str>,
 ) -> Vec<JavaRuntimeInfo> {
     let mut list = Vec::new();
 
     // 1. Bundled ./runtime next to launcher exe (or <game>/runtime if distinct)
-    let exe_runtime = exe_dir().join("runtime");
-    let bundled = if exe_runtime.join("bin").join("java.exe").is_file() {
-        exe_runtime.clone()
-    } else if game_dir.join("runtime").join("bin").join("java.exe").is_file() {
-        game_dir.join("runtime")
-    } else {
-        exe_runtime.clone()
-    };
+    let bundled = resolve_bundled_runtime_dir(launcher_exe_dir, Some(game_dir));
     list.push(inspect_java_home("bundled", &bundled));
 
     // 2. Game directory ./jre (fallback to ./runtime if ./jre absent and ./runtime wasn't picked as bundled)
     let game_jre = if game_dir.join("jre").join("bin").join("java.exe").is_file() {
         game_dir.join("jre")
-    } else if bundled != game_dir.join("runtime") && game_dir.join("runtime").join("bin").join("java.exe").is_file() {
+    } else if bundled != game_dir.join("runtime")
+        && game_dir.join("runtime").join("bin").join("java.exe").is_file()
+    {
         game_dir.join("runtime")
     } else {
         game_dir.join("jre")
@@ -306,6 +330,14 @@ pub fn discover_runtimes(
     }
 
     list
+}
+
+/// Discovers all candidate Java runtimes relevant to a game directory.
+pub fn discover_runtimes(
+    game_dir: &Path,
+    custom_java_path: Option<&str>,
+) -> Vec<JavaRuntimeInfo> {
+    discover_runtimes_with_exe_dir(&exe_dir(), game_dir, custom_java_path)
 }
 
 /// Parses a Java version string (e.g. `"1.8.0_402"`, `"17.0.21.1"`, `"21.0.1"`) into its major feature version.

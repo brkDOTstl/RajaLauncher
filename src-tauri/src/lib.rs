@@ -918,6 +918,58 @@ async fn check_enhanced_update_cmd(
 }
 
 #[tauri::command]
+async fn check_bundled_runtime_status_cmd(
+    game_dir: Option<String>,
+    selected_core_jar: Option<String>,
+    include_prerelease: bool,
+) -> Result<updater::BundledRuntimeStatusResult, String> {
+    updater::check_bundled_runtime_status(
+        game_dir.as_deref().map(Path::new),
+        selected_core_jar.as_deref(),
+        include_prerelease,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn install_bundled_runtime_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    game_dir: Option<String>,
+    selected_core_jar: Option<String>,
+    manifest: updater::EnhancedManifest,
+    runtime_asset_url: String,
+    mirror_base_url: Option<String>,
+    allow_update_existing: bool,
+) -> Result<updater::StandaloneRuntimeInstallResult, String> {
+    let _upd_guard = acquire_updater_lock(&state.updater_busy, &state.proc_state)?;
+    let cancel_token = state.updater_cancel.clone();
+    cancel_token.store(false, Ordering::SeqCst);
+
+    let proc_state_for_check = state.proc_state.clone();
+    let app_for_events = app.clone();
+    updater::install_bundled_runtime(
+        game_dir.as_deref().map(Path::new),
+        selected_core_jar.as_deref(),
+        &manifest,
+        &runtime_asset_url,
+        mirror_base_url.as_deref(),
+        allow_update_existing,
+        &cancel_token,
+        move || {
+            proc_state_for_check
+                .lock()
+                .map(|p| p.pid.is_some())
+                .unwrap_or(false)
+        },
+        move |evt| {
+            let _ = app_for_events.emit("updater-progress", evt.clone());
+        },
+    )
+    .await
+}
+
+#[tauri::command]
 fn plan_enhanced_update_cmd(
     game_dir: String,
     manifest: updater::EnhancedManifest,
@@ -1161,6 +1213,8 @@ pub fn run() {
             get_launcher_version_cmd,
             get_enhanced_install_state_cmd,
             check_enhanced_update_cmd,
+            check_bundled_runtime_status_cmd,
+            install_bundled_runtime_cmd,
             plan_enhanced_update_cmd,
             apply_enhanced_update_cmd,
             cancel_updater_cmd,
