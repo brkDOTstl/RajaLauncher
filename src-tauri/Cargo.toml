@@ -1,6 +1,6 @@
 [package]
 name = "raja-launcher"
-version = "0.2.0"
+version = "0.3.0"
 description = "Universal Windows Launcher for beatoraja / LR2oraja / Endless Dream"
 authors = ["RajaLauncher Contributors"]
 edition = "2021"
