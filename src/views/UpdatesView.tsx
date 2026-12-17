@@ -30,18 +30,20 @@ import {
   type BadgeTone,
 } from "../components/ui";
 import { launcherCopy } from "../i18n/launcher";
-import type { Language } from "../types";
 import type { Translations } from "../i18n";
-import type {
-  BundledRuntimeStatusResult,
-  EnhancedApplyResult,
-  EnhancedManifest,
-  EnhancedUpdateCheckResult,
-  EnhancedUpdatePlan,
-  GameInstance,
-  InstalledEnhancedState,
-  LauncherUpdateCheckResult,
-  UpdaterProgressEvent,
+import {
+  hasEnhancedCoreOrDepsUpdate,
+  type BundledRuntimeStatusResult,
+  type EnhancedApplyResult,
+  type EnhancedManifest,
+  type EnhancedUpdateCheckResult,
+  type EnhancedUpdatePlan,
+  type GameInstance,
+  type InstalledEnhancedState,
+  type Language,
+  type LauncherUpdateCheckResult,
+  type StartupUpdateAlert,
+  type UpdaterProgressEvent,
 } from "../types";
 
 export type UpdatesSection = "game" | "launcher" | "runtime";
@@ -61,6 +63,8 @@ interface Props {
   onClearEnhancedProgress: () => void;
   onClearLauncherProgress: () => void;
   onClearRuntimeProgress: () => void;
+  updateAlert: StartupUpdateAlert;
+  onUpdateAlertPatch: (patch: Partial<StartupUpdateAlert>) => void;
   onEnhancedApplied: (result: EnhancedApplyResult) => Promise<void>;
   onEnhancedRolledBack: (gameDir: string) => Promise<void>;
   onRuntimeUpdated: () => Promise<void>;
@@ -184,6 +188,8 @@ export const UpdatesView: React.FC<Props> = ({
   onClearEnhancedProgress,
   onClearLauncherProgress,
   onClearRuntimeProgress,
+  updateAlert,
+  onUpdateAlertPatch,
   onEnhancedApplied,
   onEnhancedRolledBack,
   onRuntimeUpdated,
@@ -471,6 +477,15 @@ export const UpdatesView: React.FC<Props> = ({
       );
       setEnhancedCheck(res);
       setInstalledState(res.installedState);
+      if (
+        !activeInstance ||
+        (trimmed &&
+          normalizeDirPath(trimmed) === normalizeDirPath(activeInstance.gameDir))
+      ) {
+        onUpdateAlertPatch({
+          gameUpdate: hasEnhancedCoreOrDepsUpdate(res),
+        });
+      }
       if (trimmed) {
         await runPlanForDir(trimmed, res);
       } else {
@@ -567,6 +582,23 @@ export const UpdatesView: React.FC<Props> = ({
       setAllInstances(res.launcherData.instances);
       setConfirmGateChecked(false);
       setBindEnhancedCore(false);
+      const appliedToActive =
+        res.instance.id === activeInstance?.id ||
+        (activeInstance != null &&
+          normalizeDirPath(trimmedDir) ===
+            normalizeDirPath(activeInstance.gameDir));
+      if (appliedToActive) {
+        const runtimeUpdated =
+          res.componentsDownloaded.includes("runtime") ||
+          (res.installedState.components.runtime.version ===
+            enhancedCheck.manifest.components.runtime.version &&
+            res.installedState.components.runtime.sha256 ===
+              enhancedCheck.manifest.components.runtime.sha256);
+        onUpdateAlertPatch({
+          gameUpdate: false,
+          ...(runtimeUpdated ? { runtimeUpdate: false } : {}),
+        });
+      }
       notify(`${t.updates.applyDoneToast} (${res.appliedTag})`);
       await onEnhancedApplied(res);
       await runPlanForDir(trimmedDir, enhancedCheck);
@@ -577,6 +609,35 @@ export const UpdatesView: React.FC<Props> = ({
       setCancelling(false);
     }
   };
+
+  const syncEnhancedAlertForDir = useCallback(
+    async (dir: string, removedState = false) => {
+      if (
+        !activeInstance ||
+        normalizeDirPath(dir) !== normalizeDirPath(activeInstance.gameDir)
+      ) {
+        return;
+      }
+      if (removedState) {
+        onUpdateAlertPatch({ gameUpdate: false });
+        return;
+      }
+      if (!enhancedCheck) return;
+      const restoredState = await api
+        .getEnhancedInstallState(dir)
+        .catch(() => null);
+      onUpdateAlertPatch({
+        gameUpdate: hasEnhancedCoreOrDepsUpdate({
+          ...enhancedCheck,
+          downgradeBlocked: restoredState
+            ? restoredState.buildId > enhancedCheck.manifest.buildId
+            : false,
+          installedState: restoredState,
+        }),
+      });
+    },
+    [activeInstance, enhancedCheck, onUpdateAlertPatch]
+  );
 
   const handleRecoverTransaction = async () => {
     const trimmedDir = targetPath;
@@ -590,6 +651,7 @@ export const UpdatesView: React.FC<Props> = ({
         recovered ? t.updates.recoverTxDoneToast : t.updates.recoverTxNoneToast
       );
       await refreshDirInspection(trimmedDir);
+      await syncEnhancedAlertForDir(trimmedDir);
       if (enhancedCheck) {
         await runPlanForDir(trimmedDir, enhancedCheck);
       }
@@ -624,6 +686,7 @@ export const UpdatesView: React.FC<Props> = ({
         }`
       );
       await refreshDirInspection(trimmedDir);
+      await syncEnhancedAlertForDir(trimmedDir, res.removedState);
       if (enhancedCheck) {
         await runPlanForDir(trimmedDir, enhancedCheck);
       }
@@ -643,6 +706,7 @@ export const UpdatesView: React.FC<Props> = ({
     try {
       const res = await api.checkLauncherUpdate(includePrerelease);
       setLauncherCheck(res);
+      onUpdateAlertPatch({ launcherUpdate: Boolean(res.updateAvailable) });
     } catch (e) {
       notify(String(e), true);
     } finally {
@@ -698,6 +762,9 @@ export const UpdatesView: React.FC<Props> = ({
         return;
       }
       setRuntimeStatus(res);
+      onUpdateAlertPatch({
+        runtimeUpdate: Boolean(res.bundledExists && res.updateAvailable),
+      });
     } catch (e) {
       if (
         !isMountedRef.current ||
@@ -771,22 +838,33 @@ export const UpdatesView: React.FC<Props> = ({
         allowUpdateExisting: true,
       });
       onClearRuntimeProgress();
-      window.dispatchEvent(new Event("raja:bundled-runtime-updated"));
-      await onRuntimeUpdated();
-      const fresh = await api.checkBundledRuntimeStatus(
-        activeInstance?.gameDir ?? null,
-        activeInstance?.selectedCoreJar ?? null,
-        includePrerelease
-      );
-      setRuntimeStatus(fresh);
-      setRuntimeCheckError(null);
 
       const rawInstalledVer = res.installedRuntime?.version?.trim();
       const installedJavaVer =
         rawInstalledVer && rawInstalledVer.toLowerCase() !== "unknown"
           ? rawInstalledVer
-          : String(fresh.expectedJavaMajor ?? runtimeStatus.expectedJavaMajor);
+          : null;
 
+      const compatibilityWarning = !res.compatibleWithPlay
+        ? res.playIncompatibilityReason || t.runtime.bundledIncompatibleWarn
+        : !res.compatibleWithConfig && res.configIncompatibilityReason
+        ? res.configIncompatibilityReason
+        : null;
+      const optimisticStatus: BundledRuntimeStatusResult = {
+        ...runtimeStatus,
+        bundledExists: true,
+        bundledHomeDir: res.runtimeDir || runtimeStatus.bundledHomeDir,
+        installTargetDir: res.runtimeDir || runtimeStatus.installTargetDir,
+        installedRuntimeVersion: installedJavaVer,
+        updateAvailable: false,
+        targetCoreCompatibilityWarning: compatibilityWarning,
+      };
+      setRuntimeStatus(optimisticStatus);
+      setRuntimeCheckError(null);
+      onUpdateAlertPatch({ runtimeUpdate: false });
+
+      const displayJavaVer =
+        installedJavaVer ?? String(runtimeStatus.expectedJavaMajor);
       if (!res.compatibleWithPlay) {
         const reason =
           res.playIncompatibilityReason || t.runtime.bundledIncompatibleWarn;
@@ -798,11 +876,38 @@ export const UpdatesView: React.FC<Props> = ({
       ) {
         setRuntimeResultWarning(res.configIncompatibilityReason);
         notify(
-          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${installedJavaVer})`
+          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${displayJavaVer})`
         );
       } else {
         notify(
-          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${installedJavaVer})`
+          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${displayJavaVer})`
+        );
+      }
+
+      window.dispatchEvent(new Event("raja:bundled-runtime-updated"));
+      try {
+        await onRuntimeUpdated();
+      } catch {
+        // Keep optimistic installed state even if instance rescan fails
+      }
+
+      try {
+        const fresh = await api.checkBundledRuntimeStatus(
+          activeInstance?.gameDir ?? null,
+          activeInstance?.selectedCoreJar ?? null,
+          includePrerelease
+        );
+        if (!isMountedRef.current) return;
+        setRuntimeStatus(fresh);
+        setRuntimeCheckError(null);
+        onUpdateAlertPatch({
+          runtimeUpdate: Boolean(fresh.bundledExists && fresh.updateAvailable),
+        });
+      } catch (refreshErr) {
+        if (!isMountedRef.current) return;
+        setRuntimeStatus(optimisticStatus);
+        setRuntimeCheckError(
+          `${t.updates.runtimeInstalledOnlineCheckFailed} (${String(refreshErr)})`
         );
       }
     } catch (e) {
@@ -829,11 +934,26 @@ export const UpdatesView: React.FC<Props> = ({
         <PageHeader title={t.updates.title} subtitle={t.updates.subtitle} />
         <div className="channel-switch" role="group" aria-label={t.nav.updates}>
           <button type="button" onClick={() => onSectionChange("game")} disabled={anyUpdaterBusy}
-            aria-pressed={section === "game"}><DownloadCloud size={16}/>{c.gameUpdate}</button>
+            aria-pressed={section === "game"}>
+            <DownloadCloud size={16}/>{c.gameUpdate}
+            {updateAlert.gameUpdate && (
+              <span className="tab-alert is-danger" title={t.updates.alertTabAvailable} aria-label={t.updates.alertTabAvailable} role="status">!</span>
+            )}
+          </button>
           <button type="button" onClick={() => onSectionChange("launcher")} disabled={anyUpdaterBusy}
-            aria-pressed={section === "launcher"}><RefreshCw size={16}/>{c.appUpdate}</button>
+            aria-pressed={section === "launcher"}>
+            <RefreshCw size={16}/>{c.appUpdate}
+            {updateAlert.launcherUpdate && (
+              <span className="tab-alert is-danger" title={t.updates.alertTabAvailable} aria-label={t.updates.alertTabAvailable} role="status">!</span>
+            )}
+          </button>
           <button type="button" onClick={() => onSectionChange("runtime")} disabled={anyUpdaterBusy}
-            aria-pressed={section === "runtime"}><Cpu size={16}/>{c.runtimeUpdate}</button>
+            aria-pressed={section === "runtime"}>
+            <Cpu size={16}/>{c.runtimeUpdate}
+            {updateAlert.runtimeUpdate && (
+              <span className="tab-alert is-warn" title={t.updates.alertTabAvailable} aria-label={t.updates.alertTabAvailable} role="status">!</span>
+            )}
+          </button>
         </div>
 
         {/* =====================================================================

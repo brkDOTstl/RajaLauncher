@@ -204,6 +204,12 @@ const zh = {
     obsPort: "OBS 端口",
     edDetected: "当前配置包含 Endless Dream 扩展字段",
     edMissing: "当前配置缺少 ED 扩展字段（可能曾被原版覆盖）",
+    scoringModeSection: "判定模式与成绩统计",
+    lr2ModeTitle: "LR2 判定模式 (lr2Mode)",
+    lr2ModeDesc: "全局切换为 LR2 判定窗口与计分规则。",
+    syncScoringTitle: "同步计分 (syncScoring)",
+    syncScoringDesc: "在主计分规则之外，同时按 LR2 规则记录并同步兼容成绩。",
+    scoringModeLegacyHint: "由旧版评分规则映射",
   },
   library: {
     title: "曲库与难度表",
@@ -526,6 +532,10 @@ const zh = {
     runtimeInstallDoneToast: "运行环境安装 / 更新完成",
     runtimeCheckFailed: "检查运行环境版本失败",
     runtimeComponentId: "组件 ID",
+    alertGameOrLauncher: "发现游戏或启动器可用更新",
+    alertRuntimeOnly: "发现 Java 运行环境可用更新",
+    alertTabAvailable: "有可用更新",
+    runtimeInstalledOnlineCheckFailed: "运行环境已在本地安装就绪，但刷新在线版本信息失败",
   },
 };
 
@@ -720,6 +730,12 @@ const ja: typeof zh = {
     obsPort: "OBS ポート",
     edDetected: "Endless Dream 拡張設定を検出",
     edMissing: "ED 拡張設定がありません（本家起動で上書きされた可能性あり）",
+    scoringModeSection: "判定モードとスコア集計",
+    lr2ModeTitle: "LR2 判定モード (lr2Mode)",
+    lr2ModeDesc: "全体の判定幅とスコア計算ルールを LR2 モードに切り替えます。",
+    syncScoringTitle: "同期スコアリング (syncScoring)",
+    syncScoringDesc: "メインのスコア計算に加えて LR2 基準のスコアも同時に記録します。",
+    scoringModeLegacyHint: "旧スコア設定から推定",
   },
   library: {
     title: "楽曲と難易度表",
@@ -1042,6 +1058,10 @@ const ja: typeof zh = {
     runtimeInstallDoneToast: "ランタイムの導入・更新が完了しました",
     runtimeCheckFailed: "ランタイムバージョンの確認に失敗しました",
     runtimeComponentId: "コンポーネント ID",
+    alertGameOrLauncher: "ゲームまたはランチャーの更新があります",
+    alertRuntimeOnly: "Java ランタイムの更新があります",
+    alertTabAvailable: "更新が利用可能",
+    runtimeInstalledOnlineCheckFailed: "ランタイムはローカルに導入されましたが、オンラインの更新確認に失敗しました",
   },
 };
 
@@ -1236,6 +1256,12 @@ const en: typeof zh = {
     obsPort: "OBS Port",
     edDetected: "Endless Dream extended fields present",
     edMissing: "ED extended fields missing (may have been stripped by stock beatoraja)",
+    scoringModeSection: "Scoring Mode & Sync",
+    lr2ModeTitle: "LR2 Scoring Mode (lr2Mode)",
+    lr2ModeDesc: "Switch global judge timing windows and scoring rules to LR2 mode.",
+    syncScoringTitle: "Sync Scoring (syncScoring)",
+    syncScoringDesc: "Also track LR2-compatible scoring alongside the primary scoring rule.",
+    scoringModeLegacyHint: "Derived from legacy scoring rules",
   },
   library: {
     title: "Library & tables",
@@ -1558,6 +1584,10 @@ const en: typeof zh = {
     runtimeInstallDoneToast: "Java runtime installed / updated successfully",
     runtimeCheckFailed: "Failed to check runtime updates",
     runtimeComponentId: "Component ID",
+    alertGameOrLauncher: "Game or launcher update available",
+    alertRuntimeOnly: "Java runtime update available",
+    alertTabAvailable: "Update available",
+    runtimeInstalledOnlineCheckFailed: "Runtime installed locally, but failed to refresh online status",
   },
 };
 

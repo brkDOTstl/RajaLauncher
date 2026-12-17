@@ -47,17 +47,20 @@ import { version as packageVersion } from "../package.json";
 import { LauncherShell, type LauncherLink } from "./components/LauncherShell";
 import { launcherCopy } from "./i18n/launcher";
 import { DICT, detectLanguageFromLocale } from "./i18n";
-import type {
-  EnhancedApplyResult,
-  UpdaterProgressEvent,
-  GameInstance,
-  GameScanResult,
-  GameStateEvent,
-  Language,
-  LauncherData,
-  LogLineEvent,
-  PlayerProfileSummary,
-  PluginUiDescriptor,
+import {
+  hasEnhancedCoreOrDepsUpdate,
+  resolveUpdatesNavAlert,
+  type EnhancedApplyResult,
+  type UpdaterProgressEvent,
+  type GameInstance,
+  type GameScanResult,
+  type GameStateEvent,
+  type Language,
+  type LauncherData,
+  type LogLineEvent,
+  type PlayerProfileSummary,
+  type PluginUiDescriptor,
+  type StartupUpdateAlert,
 } from "./types";
 import { PlayView } from "./views/PlayView";
 const UpdatesView = lazy(() => import("./views/UpdatesView").then(module => ({ default: module.UpdatesView })));
@@ -164,6 +167,18 @@ export default function App() {
   const scanVersion = useRef(0);
   const [scanning, setScanning] = useState(false);
   const [pluginUis, setPluginUis] = useState<PluginUiDescriptor[]>([]);
+  const [updateAlert, setUpdateAlert] = useState<StartupUpdateAlert>({
+    gameUpdate: false,
+    launcherUpdate: false,
+    runtimeUpdate: false,
+  });
+  const launcherStartupCheckedRef = useRef(false);
+  const bgInstanceStatusCacheRef = useRef(
+    new Map<string, { gameUpdate: boolean; runtimeUpdate: boolean }>()
+  );
+  const bgInstanceAttemptedRef = useRef(new Set<string>());
+  const bgCheckSeqRef = useRef(0);
+  const bgKeyRef = useRef("");
 
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -248,6 +263,132 @@ export default function App() {
       data.instances.find((i) => i.id === data.activeInstanceId) || data.instances[0]
     );
   }, [data]);
+
+  const patchUpdateAlert = useCallback(
+    (patch: Partial<StartupUpdateAlert>, syncInstanceCache = false) => {
+      setUpdateAlert((prev) => {
+        const next: StartupUpdateAlert = {
+          gameUpdate: patch.gameUpdate ?? prev.gameUpdate,
+          launcherUpdate: patch.launcherUpdate ?? prev.launcherUpdate,
+          runtimeUpdate: patch.runtimeUpdate ?? prev.runtimeUpdate,
+        };
+        if (
+          next.gameUpdate === prev.gameUpdate &&
+          next.launcherUpdate === prev.launcherUpdate &&
+          next.runtimeUpdate === prev.runtimeUpdate
+        ) {
+          return prev;
+        }
+        return next;
+      });
+      if (
+        syncInstanceCache &&
+        bgKeyRef.current &&
+        (patch.gameUpdate !== undefined || patch.runtimeUpdate !== undefined)
+      ) {
+        const prevEntry = bgInstanceStatusCacheRef.current.get(
+          bgKeyRef.current
+        ) ?? {
+          gameUpdate: false,
+          runtimeUpdate: false,
+        };
+        bgInstanceStatusCacheRef.current.set(bgKeyRef.current, {
+          gameUpdate: patch.gameUpdate ?? prevEntry.gameUpdate,
+          runtimeUpdate: patch.runtimeUpdate ?? prevEntry.runtimeUpdate,
+        });
+      }
+    },
+    []
+  );
+
+  const handleExternalUpdateAlertPatch = useCallback(
+    (patch: Partial<StartupUpdateAlert>) => {
+      patchUpdateAlert(patch, true);
+    },
+    [patchUpdateAlert]
+  );
+
+  const handleRuntimeAlertChange = useCallback(
+    (runtimeUpdate: boolean) => {
+      patchUpdateAlert({ runtimeUpdate }, true);
+    },
+    [patchUpdateAlert]
+  );
+
+  const dataLoaded = Boolean(data);
+
+  useEffect(() => {
+    if (!isTauriEnv() || !dataLoaded || launcherStartupCheckedRef.current) {
+      return;
+    }
+    launcherStartupCheckedRef.current = true;
+    api
+      .checkLauncherUpdate(false)
+      .then((res) => {
+        patchUpdateAlert({ launcherUpdate: Boolean(res.updateAvailable) });
+      })
+      .catch(() => {
+        // silent startup check
+      });
+  }, [dataLoaded, patchUpdateAlert]);
+
+  useEffect(() => {
+    if (!isTauriEnv() || !dataLoaded) return;
+    const gameDir = activeInstance?.gameDir ?? null;
+    const selectedCoreJar = activeInstance?.selectedCoreJar ?? null;
+    const bgKey = activeInstance
+      ? `${activeInstance.gameDir.toLowerCase()}|${(activeInstance.selectedCoreJar ?? "").toLowerCase()}`
+      : "__portable__";
+    bgKeyRef.current = bgKey;
+
+    const cached = bgInstanceStatusCacheRef.current.get(bgKey);
+    if (cached) {
+      patchUpdateAlert(cached);
+      return;
+    }
+
+    if (bgInstanceAttemptedRef.current.has(bgKey)) {
+      patchUpdateAlert({ gameUpdate: false, runtimeUpdate: false });
+      return;
+    }
+
+    bgInstanceAttemptedRef.current.add(bgKey);
+    const seq = ++bgCheckSeqRef.current;
+    patchUpdateAlert({ gameUpdate: false, runtimeUpdate: false });
+
+    const runtimePromise = api
+      .checkBundledRuntimeStatus(gameDir, selectedCoreJar, false)
+      .then((res) => Boolean(res.bundledExists && res.updateAvailable))
+      .catch(() => null);
+
+    const gamePromise = gameDir
+      ? api
+          .checkEnhancedUpdate(gameDir, false)
+          .then((res) => hasEnhancedCoreOrDepsUpdate(res))
+          .catch(() => null)
+      : Promise.resolve(false);
+
+    Promise.all([runtimePromise, gamePromise]).then(([rtUpd, gameUpd]) => {
+      const resolvedEntry = {
+        gameUpdate: gameUpd ?? false,
+        runtimeUpdate: rtUpd ?? false,
+      };
+      if (rtUpd !== null || gameUpd !== null) {
+        const prevEntry = bgInstanceStatusCacheRef.current.get(bgKey);
+        bgInstanceStatusCacheRef.current.set(bgKey, {
+          gameUpdate: gameUpd ?? prevEntry?.gameUpdate ?? false,
+          runtimeUpdate: rtUpd ?? prevEntry?.runtimeUpdate ?? false,
+        });
+      }
+      if (seq !== bgCheckSeqRef.current) return;
+      patchUpdateAlert(resolvedEntry);
+    });
+  }, [
+    dataLoaded,
+    activeInstance?.gameDir,
+    activeInstance?.selectedCoreJar,
+    patchUpdateAlert,
+  ]);
 
   const loadSysPlayerName = useCallback(
     async (gameDir: string, players: PlayerProfileSummary[], version = scanVersion.current) => {
@@ -562,6 +703,14 @@ export default function App() {
   );
 
 
+  const updatesAlertTone = resolveUpdatesNavAlert(updateAlert);
+  const updatesAlertLabel =
+    updatesAlertTone === "danger"
+      ? t.updates.alertGameOrLauncher
+      : updatesAlertTone === "warn"
+      ? t.updates.alertRuntimeOnly
+      : undefined;
+
   const links: LauncherLink[] = [
     { id: "play", availableWithoutGame: true, label: c.home, icon: <Gamepad2/>, group: "game" },
     { id: "library", label: t.nav.library, icon: <FolderKanban/>, group: "game" },
@@ -570,7 +719,8 @@ export default function App() {
     { id: "mods", label: c.mods, icon: <Puzzle/>, group: "extras",
       badge: activeInstance?.mods.filter(m => m.enabled).length },
     { id: "ir", label: c.ir, icon: <Globe/>, group: "extras", badge: activeInstance?.enabledIrPaths.length },
-    { id: "updates", label: c.updates, icon: <DownloadCloud/>, group: "system", availableWithoutGame: true },
+    { id: "updates", label: c.updates, icon: <DownloadCloud/>, group: "system", availableWithoutGame: true,
+      alertTone: updatesAlertTone, alertLabel: updatesAlertLabel },
     { id: "runtime", label: c.runtime, icon: <Cpu/>, group: "system" },
     { id: "logs", label: c.logs, icon: <Terminal/>, group: "system" },
   ];
@@ -624,6 +774,8 @@ export default function App() {
             onClearEnhancedProgress={() => setEnhancedProgress(null)}
             onClearLauncherProgress={() => setLauncherProgress(null)}
             onClearRuntimeProgress={() => setRuntimeProgress(null)}
+            updateAlert={updateAlert}
+            onUpdateAlertPatch={handleExternalUpdateAlertPatch}
             onEnhancedApplied={handleEnhancedApplied}
             onEnhancedRolledBack={handleEnhancedRolledBack}
             onRuntimeUpdated={() =>
@@ -758,6 +910,7 @@ export default function App() {
                 runtimeProgress={runtimeProgress}
                 onClearRuntimeProgress={() => setRuntimeProgress(null)}
                 onBusyChange={setUpdaterBusy}
+                onRuntimeAlertChange={handleRuntimeAlertChange}
                 onGoToUpdates={() => handleNavigate("updates:runtime")}
                 onUpdateInstance={handleUpdateInstance}
                 onRemoveInstance={handleRemoveInstance}

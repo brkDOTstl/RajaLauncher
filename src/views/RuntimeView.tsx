@@ -71,6 +71,7 @@ interface Props {
   runtimeProgress: UpdaterProgressEvent | null;
   onClearRuntimeProgress: () => void;
   onBusyChange: (busy: boolean) => void;
+  onRuntimeAlertChange?: (runtimeUpdate: boolean) => void;
   onGoToUpdates: () => void;
   onUpdateInstance: (next: GameInstance) => Promise<void>;
   onRemoveInstance: () => Promise<void>;
@@ -87,6 +88,7 @@ export const RuntimeView: React.FC<Props> = ({
   runtimeProgress,
   onClearRuntimeProgress,
   onBusyChange,
+  onRuntimeAlertChange,
   onGoToUpdates,
   onUpdateInstance,
   onRemoveInstance,
@@ -163,6 +165,8 @@ export const RuntimeView: React.FC<Props> = ({
   const [installWarning, setInstallWarning] = React.useState<string | null>(
     null
   );
+  const onRuntimeAlertChangeRef = React.useRef(onRuntimeAlertChange);
+  onRuntimeAlertChangeRef.current = onRuntimeAlertChange;
 
   React.useLayoutEffect(() => {
     onBusyChange(downloadingRuntime);
@@ -193,6 +197,9 @@ export const RuntimeView: React.FC<Props> = ({
       setBundledStatus(cached);
       setCheckError(null);
       setCheckingStatus(false);
+      onRuntimeAlertChangeRef.current?.(
+        Boolean(cached.bundledExists && cached.updateAvailable)
+      );
       return;
     }
     let cancelled = false;
@@ -209,6 +216,9 @@ export const RuntimeView: React.FC<Props> = ({
         if (cancelled) return;
         bundledStatusCache.set(cacheKey, res);
         setBundledStatus(res);
+        onRuntimeAlertChangeRef.current?.(
+          Boolean(res.bundledExists && res.updateAvailable)
+        );
       })
       .catch((err) => {
         if (cancelled) return;
@@ -255,6 +265,7 @@ export const RuntimeView: React.FC<Props> = ({
         allowUpdateExisting: false,
       });
       bundledStatusCache.clear();
+      onRuntimeAlertChangeRef.current?.(false);
       onClearRuntimeProgress();
       await onRescan();
       setRetryNonce((n) => n + 1);

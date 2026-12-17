@@ -1390,6 +1390,56 @@ mod tests {
     }
 
     #[test]
+    fn save_player_config_patch_updates_lr2_and_sync_scoring_without_dropping_legacy_fields() {
+        let tmp = std::env::temp_dir().join(format!(
+            "raja-lr2-sync-patch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let p_dir = tmp.join("player").join("p1");
+        fs::create_dir_all(&p_dir).unwrap();
+        let cfg_path = p_dir.join("config_player.json");
+        let initial_cfg = serde_json::json!({
+            "name": "p1",
+            "lr2Mode": false,
+            "syncScoring": true,
+            "primaryScoringRuleIds": { "BEAT_7K": "lr2" },
+            "secondaryScoringRuleIds": ["lr2"],
+            "customFutureField": { "nested": 42 }
+        });
+        fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&initial_cfg).unwrap(),
+        )
+        .unwrap();
+
+        save_player_config_patch(
+            &tmp,
+            "p1",
+            serde_json::json!({ "name": "p1", "lr2Mode": true, "syncScoring": false }),
+        )
+        .unwrap();
+
+        let reloaded = parse_tolerant_json(&cfg_path).unwrap();
+        assert_eq!(reloaded["name"], "p1");
+        assert_eq!(reloaded["lr2Mode"], true);
+        assert_eq!(reloaded["syncScoring"], false);
+        assert_eq!(
+            reloaded["primaryScoringRuleIds"],
+            serde_json::json!({ "BEAT_7K": "lr2" })
+        );
+        assert_eq!(
+            reloaded["secondaryScoringRuleIds"],
+            serde_json::json!(["lr2"])
+        );
+        assert_eq!(
+            reloaded["customFutureField"],
+            serde_json::json!({ "nested": 42 })
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn disabled_ir_guard_restores_dropped_and_wiped_in_order_and_never_resurrects_enabled() {
         let tmp = std::env::temp_dir().join(format!("raja-ir-guard-{}", uuid::Uuid::new_v4()));
         let p_active = tmp.join("player").join("ActiveP");

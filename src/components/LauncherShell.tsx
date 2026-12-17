@@ -12,6 +12,8 @@ export interface LauncherLink {
   icon: ReactNode;
   detail?: string;
   badge?: number;
+  alertTone?: "danger" | "warn";
+  alertLabel?: string;
   group: "game" | "extras" | "system" | "plugins";
   availableWithoutGame?: boolean;
 }
@@ -128,6 +130,9 @@ export function LauncherShell({
                 {item.icon}
                 <span>{item.label}</span>
                 {item.id === "play" && running && <i className="rail-running" title={t.app.running} aria-label={t.app.running}/>}
+                {item.alertTone && (
+                  <span className={`rail-alert is-${item.alertTone}`} title={item.alertLabel} aria-label={item.alertLabel} role="status">!</span>
+                )}
                 {item.badge != null && item.badge > 0 && <b>{item.badge}</b>}
               </button>
             ))}

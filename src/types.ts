@@ -854,3 +854,32 @@ export interface StandaloneRuntimeInstallResult {
   compatibleWithConfig: boolean;
   configIncompatibilityReason: string | null;
 }
+
+export interface StartupUpdateAlert {
+  gameUpdate: boolean;
+  launcherUpdate: boolean;
+  runtimeUpdate: boolean;
+}
+
+export function hasEnhancedCoreOrDepsUpdate(res: EnhancedUpdateCheckResult): boolean {
+  const st = res.installedState;
+  if (!st || res.downgradeBlocked) return false;
+  const curCore = st.components.core;
+  const curDeps = st.components.deps;
+  const nextCore = res.manifest.components.core;
+  const nextDeps = res.manifest.components.deps;
+  return (
+    curCore.version !== nextCore.version ||
+    curCore.sha256 !== nextCore.sha256 ||
+    curDeps.version !== nextDeps.version ||
+    curDeps.sha256 !== nextDeps.sha256
+  );
+}
+
+export function resolveUpdatesNavAlert(
+  alert: StartupUpdateAlert
+): "danger" | "warn" | undefined {
+  if (alert.gameUpdate || alert.launcherUpdate) return "danger";
+  if (alert.runtimeUpdate) return "warn";
+  return undefined;
+}

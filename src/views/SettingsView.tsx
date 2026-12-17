@@ -62,6 +62,49 @@ function formatScoreDbSize(bytes: number): string {
   return `${bytes} B`;
 }
 
+function deriveLegacyLr2Mode(raw: Record<string, any>): boolean {
+  const primary = raw.primaryScoringRuleIds;
+  if (!primary || typeof primary !== "object" || Array.isArray(primary)) {
+    return false;
+  }
+  const beat7k = primary["BEAT_7K"];
+  if (beat7k === "beatoraja" || beat7k === "lr2") {
+    return beat7k === "lr2";
+  }
+  return Object.values(primary).some((v) => v === "lr2");
+}
+
+function deriveLegacySyncScoring(
+  raw: Record<string, any>,
+  explicitLr2: boolean | null
+): boolean {
+  if (explicitLr2 === null && deriveLegacyLr2Mode(raw)) {
+    return true;
+  }
+  return (
+    Array.isArray(raw.secondaryScoringRuleIds) &&
+    raw.secondaryScoringRuleIds.includes("lr2")
+  );
+}
+
+export function resolvePlayerScoringSwitches(raw: Record<string, any>): {
+  lr2Mode: boolean;
+  syncScoring: boolean;
+  hasExplicit: boolean;
+} {
+  const explicitLr2 = typeof raw.lr2Mode === "boolean" ? raw.lr2Mode : null;
+  const explicitSync =
+    typeof raw.syncScoring === "boolean" ? raw.syncScoring : null;
+  return {
+    lr2Mode: explicitLr2 !== null ? explicitLr2 : deriveLegacyLr2Mode(raw),
+    syncScoring:
+      explicitSync !== null
+        ? explicitSync
+        : deriveLegacySyncScoring(raw, explicitLr2),
+    hasExplicit: explicitLr2 !== null || explicitSync !== null,
+  };
+}
+
 export const SettingsView: React.FC<Props> = ({
   t,
   instance,
@@ -85,6 +128,7 @@ export const SettingsView: React.FC<Props> = ({
   const [sysRaw, setSysRaw] = useState<Record<string, any>>({});
   const [hasEd, setHasEd] = useState(false);
   const [playerRaw, setPlayerRaw] = useState<Record<string, any>>({});
+  const [scoringSwitchesDirty, setScoringSwitchesDirty] = useState(false);
   const [audioDevices, setAudioDevices] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
@@ -111,18 +155,26 @@ export const SettingsView: React.FC<Props> = ({
   }, [instance.gameDir, launchPlayerId, playerReloadKey]);
 
   useEffect(() => {
+    setScoringSwitchesDirty(false);
     if (!activePlayerId) {
       setPlayerRaw({});
       setDisplayNameDraft("");
       return;
     }
+    let cancelled = false;
     api
       .readPlayerConfig(instance.gameDir, activePlayerId)
       .then((res) => {
+        if (cancelled) return;
         setPlayerRaw(res.raw || {});
         setDisplayNameDraft(String(res.raw?.name ?? activePlayerId));
       })
-      .catch((e) => notify(String(e), true));
+      .catch((e) => {
+        if (!cancelled) notify(String(e), true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [instance.gameDir, activePlayerId, playerReloadKey]);
 
   const setSysField = (key: string, val: any) => {
@@ -138,6 +190,36 @@ export const SettingsView: React.FC<Props> = ({
 
   const setPlayerField = (key: string, val: any) => {
     setPlayerRaw((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const handleToggleLr2Mode = (v: boolean) => {
+    setPlayerRaw((prev) => {
+      const prevResolved = resolvePlayerScoringSwitches(prev);
+      return {
+        ...prev,
+        lr2Mode: v,
+        syncScoring:
+          typeof prev.syncScoring === "boolean"
+            ? prev.syncScoring
+            : prevResolved.syncScoring,
+      };
+    });
+    setScoringSwitchesDirty(true);
+  };
+
+  const handleToggleSyncScoring = (v: boolean) => {
+    setPlayerRaw((prev) => {
+      const prevResolved = resolvePlayerScoringSwitches(prev);
+      return {
+        ...prev,
+        lr2Mode:
+          typeof prev.lr2Mode === "boolean"
+            ? prev.lr2Mode
+            : prevResolved.lr2Mode,
+        syncScoring: v,
+      };
+    });
+    setScoringSwitchesDirty(true);
   };
 
   const refreshDevices = async () => {
@@ -197,6 +279,7 @@ export const SettingsView: React.FC<Props> = ({
       setHasEd(updatedSys.hasEndlessDreamFields);
 
       if (activePlayerId && Object.keys(playerRaw).length > 0) {
+        const resolvedScoring = resolvePlayerScoringSwitches(playerRaw);
         const playerPatch: Record<string, any> = {
           name: playerRaw.name ?? activePlayerId,
           judgetiming: Number(playerRaw.judgetiming ?? 0),
@@ -208,6 +291,14 @@ export const SettingsView: React.FC<Props> = ({
           gaugeAutoShift: Number(playerRaw.gaugeAutoShift ?? 0),
           misslayerDuration: Number(playerRaw.misslayerDuration ?? 500),
           exitPressDuration: Number(playerRaw.exitPressDuration ?? 1000),
+          ...(scoringSwitchesDirty ||
+          typeof playerRaw.lr2Mode === "boolean" ||
+          typeof playerRaw.syncScoring === "boolean"
+            ? {
+                lr2Mode: resolvedScoring.lr2Mode,
+                syncScoring: resolvedScoring.syncScoring,
+              }
+            : {}),
         };
         const updatedPlayer = await api.savePlayerConfig(
           instance.gameDir,
@@ -215,6 +306,7 @@ export const SettingsView: React.FC<Props> = ({
           playerPatch
         );
         setPlayerRaw(updatedPlayer.raw);
+        setScoringSwitchesDirty(false);
       }
 
       await onSysConfigUpdated();
@@ -267,6 +359,8 @@ export const SettingsView: React.FC<Props> = ({
   const trimmedDisplayName = displayNameDraft.trim();
   const displayNameTooLong = trimmedDisplayName.length > MAX_PLAYER_UTF16_LEN;
   const profileActionDisabled = Boolean(profileBusy || gameRunning);
+  const resolvedScoring = resolvePlayerScoringSwitches(playerRaw);
+  const scoringControlsDisabled = !activePlayerId || gameRunning;
 
   const handleSwitchLaunch = async (playerId: string) => {
     if (!playerId || playerId === launchPlayerId || gameRunning) return;
@@ -1117,6 +1211,44 @@ export const SettingsView: React.FC<Props> = ({
                       setPlayerField("exitPressDuration", Number(e.target.value))
                     }
                     className="fluent-input h-8 px-2.5 text-[12px] w-28 tabular-nums"
+                  />
+                }
+              />
+            </div>
+
+            {/* Scoring Mode Switches (config_player.json) */}
+            <div className="space-y-2">
+              <SectionTitle
+                right={
+                  !resolvedScoring.hasExplicit &&
+                  (resolvedScoring.lr2Mode || resolvedScoring.syncScoring) ? (
+                    <Badge tone="neutral">{t.settings.scoringModeLegacyHint}</Badge>
+                  ) : undefined
+                }
+              >
+                {t.settings.scoringModeSection}
+              </SectionTitle>
+              <SettingsRow
+                title={t.settings.lr2ModeTitle}
+                description={t.settings.lr2ModeDesc}
+                control={
+                  <ToggleSwitch
+                    checked={resolvedScoring.lr2Mode}
+                    disabled={scoringControlsDisabled}
+                    onChange={handleToggleLr2Mode}
+                    label={t.settings.lr2ModeTitle}
+                  />
+                }
+              />
+              <SettingsRow
+                title={t.settings.syncScoringTitle}
+                description={t.settings.syncScoringDesc}
+                control={
+                  <ToggleSwitch
+                    checked={resolvedScoring.syncScoring}
+                    disabled={scoringControlsDisabled}
+                    onChange={handleToggleSyncScoring}
+                    label={t.settings.syncScoringTitle}
                   />
                 }
               />
