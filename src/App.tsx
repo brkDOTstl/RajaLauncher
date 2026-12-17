@@ -177,10 +177,9 @@ export default function App() {
     new Map<string, { gameUpdate: boolean; runtimeUpdate: boolean }>()
   );
   const bgInstanceAttemptedRef = useRef(new Set<string>());
-  const bgCheckSeqRef = useRef(0);
   const bgKeyRef = useRef("");
   const launcherAlertEpochRef = useRef(0);
-  const bgKeyEpochRef = useRef<Map<string, number>>(new Map());
+  const bgCompEpochRef = useRef<Map<string, number>>(new Map());
 
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -303,33 +302,37 @@ export default function App() {
     []
   );
 
+  const bumpCompEpoch = useCallback((key: string, comp: "game" | "runtime") => {
+    if (!key) return;
+    const compKey = `${key}::${comp}`;
+    bgCompEpochRef.current.set(
+      compKey,
+      (bgCompEpochRef.current.get(compKey) ?? 0) + 1
+    );
+  }, []);
+
   const handleExternalUpdateAlertPatch = useCallback(
     (patch: Partial<StartupUpdateAlert>) => {
       if (patch.launcherUpdate !== undefined) {
         launcherAlertEpochRef.current += 1;
       }
-      if (patch.gameUpdate !== undefined || patch.runtimeUpdate !== undefined) {
-        bgCheckSeqRef.current += 1;
-        bgKeyEpochRef.current.set(
-          bgKeyRef.current,
-          (bgKeyEpochRef.current.get(bgKeyRef.current) ?? 0) + 1
-        );
+      if (patch.gameUpdate !== undefined) {
+        bumpCompEpoch(bgKeyRef.current, "game");
+      }
+      if (patch.runtimeUpdate !== undefined) {
+        bumpCompEpoch(bgKeyRef.current, "runtime");
       }
       patchUpdateAlert(patch, true);
     },
-    [patchUpdateAlert]
+    [bumpCompEpoch, patchUpdateAlert]
   );
 
   const handleRuntimeAlertChange = useCallback(
     (runtimeUpdate: boolean) => {
-      bgCheckSeqRef.current += 1;
-      bgKeyEpochRef.current.set(
-        bgKeyRef.current,
-        (bgKeyEpochRef.current.get(bgKeyRef.current) ?? 0) + 1
-      );
+      bumpCompEpoch(bgKeyRef.current, "runtime");
       patchUpdateAlert({ runtimeUpdate }, true);
     },
-    [patchUpdateAlert]
+    [bumpCompEpoch, patchUpdateAlert]
   );
 
   const dataLoaded = Boolean(data);
@@ -358,59 +361,66 @@ export default function App() {
     const bgKey = activeInstance
       ? `${activeInstance.gameDir.toLowerCase()}|${(activeInstance.selectedCoreJar ?? "").toLowerCase()}`
       : "__portable__";
-    const seq = ++bgCheckSeqRef.current;
     bgKeyRef.current = bgKey;
 
     const cached = bgInstanceStatusCacheRef.current.get(bgKey);
-    if (cached) {
-      patchUpdateAlert(cached);
-      return;
-    }
+    patchUpdateAlert(cached ?? { gameUpdate: false, runtimeUpdate: false });
 
     if (bgInstanceAttemptedRef.current.has(bgKey)) {
-      patchUpdateAlert({ gameUpdate: false, runtimeUpdate: false });
       return;
     }
 
     bgInstanceAttemptedRef.current.add(bgKey);
-    patchUpdateAlert({ gameUpdate: false, runtimeUpdate: false });
 
-    const keyEpoch = bgKeyEpochRef.current.get(bgKey) ?? 0;
-
-    const runtimePromise = api
+    const rtCompKey = `${bgKey}::runtime`;
+    const rtEpoch = bgCompEpochRef.current.get(rtCompKey) ?? 0;
+    api
       .checkBundledRuntimeStatus(gameDir, selectedCoreJar, false)
-      .then((res) => Boolean(res.bundledExists && res.updateAvailable))
-      .catch(() => null);
-
-    const gamePromise = gameDir
-      ? api
-          .checkEnhancedUpdate(gameDir, false)
-          .then((res) => hasEnhancedCoreOrDepsUpdate(res))
-          .catch(() => null)
-      : Promise.resolve(false);
-
-    Promise.all([runtimePromise, gamePromise]).then(([rtUpd, gameUpd]) => {
-      const currentKeyEpoch = bgKeyEpochRef.current.get(bgKey) ?? 0;
-      const resolvedEntry = {
-        gameUpdate: gameUpd ?? false,
-        runtimeUpdate: rtUpd ?? false,
-      };
-      if ((rtUpd !== null || gameUpd !== null) && currentKeyEpoch === keyEpoch) {
-        const prevEntry = bgInstanceStatusCacheRef.current.get(bgKey);
+      .then((res) => {
+        const rtUpd = Boolean(res.bundledExists && res.updateAvailable);
+        if ((bgCompEpochRef.current.get(rtCompKey) ?? 0) !== rtEpoch) return;
+        const prev = bgInstanceStatusCacheRef.current.get(bgKey) ?? {
+          gameUpdate: false,
+          runtimeUpdate: false,
+        };
         bgInstanceStatusCacheRef.current.set(bgKey, {
-          gameUpdate: gameUpd ?? prevEntry?.gameUpdate ?? false,
-          runtimeUpdate: rtUpd ?? prevEntry?.runtimeUpdate ?? false,
+          ...prev,
+          runtimeUpdate: rtUpd,
         });
-      }
-      if (
-        seq !== bgCheckSeqRef.current ||
-        bgKeyRef.current !== bgKey ||
-        currentKeyEpoch !== keyEpoch
-      ) {
-        return;
-      }
-      patchUpdateAlert(resolvedEntry);
-    });
+        if (bgKeyRef.current === bgKey) {
+          patchUpdateAlert({ runtimeUpdate: rtUpd });
+        }
+      })
+      .catch(() => {
+        // silent startup check
+      });
+
+    if (gameDir) {
+      const gameCompKey = `${bgKey}::game`;
+      const gameEpoch = bgCompEpochRef.current.get(gameCompKey) ?? 0;
+      api
+        .checkEnhancedUpdate(gameDir, false)
+        .then((res) => {
+          const gameUpd = hasEnhancedCoreOrDepsUpdate(res);
+          if ((bgCompEpochRef.current.get(gameCompKey) ?? 0) !== gameEpoch) {
+            return;
+          }
+          const prev = bgInstanceStatusCacheRef.current.get(bgKey) ?? {
+            gameUpdate: false,
+            runtimeUpdate: false,
+          };
+          bgInstanceStatusCacheRef.current.set(bgKey, {
+            ...prev,
+            gameUpdate: gameUpd,
+          });
+          if (bgKeyRef.current === bgKey) {
+            patchUpdateAlert({ gameUpdate: gameUpd });
+          }
+        })
+        .catch(() => {
+          // silent startup check
+        });
+    }
   }, [
     dataLoaded,
     activeInstance?.gameDir,
