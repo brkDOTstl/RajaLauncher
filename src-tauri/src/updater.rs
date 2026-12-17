@@ -55,7 +55,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// Hardcoded client-enforced protected paths that remote manifests or stale local state
 /// can never overwrite or delete via `managedFiles`.
@@ -4516,13 +4516,29 @@ fn ps_single_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+#[allow(dead_code)]
 pub fn build_windows_self_update_script(
     current_exe: &Path,
     staged_new: &Path,
     backup_old: &Path,
     pid: u32,
 ) -> String {
+    build_windows_self_update_script_with_ready(current_exe, staged_new, backup_old, pid, None)
+}
+
+pub fn build_windows_self_update_script_with_ready(
+    current_exe: &Path,
+    staged_new: &Path,
+    backup_old: &Path,
+    pid: u32,
+    ready_file: Option<&Path>,
+) -> String {
     let cur = ps_single_quote(&current_exe.to_string_lossy());
+    let work_dir = current_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| ps_single_quote(&p.to_string_lossy()))
+        .unwrap_or_else(|| ".".to_string());
     let new = ps_single_quote(&staged_new.to_string_lossy());
     let bak = ps_single_quote(&backup_old.to_string_lossy());
     let backup_name = backup_old
@@ -4530,21 +4546,33 @@ pub fn build_windows_self_update_script(
         .and_then(|n| n.to_str())
         .unwrap_or("");
     let cleanup_arg = ps_single_quote(&format!("{}{}", SELF_UPDATE_CLEANUP_ARG_PREFIX, backup_name));
+    let ready_stmt = match ready_file {
+        Some(rf) => {
+            let rf_q = ps_single_quote(&rf.to_string_lossy());
+            format!(
+                "         $readyFile = '{rf_q}'\n\
+                 \x20        Set-Content -LiteralPath '{rf_q}' -Value 'READY' -Encoding Ascii -NoNewline -ErrorAction Stop\n"
+            )
+        }
+        None => "         $readyFile = ''\n".to_string(),
+    };
 
     format!(
         "$ErrorActionPreference = 'Stop'\n\
          $pidToWait = {pid}\n\
          $cur = '{cur}'\n\
+         $workDir = '{work_dir}'\n\
          $new = '{new}'\n\
          $bak = '{bak}'\n\
          $cleanupArg = '{cleanup_arg}'\n\
+{ready_stmt}\
          for ($i = 0; $i -lt 300; $i++) {{\n\
            if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\n\
            Start-Sleep -Milliseconds 100\n\
          }}\n\
          Start-Sleep -Milliseconds 200\n\
          $launched = $false\n\
-         for ($attempt = 0; $attempt -lt 15; $attempt++) {{\n\
+         for ($attempt = 0; $attempt -lt 25; $attempt++) {{\n\
            $swapSucceeded = $false\n\
            try {{\n\
              if (Test-Path -LiteralPath $cur) {{\n\
@@ -4553,7 +4581,7 @@ pub fn build_windows_self_update_script(
              }}\n\
              Move-Item -LiteralPath $new -Destination $cur -Force -ErrorAction Stop\n\
              $swapSucceeded = $true\n\
-             $proc = Start-Process -FilePath $cur -ArgumentList $cleanupArg -PassThru -ErrorAction Stop\n\
+             $proc = Start-Process -FilePath $cur -WorkingDirectory $workDir -ArgumentList $cleanupArg -PassThru -ErrorAction Stop\n\
              if ($null -eq $proc) {{ throw 'Start-Process returned null' }}\n\
              for ($w = 0; $w -lt 10; $w++) {{\n\
                Start-Sleep -Milliseconds 150\n\
@@ -4583,8 +4611,55 @@ pub fn build_windows_self_update_script(
            if ((-not (Test-Path -LiteralPath $cur)) -and (Test-Path -LiteralPath $bak)) {{\n\
              Move-Item -LiteralPath $bak -Destination $cur -Force -ErrorAction SilentlyContinue\n\
            }}\n\
+         }}\n\
+         if ($readyFile) {{\n\
+           Remove-Item -LiteralPath $readyFile -Force -ErrorAction SilentlyContinue\n\
          }}\n"
     )
+}
+
+#[cfg(windows)]
+fn wait_for_helper_ready(
+    child: &mut std::process::Child,
+    ready_file: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(content) = fs::read_to_string(ready_file) {
+            if content.trim() == "READY" {
+                let _ = fs::remove_file(ready_file);
+                return Ok(());
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = fs::remove_file(ready_file);
+                return Err(format!(
+                    "Launcher self-update helper exited prematurely before ready (status: {})",
+                    status
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = fs::remove_file(ready_file);
+                return Err(format!(
+                    "Failed checking launcher self-update helper status: {}",
+                    e
+                ));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(ready_file);
+            return Err(format!(
+                "Timed out waiting for launcher self-update helper readiness after {}ms",
+                timeout.as_millis()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(windows)]
@@ -4594,7 +4669,15 @@ fn spawn_windows_self_update_helper(
     backup_old: &Path,
     pid: u32,
 ) -> Result<(), String> {
-    let script = build_windows_self_update_script(current_exe, staged_new, backup_old, pid);
+    let ready_file =
+        std::env::temp_dir().join(format!("raja-selfupdate-ready-{}.flag", Uuid::new_v4()));
+    let script = build_windows_self_update_script_with_ready(
+        current_exe,
+        staged_new,
+        backup_old,
+        pid,
+        Some(&ready_file),
+    );
 
     let utf16: Vec<u8> = script
         .encode_utf16()
@@ -4614,10 +4697,12 @@ fn spawn_windows_self_update_helper(
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
-    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed spawning launcher self-update helper: {}", e))?;
+    wait_for_helper_ready(&mut child, &ready_file, Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -4652,7 +4737,12 @@ pub async fn apply_launcher_self_update(
     )
     .await?;
 
-    spawn_windows_self_update_helper(&current_exe, &staged_new, &backup_old, std::process::id())?;
+    if let Err(err) =
+        spawn_windows_self_update_helper(&current_exe, &staged_new, &backup_old, std::process::id())
+    {
+        let _ = fs::remove_file(&staged_new);
+        return Err(err);
+    }
 
     emit_progress(
         &progress_cb,
@@ -7027,9 +7117,11 @@ mod tests {
         )));
         assert!(script.contains("try {"));
         assert!(script.contains("} catch {"));
+        assert!(script.contains("$workDir = 'C:\\Games\\Raja''Launcher'"));
         assert!(script.contains(
-            "Start-Process -FilePath $cur -ArgumentList $cleanupArg -PassThru -ErrorAction Stop"
+            "Start-Process -FilePath $cur -WorkingDirectory $workDir -ArgumentList $cleanupArg -PassThru -ErrorAction Stop"
         ));
+        assert!(script.contains("for ($attempt = 0; $attempt -lt 25; $attempt++)"));
         assert!(script.contains("if ($null -eq $proc)"));
         assert!(script.contains("for ($w = 0; $w -lt 10; $w++)"));
         assert!(script.contains("Start-Sleep -Milliseconds 150"));
@@ -7045,6 +7137,18 @@ mod tests {
             !after_start.contains("Remove-Item -LiteralPath $bak"),
             "Self-update helper must not delete $bak after Start-Process"
         );
+
+        let ready_path = Path::new("C:\\Temp\\raja'ready.flag");
+        let script_with_ready =
+            build_windows_self_update_script_with_ready(cur, new, bak, 4242, Some(ready_path));
+        let ready_pos = script_with_ready
+            .find("Set-Content -LiteralPath 'C:\\Temp\\raja''ready.flag' -Value 'READY' -Encoding Ascii -NoNewline -ErrorAction Stop")
+            .expect("ready handshake Set-Content missing");
+        let wait_pos = script_with_ready
+            .find("for ($i = 0; $i -lt 300; $i++)")
+            .unwrap();
+        assert!(ready_pos < wait_pos, "Set-Content must run before pid wait loop");
+        assert!(script_with_ready.contains("Remove-Item -LiteralPath $readyFile -Force -ErrorAction SilentlyContinue"));
     }
 
     #[test]
@@ -9183,5 +9287,200 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_self_update_helper_swaps_and_relaunches_after_parent_exit() {
+        let tmp = std::env::temp_dir().join(format!("raja-selfupd-e2e-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let tx_id = Uuid::new_v4().to_string();
+        let cur_exe = tmp.join("RajaLauncher.exe");
+        let staged_new = tmp.join(format!("RajaLauncher.exe.new.{}", tx_id));
+        let bak_name = format!("RajaLauncher.exe.selfupdate-{}.bak", tx_id);
+        let backup_old = tmp.join(&bak_name);
+
+        let old_src = tmp.join("old_v1.rs");
+        fs::write(
+            &old_src,
+            r#"
+use std::{env, fs, path::Path, thread, time::{Duration, Instant}};
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let started = Path::new(&args[1]);
+    let stop = Path::new(&args[2]);
+    fs::write(started, b"STARTED").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !stop.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let new_src = tmp.join("new_v2.rs");
+        fs::write(
+            &new_src,
+            r#"
+use std::{env, fs, path::Path, thread, time::Duration};
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut out = String::from("RELAUNCHED_V2\n");
+    out.push_str(&args.join("\n"));
+    fs::write(Path::new("relaunch_receipt.txt"), out.as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(400));
+}
+"#,
+        )
+        .unwrap();
+
+        let compile_old = Command::new(&rustc)
+            .arg(&old_src)
+            .arg("-o")
+            .arg(&cur_exe)
+            .output()
+            .expect("failed to run rustc for old_v1");
+        assert!(
+            compile_old.status.success(),
+            "rustc old_v1 failed: {}",
+            String::from_utf8_lossy(&compile_old.stderr)
+        );
+
+        let compile_new = Command::new(&rustc)
+            .arg(&new_src)
+            .arg("-o")
+            .arg(&staged_new)
+            .output()
+            .expect("failed to run rustc for new_v2");
+        assert!(
+            compile_new.status.success(),
+            "rustc new_v2 failed: {}",
+            String::from_utf8_lossy(&compile_new.stderr)
+        );
+
+        let old_bytes = fs::read(&cur_exe).unwrap();
+        let new_bytes = fs::read(&staged_new).unwrap();
+        assert_ne!(old_bytes, new_bytes);
+
+        let started_file = tmp.join("old_started.flag");
+        let stop_file = tmp.join("old_stop.flag");
+        let mut old_child = Command::new(&cur_exe)
+            .arg(&started_file)
+            .arg(&stop_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed spawning old_v1");
+
+        let start_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started_file.exists() {
+            assert!(
+                std::time::Instant::now() < start_deadline,
+                "Timed out waiting for old_v1 started_file"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        spawn_windows_self_update_helper(&cur_exe, &staged_new, &backup_old, old_child.id())
+            .expect("spawn_windows_self_update_helper should succeed");
+
+        fs::write(&stop_file, b"STOP").unwrap();
+        let old_status = old_child.wait().unwrap();
+        assert!(old_status.success(), "old_v1 exited with {}", old_status);
+
+        let receipt_path = tmp.join("relaunch_receipt.txt");
+        let relaunch_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let receipt = loop {
+            if let Ok(content) = fs::read_to_string(&receipt_path) {
+                if content.contains("RELAUNCHED_V2") {
+                    break content;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < relaunch_deadline,
+                "Timed out waiting for relaunch_receipt.txt containing RELAUNCHED_V2"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        let expected_cleanup_arg = format!("--self-update-cleanup={}", bak_name);
+        assert!(
+            receipt.contains(&expected_cleanup_arg),
+            "relaunch_receipt.txt missing {}: {}",
+            expected_cleanup_arg,
+            receipt
+        );
+        assert_eq!(fs::read(&cur_exe).unwrap(), new_bytes);
+        assert!(!staged_new.exists(), "staged_new should be moved away");
+        assert_eq!(fs::read(&backup_old).unwrap(), old_bytes);
+        assert_eq!(
+            cleanup_scoped_launcher_backup_in_dir(&tmp, "RajaLauncher.exe", &bak_name).unwrap(),
+            true
+        );
+        assert!(!backup_old.exists(), "backup_old should be deleted by cleanup");
+
+        // Wait briefly for relaunched v2 process to exit before removing temp dir
+        for _ in 0..20 {
+            if fs::remove_dir_all(&tmp).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_self_update_helper_ready_check_rejects_premature_exit_and_timeout() {
+        let tmp = std::env::temp_dir().join(format!("raja-selfupd-neg-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cur_exe = tmp.join("RajaLauncher.exe");
+        fs::write(&cur_exe, b"DUMMY_V1").unwrap();
+
+        let ready_premature = tmp.join("ready-premature.flag");
+        let mut premature_child = Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("failed spawning cmd.exe");
+        let err_premature =
+            wait_for_helper_ready(&mut premature_child, &ready_premature, Duration::from_secs(5))
+                .expect_err("premature exit must fail ready check");
+        assert!(
+            err_premature.contains("prematurely"),
+            "unexpected premature exit error: {}",
+            err_premature
+        );
+
+        let ready_timeout = tmp.join("ready-timeout.flag");
+        let mut slow_child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("failed spawning powershell.exe");
+        let err_timeout =
+            wait_for_helper_ready(&mut slow_child, &ready_timeout, Duration::from_millis(300))
+                .expect_err("slow child must time out");
+        assert!(
+            err_timeout.contains("Timed out"),
+            "unexpected timeout error: {}",
+            err_timeout
+        );
+        assert!(
+            matches!(slow_child.try_wait(), Ok(Some(_))),
+            "timed out child must be killed"
+        );
+
+        assert_eq!(fs::read(&cur_exe).unwrap(), b"DUMMY_V1");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
