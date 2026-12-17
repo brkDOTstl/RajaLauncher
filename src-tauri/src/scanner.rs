@@ -1,9 +1,10 @@
 use crate::classfile::{
-    class_major_to_java_version, class_references_any, parse_ir_class, read_class_header,
+    class_has_utf8_exact, class_major_to_java_version, class_references_any, parse_ir_class,
+    read_class_header,
 };
 use crate::models::{
-    BatImportSuggestion, BuiltinIrInfo, CoreJarInfo, GameScanResult, IrPluginInfo, ModAgentConfig,
-    PlayerProfileSummary,
+    BatImportSuggestion, BuiltinIrInfo, CoreJarCapabilities, CoreJarInfo, GameScanResult,
+    IrPluginInfo, ModAgentConfig, PlayerProfileSummary,
 };
 use crate::runtime::discover_runtimes;
 use chrono::{DateTime, Local};
@@ -182,6 +183,118 @@ pub fn jar_has_desktop_launcher(path: &Path) -> bool {
     present
 }
 
+fn read_zip_entry_bytes(archive: &mut ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
+    let mut entry = archive.by_name(name).ok()?;
+    let mut buf = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
+    entry.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn cached_zip_class_has_utf8(
+    archive: &mut ZipArchive<File>,
+    cache: &mut Option<Option<Vec<u8>>>,
+    entry_name: &str,
+    targets: &[&str],
+) -> bool {
+    cache
+        .get_or_insert_with(|| read_zip_entry_bytes(archive, entry_name))
+        .as_deref()
+        .map(|b| class_has_utf8_exact(b, targets))
+        .unwrap_or(false)
+}
+
+fn inspect_core_jar_capabilities_from_archive(archive: &mut ZipArchive<File>) -> CoreJarCapabilities {
+    let mut caps = CoreJarCapabilities::default();
+    let mut port_audio_bytes: Option<Option<Vec<u8>>> = None;
+    let mut main_controller_bytes: Option<Option<Vec<u8>>> = None;
+
+    caps.wasapi_mode = read_zip_entry_bytes(
+        archive,
+        "bms/player/beatoraja/audio/WasapiConfig.class",
+    )
+    .map(|b| class_has_utf8_exact(&b, &["beatoraja.wasapiMode"]))
+    .unwrap_or(false)
+        || cached_zip_class_has_utf8(
+            archive,
+            &mut port_audio_bytes,
+            "bms/player/beatoraja/audio/PortAudioDriver.class",
+            &["beatoraja.wasapiMode"],
+        );
+
+    caps.windows_raw_keyboard = read_zip_entry_bytes(
+        archive,
+        "bms/player/beatoraja/input/keyboard/WindowsRawKeyboard.class",
+    )
+    .map(|b| class_has_utf8_exact(&b, &["beatoraja.windowsRawKeyboard"]))
+    .unwrap_or(false)
+        || cached_zip_class_has_utf8(
+            archive,
+            &mut main_controller_bytes,
+            "bms/player/beatoraja/MainController.class",
+            &["beatoraja.windowsRawKeyboard"],
+        )
+        || read_zip_entry_bytes(archive, "bms/player/beatoraja/DesktopLauncher.class")
+            .map(|b| class_has_utf8_exact(&b, &["beatoraja.windowsRawKeyboard"]))
+            .unwrap_or(false);
+
+    caps.audio_diagnostics = read_zip_entry_bytes(
+        archive,
+        "bms/player/beatoraja/audio/AudioDiagnostics.class",
+    )
+    .map(|b| class_has_utf8_exact(&b, &["beatoraja.audioDiagnostics"]))
+    .unwrap_or(false)
+        || cached_zip_class_has_utf8(
+            archive,
+            &mut port_audio_bytes,
+            "bms/player/beatoraja/audio/PortAudioDriver.class",
+            &["beatoraja.audioDiagnostics"],
+        )
+        || cached_zip_class_has_utf8(
+            archive,
+            &mut main_controller_bytes,
+            "bms/player/beatoraja/MainController.class",
+            &["beatoraja.audioDiagnostics"],
+        );
+
+    if let Some(player_cfg) =
+        read_zip_entry_bytes(archive, "bms/player/beatoraja/PlayerConfig.class")
+    {
+        caps.lr2_mode = class_has_utf8_exact(&player_cfg, &["lr2Mode", "isLr2Mode"]);
+        caps.sync_scoring = class_has_utf8_exact(&player_cfg, &["syncScoring", "isSyncScoring"]);
+        caps.draw_long_note_end = class_has_utf8_exact(&player_cfg, &["drawLongNoteEnd"]);
+    }
+
+    if let Some(audio_cfg) =
+        read_zip_entry_bytes(archive, "bms/player/beatoraja/AudioConfig.class")
+    {
+        caps.normalize_volume = class_has_utf8_exact(&audio_cfg, &["normalizeVolume"]);
+    }
+
+    if let Some(cfg) = read_zip_entry_bytes(archive, "bms/player/beatoraja/Config.class") {
+        caps.skip_decide_screen = class_has_utf8_exact(&cfg, &["skipDecideScreen"]);
+        caps.enable_http = class_has_utf8_exact(&cfg, &["enableHttp"]);
+        caps.download_source = class_has_utf8_exact(&cfg, &["downloadSource"]);
+        caps.default_download_url = class_has_utf8_exact(&cfg, &["defaultDownloadURL"]);
+        caps.download_directory = class_has_utf8_exact(&cfg, &["downloadDirectory"]);
+        caps.obs_ws = class_has_utf8_exact(&cfg, &["useObsWs"]);
+        caps.discord_rpc = class_has_utf8_exact(&cfg, &["useDiscordRPC"]);
+        caps.clipboard_screenshot = class_has_utf8_exact(&cfg, &["setClipboardScreenshot"]);
+    }
+
+    caps
+}
+
+/// Inspects a core JAR using O(1) entry lookups to detect variant-specific capabilities.
+pub fn inspect_core_jar_capabilities(path: &Path) -> CoreJarCapabilities {
+    let Ok(file) = File::open(path) else {
+        return CoreJarCapabilities::default();
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return CoreJarCapabilities::default();
+    };
+    inspect_core_jar_capabilities_from_archive(&mut archive)
+}
+
 /// Checks if a JAR contains `bms/player/beatoraja/MainLoader.class` and extracts built-in IRs.
 fn inspect_core_jar(path: &Path, rel_path: &str) -> Option<CoreJarInfo> {
     let meta = fs::metadata(path).ok()?;
@@ -205,6 +318,7 @@ fn inspect_core_jar(path: &Path, rel_path: &str) -> Option<CoreJarInfo> {
 
     // Scan for built-in IRConnection classes inside the core jar
     let builtin_irs = collect_builtin_irs_from_archive(&mut archive);
+    let capabilities = inspect_core_jar_capabilities_from_archive(&mut archive);
 
     let file_name = path
         .file_name()
@@ -246,6 +360,7 @@ fn inspect_core_jar(path: &Path, rel_path: &str) -> Option<CoreJarInfo> {
         builtin_irs,
         has_desktop_launcher,
         uses_lib_dir,
+        capabilities,
     })
 }
 
@@ -892,6 +1007,344 @@ mod tests {
             .map(|ir| ir.name.as_str())
             .collect();
         assert_eq!(jar_ir_names, vec!["mocha"]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn build_synthetic_utf8_class(this_cls: &str, utf8_entries: &[&str]) -> Vec<u8> {
+        let mut cp_bytes = Vec::new();
+        let mut idx = 1u16;
+        let push_utf8 = |buf: &mut Vec<u8>, s: &str, i: &mut u16| -> u16 {
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+            let cur = *i;
+            *i += 1;
+            cur
+        };
+        let push_cls = |buf: &mut Vec<u8>, u: u16, i: &mut u16| -> u16 {
+            buf.push(7);
+            buf.extend_from_slice(&u.to_be_bytes());
+            let cur = *i;
+            *i += 1;
+            cur
+        };
+
+        let u_this = push_utf8(&mut cp_bytes, this_cls, &mut idx);
+        let c_this = push_cls(&mut cp_bytes, u_this, &mut idx);
+        let u_super = push_utf8(&mut cp_bytes, "java/lang/Object", &mut idx);
+        let c_super = push_cls(&mut cp_bytes, u_super, &mut idx);
+        for s in utf8_entries {
+            let _ = push_utf8(&mut cp_bytes, s, &mut idx);
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&61u16.to_be_bytes());
+        out.extend_from_slice(&idx.to_be_bytes());
+        out.extend_from_slice(&cp_bytes);
+        out.extend_from_slice(&0x0021u16.to_be_bytes());
+        out.extend_from_slice(&c_this.to_be_bytes());
+        out.extend_from_slice(&c_super.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+        out.extend_from_slice(&0u16.to_be_bytes()); // fields
+        out.extend_from_slice(&0u16.to_be_bytes()); // methods
+        out.extend_from_slice(&0u16.to_be_bytes()); // attributes
+        out
+    }
+
+    fn write_test_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (entry_name, bytes) in entries {
+            zip.start_file(*entry_name, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn inspect_capabilities_detects_enhanced_new_and_older_variants() {
+        let tmp = std::env::temp_dir().join(format!("raja-caps-enh-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let main_loader = build_synthetic_utf8_class("bms/player/beatoraja/MainLoader", &[]);
+
+        // New Enhanced build: dedicated config/driver classes + lr2Mode/syncScoring
+        let new_jar = tmp.join("beatoraja-enhanced-new.jar");
+        write_test_jar(
+            &new_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader.clone()),
+                (
+                    "bms/player/beatoraja/audio/WasapiConfig.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/audio/WasapiConfig",
+                        &["beatoraja.wasapiMode"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/input/keyboard/WindowsRawKeyboard.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/input/keyboard/WindowsRawKeyboard",
+                        &["beatoraja.windowsRawKeyboard"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/audio/AudioDiagnostics.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/audio/AudioDiagnostics",
+                        &["beatoraja.audioDiagnostics"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/PlayerConfig.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/PlayerConfig",
+                        &["lr2Mode", "syncScoring", "drawLongNoteEnd"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/AudioConfig.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/AudioConfig",
+                        &["normalizeVolume"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/Config.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/Config",
+                        &["skipDecideScreen"],
+                    ),
+                ),
+            ],
+        );
+
+        let new_caps = inspect_core_jar_capabilities(&new_jar);
+        assert_eq!(
+            new_caps,
+            CoreJarCapabilities {
+                wasapi_mode: true,
+                windows_raw_keyboard: true,
+                audio_diagnostics: true,
+                lr2_mode: true,
+                sync_scoring: true,
+                draw_long_note_end: true,
+                normalize_volume: true,
+                skip_decide_screen: true,
+                ..Default::default()
+            }
+        );
+        let new_info = inspect_core_jar(&new_jar, "beatoraja-enhanced-new.jar").unwrap();
+        assert_eq!(new_info.capabilities, new_caps);
+
+        // Older Enhanced build: PortAudioDriver + DesktopLauncher fallback, without lr2Mode/syncScoring
+        let older_jar = tmp.join("beatoraja-enhanced-old.jar");
+        write_test_jar(
+            &older_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader),
+                (
+                    "bms/player/beatoraja/audio/PortAudioDriver.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/audio/PortAudioDriver",
+                        &["beatoraja.wasapiMode", "beatoraja.audioDiagnostics"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/DesktopLauncher.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/DesktopLauncher",
+                        &["beatoraja.windowsRawKeyboard"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/PlayerConfig.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/PlayerConfig",
+                        &["drawLongNoteEnd"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/AudioConfig.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/AudioConfig",
+                        &["normalizeVolume"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/Config.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/Config",
+                        &["skipDecideScreen"],
+                    ),
+                ),
+            ],
+        );
+
+        let older_caps = inspect_core_jar_capabilities(&older_jar);
+        assert_eq!(
+            older_caps,
+            CoreJarCapabilities {
+                wasapi_mode: true,
+                windows_raw_keyboard: true,
+                audio_diagnostics: true,
+                lr2_mode: false,
+                sync_scoring: false,
+                draw_long_note_end: true,
+                normalize_volume: true,
+                skip_decide_screen: true,
+                ..Default::default()
+            }
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_capabilities_distinguishes_stock_lr2oraja_and_endlessdream() {
+        let tmp = std::env::temp_dir().join(format!("raja-caps-var-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let main_loader = build_synthetic_utf8_class("bms/player/beatoraja/MainLoader", &[]);
+
+        // Stock 0.8.8: none of the extended capabilities
+        let stock_jar = tmp.join("beatoraja.jar");
+        write_test_jar(
+            &stock_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader.clone()),
+                (
+                    "bms/player/beatoraja/PlayerConfig.class",
+                    build_synthetic_utf8_class("bms/player/beatoraja/PlayerConfig", &["judgealgorithm"]),
+                ),
+                (
+                    "bms/player/beatoraja/AudioConfig.class",
+                    build_synthetic_utf8_class("bms/player/beatoraja/AudioConfig", &["driver"]),
+                ),
+                (
+                    "bms/player/beatoraja/Config.class",
+                    build_synthetic_utf8_class("bms/player/beatoraja/Config", &["playername"]),
+                ),
+            ],
+        );
+        assert_eq!(
+            inspect_core_jar_capabilities(&stock_jar),
+            CoreJarCapabilities::default()
+        );
+        assert_eq!(
+            inspect_core_jar_capabilities(&tmp.join("missing.jar")),
+            CoreJarCapabilities::default()
+        );
+
+        // LR2oraja: isLr2Mode / isSyncScoring + drawLongNoteEnd + skipDecideScreen
+        let lr2_jar = tmp.join("lr2oraja.jar");
+        write_test_jar(
+            &lr2_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader.clone()),
+                (
+                    "bms/player/beatoraja/PlayerConfig.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/PlayerConfig",
+                        &["isLr2Mode", "isSyncScoring", "drawLongNoteEnd"],
+                    ),
+                ),
+                (
+                    "bms/player/beatoraja/Config.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/Config",
+                        &["skipDecideScreen"],
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(
+            inspect_core_jar_capabilities(&lr2_jar),
+            CoreJarCapabilities {
+                lr2_mode: true,
+                sync_scoring: true,
+                draw_long_note_end: true,
+                skip_decide_screen: true,
+                ..Default::default()
+            }
+        );
+
+        // EndlessDream 0.4.0 (without setClipboardScreenshot)
+        let ed_040_jar = tmp.join("endlessdream-0.4.0.jar");
+        write_test_jar(
+            &ed_040_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader.clone()),
+                (
+                    "bms/player/beatoraja/Config.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/Config",
+                        &[
+                            "enableHttp",
+                            "downloadSource",
+                            "defaultDownloadURL",
+                            "downloadDirectory",
+                            "useObsWs",
+                            "useDiscordRPC",
+                        ],
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(
+            inspect_core_jar_capabilities(&ed_040_jar),
+            CoreJarCapabilities {
+                enable_http: true,
+                download_source: true,
+                default_download_url: true,
+                download_directory: true,
+                obs_ws: true,
+                discord_rpc: true,
+                clipboard_screenshot: false,
+                ..Default::default()
+            }
+        );
+
+        // EndlessDream 0.4.1 (adds setClipboardScreenshot)
+        let ed_041_jar = tmp.join("endlessdream-0.4.1.jar");
+        write_test_jar(
+            &ed_041_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader),
+                (
+                    "bms/player/beatoraja/Config.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/Config",
+                        &[
+                            "enableHttp",
+                            "downloadSource",
+                            "defaultDownloadURL",
+                            "downloadDirectory",
+                            "useObsWs",
+                            "useDiscordRPC",
+                            "setClipboardScreenshot",
+                        ],
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(
+            inspect_core_jar_capabilities(&ed_041_jar),
+            CoreJarCapabilities {
+                enable_http: true,
+                download_source: true,
+                default_download_url: true,
+                download_directory: true,
+                obs_ws: true,
+                discord_rpc: true,
+                clipboard_screenshot: true,
+                ..Default::default()
+            }
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

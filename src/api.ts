@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
-import type {
-  BundledRuntimeStatusResult,
-  EnhancedApplyResult,
+import {
+  DEFAULT_FALLBACK_CORE_CAPABILITIES,
+  type BundledRuntimeStatusResult,
+  type CoreJarCapabilities,
+  type EnhancedApplyResult,
   EnhancedAssetUrls,
   EnhancedManifest,
   EnhancedUpdateCheckResult,
@@ -296,6 +298,16 @@ export const api = {
     isTauriEnv()
       ? invoke<GameScanResult>("scan_instance", { instanceId })
       : Promise.resolve(structuredClone(mockScan)),
+  inspectCoreCapabilities: (
+    gameDir: string,
+    selectedCoreJar: string
+  ): Promise<CoreJarCapabilities> =>
+    isTauriEnv()
+      ? invoke<CoreJarCapabilities>("inspect_core_capabilities_cmd", {
+          gameDir,
+          selectedCoreJar,
+        })
+      : Promise.resolve({ ...DEFAULT_FALLBACK_CORE_CAPABILITIES }),
   inspectModJar: (jarPath: string, gameDir: string) =>
     invoke<ModAgentConfig>("inspect_mod_jar", { jarPath, gameDir }),
   inspectJavaPath: (path: string) =>

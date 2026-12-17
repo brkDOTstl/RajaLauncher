@@ -88,6 +88,41 @@ pub struct LaunchPreset {
     pub process_priority: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreJarCapabilities {
+    #[serde(default)]
+    pub wasapi_mode: bool,
+    #[serde(default)]
+    pub windows_raw_keyboard: bool,
+    #[serde(default)]
+    pub audio_diagnostics: bool,
+    #[serde(default)]
+    pub lr2_mode: bool,
+    #[serde(default)]
+    pub sync_scoring: bool,
+    #[serde(default)]
+    pub draw_long_note_end: bool,
+    #[serde(default)]
+    pub normalize_volume: bool,
+    #[serde(default)]
+    pub skip_decide_screen: bool,
+    #[serde(default)]
+    pub enable_http: bool,
+    #[serde(default)]
+    pub download_source: bool,
+    #[serde(default)]
+    pub default_download_url: bool,
+    #[serde(default)]
+    pub download_directory: bool,
+    #[serde(default)]
+    pub obs_ws: bool,
+    #[serde(default)]
+    pub discord_rpc: bool,
+    #[serde(default)]
+    pub clipboard_screenshot: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreJarInfo {
@@ -103,6 +138,8 @@ pub struct CoreJarInfo {
     pub has_desktop_launcher: bool,
     #[serde(default)]
     pub uses_lib_dir: bool,
+    #[serde(default)]
+    pub capabilities: CoreJarCapabilities,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

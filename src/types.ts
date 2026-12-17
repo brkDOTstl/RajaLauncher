@@ -206,6 +206,48 @@ export interface BuiltinIrInfo {
   className: string;
 }
 
+export interface CoreJarCapabilities {
+  wasapiMode: boolean;
+  windowsRawKeyboard: boolean;
+  audioDiagnostics: boolean;
+  lr2Mode: boolean;
+  syncScoring: boolean;
+  drawLongNoteEnd: boolean;
+  normalizeVolume: boolean;
+  skipDecideScreen: boolean;
+  enableHttp: boolean;
+  downloadSource: boolean;
+  defaultDownloadUrl: boolean;
+  downloadDirectory: boolean;
+  obsWs: boolean;
+  discordRpc: boolean;
+  clipboardScreenshot: boolean;
+}
+
+export const EMPTY_CORE_CAPABILITIES: CoreJarCapabilities = {
+  wasapiMode: false,
+  windowsRawKeyboard: false,
+  audioDiagnostics: false,
+  lr2Mode: false,
+  syncScoring: false,
+  drawLongNoteEnd: false,
+  normalizeVolume: false,
+  skipDecideScreen: false,
+  enableHttp: false,
+  downloadSource: false,
+  defaultDownloadUrl: false,
+  downloadDirectory: false,
+  obsWs: false,
+  discordRpc: false,
+  clipboardScreenshot: false,
+};
+
+export const DEFAULT_FALLBACK_CORE_CAPABILITIES: CoreJarCapabilities = {
+  ...EMPTY_CORE_CAPABILITIES,
+  discordRpc: true,
+  clipboardScreenshot: true,
+};
+
 export interface CoreJarInfo {
   fileName: string;
   relPath: string;
@@ -217,6 +259,7 @@ export interface CoreJarInfo {
   builtinIrs: BuiltinIrInfo[];
   hasDesktopLauncher?: boolean;
   usesLibDir?: boolean;
+  capabilities?: CoreJarCapabilities;
 }
 
 export interface IrPluginInfo {
@@ -285,6 +328,34 @@ export interface GameScanResult {
   runtimes: JavaRuntimeInfo[];
   hasConfigSys: boolean;
   hasConfigBackup: boolean;
+}
+
+// BAT files and older presets may name the same JAR differently from the directory scan.
+// Keep the original path for the native launcher. Fold separators only for UI comparison.
+export function resolveCoreFile(directory: string, jar: string): string {
+  if (!jar) return "";
+  return /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(jar)
+    ? jar
+    : directory.replace(/[\\/]+$/, "") + "/" + jar;
+}
+
+export function coreKey(path: string): string {
+  return path.replaceAll("\\", "/").replace(/\/(?:\.\/|\/)*/g, "/").toLowerCase();
+}
+
+export function resolveCoreCapabilitiesFromScan(
+  gameDir: string,
+  selectedCoreJar: string | null | undefined,
+  scan: GameScanResult | null
+): CoreJarCapabilities | null {
+  if (!selectedCoreJar || !scan?.coreJars?.length) return null;
+  const targetFile = resolveCoreFile(gameDir, selectedCoreJar);
+  if (!targetFile) return null;
+  const targetKey = coreKey(targetFile);
+  const match = scan.coreJars.find(
+    (jar) => coreKey(resolveCoreFile(gameDir, jar.relPath)) === targetKey
+  );
+  return match?.capabilities ?? null;
 }
 
 export interface SysConfigPayload {

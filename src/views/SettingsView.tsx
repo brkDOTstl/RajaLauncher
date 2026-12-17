@@ -18,6 +18,7 @@ import {
   Folder,
 } from "lucide-react";
 import { api } from "../api";
+import { useCoreCapabilities } from "../hooks/useCoreCapabilities";
 import {
   Badge,
   PageHeader,
@@ -146,6 +147,24 @@ export const SettingsView: React.FC<Props> = ({
   const currentPlayerKey = activePlayerId
     ? `${instance.gameDir.toLowerCase()}|${activePlayerId.toLowerCase()}`
     : "";
+  const { capabilities: caps } = useCoreCapabilities(
+    instance.gameDir,
+    instance.selectedCoreJar,
+    scan
+  );
+  const hasEdCap =
+    caps.skipDecideScreen ||
+    caps.enableHttp ||
+    caps.downloadSource ||
+    caps.defaultDownloadUrl ||
+    caps.downloadDirectory;
+  const hasAnyExtraCap = hasEdCap || caps.obsWs;
+
+  useEffect(() => {
+    if (subTab === "extra" && !hasAnyExtraCap) {
+      setSubTab("display");
+    }
+  }, [subTab, hasAnyExtraCap, setSubTab]);
   const playerLoadSeqRef = useRef(0);
   const currentPlayerKeyRef = useRef(currentPlayerKey);
   currentPlayerKeyRef.current = currentPlayerKey;
@@ -236,31 +255,39 @@ export const SettingsView: React.FC<Props> = ({
   };
 
   const handleToggleLr2Mode = (v: boolean) => {
-    if (!playerReady) return;
+    if (!playerReady || !caps.lr2Mode) return;
     setPlayerRaw((prev) => {
       const prevResolved = resolvePlayerScoringSwitches(prev);
       return {
         ...prev,
         lr2Mode: v,
-        syncScoring:
-          typeof prev.syncScoring === "boolean"
-            ? prev.syncScoring
-            : prevResolved.syncScoring,
+        ...(caps.syncScoring
+          ? {
+              syncScoring:
+                typeof prev.syncScoring === "boolean"
+                  ? prev.syncScoring
+                  : prevResolved.syncScoring,
+            }
+          : {}),
       };
     });
     setScoringSwitchesDirty(true);
   };
 
   const handleToggleSyncScoring = (v: boolean) => {
-    if (!playerReady) return;
+    if (!playerReady || !caps.syncScoring) return;
     setPlayerRaw((prev) => {
       const prevResolved = resolvePlayerScoringSwitches(prev);
       return {
         ...prev,
-        lr2Mode:
-          typeof prev.lr2Mode === "boolean"
-            ? prev.lr2Mode
-            : prevResolved.lr2Mode,
+        ...(caps.lr2Mode
+          ? {
+              lr2Mode:
+                typeof prev.lr2Mode === "boolean"
+                  ? prev.lr2Mode
+                  : prevResolved.lr2Mode,
+            }
+          : {}),
         syncScoring: v,
       };
     });
@@ -296,8 +323,12 @@ export const SettingsView: React.FC<Props> = ({
         bga: Number(sysRaw.bga ?? 0),
         bgaExpand: Number(sysRaw.bgaExpand ?? 1),
         folderlamp: Boolean(sysRaw.folderlamp ?? true),
-        useDiscordRPC: Boolean(sysRaw.useDiscordRPC ?? false),
-        setClipboardScreenshot: Boolean(sysRaw.setClipboardScreenshot ?? false),
+        ...(caps.discordRpc
+          ? { useDiscordRPC: Boolean(sysRaw.useDiscordRPC ?? false) }
+          : {}),
+        ...(caps.clipboardScreenshot
+          ? { setClipboardScreenshot: Boolean(sysRaw.setClipboardScreenshot ?? false) }
+          : {}),
         audio: {
           driver: audio.driver ?? "PortAudio",
           driverName: audio.driverName ?? "",
@@ -307,23 +338,24 @@ export const SettingsView: React.FC<Props> = ({
           systemvolume: Number(audio.systemvolume ?? 0.5),
           keyvolume: Number(audio.keyvolume ?? 0.5),
           bgvolume: Number(audio.bgvolume ?? 0.5),
-          ...(audio.normalizeVolume !== undefined
+          ...(caps.normalizeVolume && audio.normalizeVolume !== undefined
             ? { normalizeVolume: Boolean(audio.normalizeVolume) }
             : {}),
         },
       };
 
-      for (const k of [
-        "skipDecideScreen",
-        "enableHttp",
-        "downloadSource",
-        "defaultDownloadURL",
-        "downloadDirectory",
-        "useObsWs",
-        "obsWsHost",
-        "obsWsPort",
-      ]) {
-        if (sysRaw[k] !== undefined) {
+      const extraFieldCaps: Array<[string, boolean]> = [
+        ["skipDecideScreen", caps.skipDecideScreen],
+        ["enableHttp", caps.enableHttp],
+        ["downloadSource", caps.downloadSource],
+        ["defaultDownloadURL", caps.defaultDownloadUrl],
+        ["downloadDirectory", caps.downloadDirectory],
+        ["useObsWs", caps.obsWs],
+        ["obsWsHost", caps.obsWs],
+        ["obsWsPort", caps.obsWs],
+      ];
+      for (const [k, supported] of extraFieldCaps) {
+        if (supported && sysRaw[k] !== undefined) {
           sysPatch[k] = sysRaw[k];
         }
       }
@@ -343,17 +375,25 @@ export const SettingsView: React.FC<Props> = ({
             savePlayerSnapshot.notesDisplayTimingAutoAdjust ?? false
           ),
           lnmode: Number(savePlayerSnapshot.lnmode ?? 0),
-          drawLongNoteEnd: Boolean(savePlayerSnapshot.drawLongNoteEnd ?? true),
+          ...(caps.drawLongNoteEnd
+            ? {
+                drawLongNoteEnd: Boolean(
+                  savePlayerSnapshot.drawLongNoteEnd ?? true
+                ),
+              }
+            : {}),
           gaugeAutoShift: Number(savePlayerSnapshot.gaugeAutoShift ?? 0),
           misslayerDuration: Number(savePlayerSnapshot.misslayerDuration ?? 500),
           exitPressDuration: Number(savePlayerSnapshot.exitPressDuration ?? 1000),
-          ...(saveScoringDirty ||
-          typeof savePlayerSnapshot.lr2Mode === "boolean" ||
-          typeof savePlayerSnapshot.syncScoring === "boolean"
-            ? {
-                lr2Mode: resolvedScoring.lr2Mode,
-                syncScoring: resolvedScoring.syncScoring,
-              }
+          ...(caps.lr2Mode &&
+          (saveScoringDirty ||
+            typeof savePlayerSnapshot.lr2Mode === "boolean")
+            ? { lr2Mode: resolvedScoring.lr2Mode }
+            : {}),
+          ...(caps.syncScoring &&
+          (saveScoringDirty ||
+            typeof savePlayerSnapshot.syncScoring === "boolean")
+            ? { syncScoring: resolvedScoring.syncScoring }
             : {}),
         };
         const updatedPlayer = await api.savePlayerConfig(
@@ -515,46 +555,59 @@ export const SettingsView: React.FC<Props> = ({
           title={t.settings.title}
           subtitle={t.settings.subtitle}
           actions={
-            <button
-              onClick={handleSave}
-              disabled={
-                saving ||
-                (subTab === "player" && Boolean(activePlayerId) && !playerReady)
-              }
-              className="fluent-btn-primary h-9 px-4 rounded-[7px] text-[13px] font-medium flex items-center gap-1.5 disabled:opacity-40"
-            >
-              <Save className="w-4 h-4" />
-              {t.settings.saveChanges}
-            </button>
+            <>
+              {!hasEdCap && scan?.hasConfigBackup && (
+                <button
+                  onClick={handleRestoreBak}
+                  className="fluent-btn-secondary h-9 px-3 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  {t.settings.restoreBak}
+                </button>
+              )}
+              <button
+                onClick={handleSave}
+                disabled={
+                  saving ||
+                  (subTab === "player" && Boolean(activePlayerId) && !playerReady)
+                }
+                className="fluent-btn-primary h-9 px-4 rounded-[7px] text-[13px] font-medium flex items-center gap-1.5 disabled:opacity-40"
+              >
+                <Save className="w-4 h-4" />
+                {t.settings.saveChanges}
+              </button>
+            </>
           }
         />
 
         {/* InfoBar: Endless Dream status */}
-        <div
-          className={`rounded-[8px] border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12px] ${
-            hasEd
-              ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
-              : "bg-[var(--warn-bg)] border-[var(--warn-border)] text-[var(--warn-text)]"
-          }`}
-        >
-          <div className="flex items-center gap-2 font-medium">
-            {hasEd ? (
-              <ShieldCheck className="w-4 h-4 shrink-0" />
-            ) : (
-              <AlertTriangle className="w-4 h-4 shrink-0" />
+        {hasEdCap && (
+          <div
+            className={`rounded-[8px] border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12px] ${
+              hasEd
+                ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-text)]"
+                : "bg-[var(--warn-bg)] border-[var(--warn-border)] text-[var(--warn-text)]"
+            }`}
+          >
+            <div className="flex items-center gap-2 font-medium">
+              {hasEd ? (
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{hasEd ? t.settings.edDetected : t.settings.edMissing}</span>
+            </div>
+            {scan?.hasConfigBackup && (
+              <button
+                onClick={handleRestoreBak}
+                className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {t.settings.restoreBak}
+              </button>
             )}
-            <span>{hasEd ? t.settings.edDetected : t.settings.edMissing}</span>
           </div>
-          {scan?.hasConfigBackup && (
-            <button
-              onClick={handleRestoreBak}
-              className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              {t.settings.restoreBak}
-            </button>
-          )}
-        </div>
+        )}
 
         {/* Segmented Control Tabs */}
         <div className="inline-flex p-1 rounded-[9px] bg-[var(--bg-sidebar)] border border-[var(--border-subtle)] gap-0.5">
@@ -563,7 +616,9 @@ export const SettingsView: React.FC<Props> = ({
               ["display", t.settings.tabDisplay, Monitor],
               ["audio", t.settings.tabAudio, Volume2],
               ["player", t.settings.tabPlayer, User],
-              ["extra", t.settings.tabExtra, Sparkles],
+              ...(hasAnyExtraCap
+                ? ([["extra", t.settings.tabExtra, Sparkles]] as const)
+                : []),
             ] as const
           ).map(([id, label, Icon]) => {
             const active = subTab === id;
@@ -712,24 +767,28 @@ export const SettingsView: React.FC<Props> = ({
                 />
               }
             />
-            <SettingsRow
-              title={t.settings.discordRpc}
-              control={
-                <ToggleSwitch
-                  checked={Boolean(sysRaw.useDiscordRPC)}
-                  onChange={(v) => setSysField("useDiscordRPC", v)}
-                />
-              }
-            />
-            <SettingsRow
-              title={t.settings.clipboardShot}
-              control={
-                <ToggleSwitch
-                  checked={Boolean(sysRaw.setClipboardScreenshot)}
-                  onChange={(v) => setSysField("setClipboardScreenshot", v)}
-                />
-              }
-            />
+            {caps.discordRpc && (
+              <SettingsRow
+                title={t.settings.discordRpc}
+                control={
+                  <ToggleSwitch
+                    checked={Boolean(sysRaw.useDiscordRPC)}
+                    onChange={(v) => setSysField("useDiscordRPC", v)}
+                  />
+                }
+              />
+            )}
+            {caps.clipboardScreenshot && (
+              <SettingsRow
+                title={t.settings.clipboardShot}
+                control={
+                  <ToggleSwitch
+                    checked={Boolean(sysRaw.setClipboardScreenshot)}
+                    onChange={(v) => setSysField("setClipboardScreenshot", v)}
+                  />
+                }
+              />
+            )}
           </div>
         )}
 
@@ -823,15 +882,17 @@ export const SettingsView: React.FC<Props> = ({
                 />
               }
             />
-            <SettingsRow
-              title={t.settings.normalizeVol}
-              control={
-                <ToggleSwitch
-                  checked={Boolean(audio.normalizeVolume ?? false)}
-                  onChange={(v) => setAudioField("normalizeVolume", v)}
-                />
-              }
-            />
+            {caps.normalizeVolume && (
+              <SettingsRow
+                title={t.settings.normalizeVol}
+                control={
+                  <ToggleSwitch
+                    checked={Boolean(audio.normalizeVolume ?? false)}
+                    onChange={(v) => setAudioField("normalizeVolume", v)}
+                  />
+                }
+              />
+            )}
 
             {/* Volume Mixer Card */}
             <div className="surface-card p-4 grid grid-cols-1 md:grid-cols-3 gap-5">
@@ -1261,16 +1322,18 @@ export const SettingsView: React.FC<Props> = ({
                   </select>
                 }
               />
-              <SettingsRow
-                title={t.settings.drawLongNoteEnd}
-                control={
-                  <ToggleSwitch
-                    checked={Boolean(playerRaw.drawLongNoteEnd ?? true)}
-                    disabled={playerControlsDisabled}
-                    onChange={(v) => setPlayerField("drawLongNoteEnd", v)}
-                  />
-                }
-              />
+              {caps.drawLongNoteEnd && (
+                <SettingsRow
+                  title={t.settings.drawLongNoteEnd}
+                  control={
+                    <ToggleSwitch
+                      checked={Boolean(playerRaw.drawLongNoteEnd ?? true)}
+                      disabled={playerControlsDisabled}
+                      onChange={(v) => setPlayerField("drawLongNoteEnd", v)}
+                    />
+                  }
+                />
+              )}
               <SettingsRow
                 title={t.settings.gaugeAutoShift}
                 control={
@@ -1321,131 +1384,152 @@ export const SettingsView: React.FC<Props> = ({
             </div>
 
             {/* Scoring Mode Switches (config_player.json) */}
-            <div className="space-y-2">
-              <SectionTitle
-                right={
-                  !resolvedScoring.hasExplicit &&
-                  (resolvedScoring.lr2Mode || resolvedScoring.syncScoring) ? (
-                    <Badge tone="neutral">{t.settings.scoringModeLegacyHint}</Badge>
-                  ) : undefined
-                }
-              >
-                {t.settings.scoringModeSection}
-              </SectionTitle>
-              <SettingsRow
-                title={t.settings.lr2ModeTitle}
-                description={t.settings.lr2ModeDesc}
-                control={
-                  <ToggleSwitch
-                    checked={resolvedScoring.lr2Mode}
-                    disabled={scoringControlsDisabled}
-                    onChange={handleToggleLr2Mode}
-                    label={t.settings.lr2ModeTitle}
+            {(caps.lr2Mode || caps.syncScoring) && (
+              <div className="space-y-2">
+                <SectionTitle
+                  right={
+                    !resolvedScoring.hasExplicit &&
+                    ((caps.lr2Mode && resolvedScoring.lr2Mode) ||
+                      (caps.syncScoring && resolvedScoring.syncScoring)) ? (
+                      <Badge tone="neutral">{t.settings.scoringModeLegacyHint}</Badge>
+                    ) : undefined
+                  }
+                >
+                  {t.settings.scoringModeSection}
+                </SectionTitle>
+                {caps.lr2Mode && (
+                  <SettingsRow
+                    title={t.settings.lr2ModeTitle}
+                    description={t.settings.lr2ModeDesc}
+                    control={
+                      <ToggleSwitch
+                        checked={resolvedScoring.lr2Mode}
+                        disabled={scoringControlsDisabled}
+                        onChange={handleToggleLr2Mode}
+                        label={t.settings.lr2ModeTitle}
+                      />
+                    }
                   />
-                }
-              />
-              <SettingsRow
-                title={t.settings.syncScoringTitle}
-                description={t.settings.syncScoringDesc}
-                control={
-                  <ToggleSwitch
-                    checked={resolvedScoring.syncScoring}
-                    disabled={scoringControlsDisabled}
-                    onChange={handleToggleSyncScoring}
-                    label={t.settings.syncScoringTitle}
+                )}
+                {caps.syncScoring && (
+                  <SettingsRow
+                    title={t.settings.syncScoringTitle}
+                    description={t.settings.syncScoringDesc}
+                    control={
+                      <ToggleSwitch
+                        checked={resolvedScoring.syncScoring}
+                        disabled={scoringControlsDisabled}
+                        onChange={handleToggleSyncScoring}
+                        label={t.settings.syncScoringTitle}
+                      />
+                    }
                   />
-                }
-              />
-            </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
         {/* Endless Dream / Extra Tab */}
-        {subTab === "extra" && (
+        {subTab === "extra" && hasAnyExtraCap && (
           <div className="space-y-2">
-            <SettingsRow
-              title={t.settings.skipDecide}
-              control={
-                <ToggleSwitch
-                  checked={Boolean(sysRaw.skipDecideScreen ?? false)}
-                  onChange={(v) => setSysField("skipDecideScreen", v)}
-                />
-              }
-            />
-            <SettingsRow
-              title={t.settings.enableHttp}
-              control={
-                <ToggleSwitch
-                  checked={Boolean(sysRaw.enableHttp ?? false)}
-                  onChange={(v) => setSysField("enableHttp", v)}
-                />
-              }
-            />
-            <SettingsRow
-              title={t.settings.downloadSource}
-              control={
-                <input
-                  value={sysRaw.downloadSource ?? ""}
-                  onChange={(e) => setSysField("downloadSource", e.target.value)}
-                  placeholder="ginger"
-                  className="fluent-input h-8 px-2.5 text-[12px] font-mono w-56"
-                />
-              }
-            />
-            <SettingsRow
-              title={t.settings.downloadUrl}
-              control={
-                <input
-                  value={sysRaw.defaultDownloadURL ?? ""}
-                  onChange={(e) =>
-                    setSysField("defaultDownloadURL", e.target.value)
-                  }
-                  placeholder="https://gingerrush.com/download/package/%s"
-                  className="fluent-input h-8 px-2.5 text-[12px] font-mono w-80"
-                />
-              }
-            />
-            <SettingsRow
-              title={t.settings.downloadDir}
-              control={
-                <input
-                  value={sysRaw.downloadDirectory ?? "http_download"}
-                  onChange={(e) =>
-                    setSysField("downloadDirectory", e.target.value)
-                  }
-                  className="fluent-input h-8 px-2.5 text-[12px] font-mono w-56"
-                />
-              }
-            />
-            <SettingsRow
-              title={t.settings.obsEnable}
-              control={
-                <ToggleSwitch
-                  checked={Boolean(sysRaw.useObsWs ?? false)}
-                  onChange={(v) => setSysField("useObsWs", v)}
-                />
-              }
-            />
-            <SettingsRow
-              title={`${t.settings.obsHost} : ${t.settings.obsPort}`}
-              control={
-                <div className="flex items-center gap-2">
-                  <input
-                    value={sysRaw.obsWsHost ?? "localhost"}
-                    onChange={(e) => setSysField("obsWsHost", e.target.value)}
-                    className="fluent-input h-8 px-2.5 text-[12px] font-mono w-40"
+            {caps.skipDecideScreen && (
+              <SettingsRow
+                title={t.settings.skipDecide}
+                control={
+                  <ToggleSwitch
+                    checked={Boolean(sysRaw.skipDecideScreen ?? false)}
+                    onChange={(v) => setSysField("skipDecideScreen", v)}
                   />
+                }
+              />
+            )}
+            {caps.enableHttp && (
+              <SettingsRow
+                title={t.settings.enableHttp}
+                control={
+                  <ToggleSwitch
+                    checked={Boolean(sysRaw.enableHttp ?? false)}
+                    onChange={(v) => setSysField("enableHttp", v)}
+                  />
+                }
+              />
+            )}
+            {caps.downloadSource && (
+              <SettingsRow
+                title={t.settings.downloadSource}
+                control={
                   <input
-                    type="number"
-                    value={sysRaw.obsWsPort ?? 4455}
+                    value={sysRaw.downloadSource ?? ""}
+                    onChange={(e) => setSysField("downloadSource", e.target.value)}
+                    placeholder="ginger"
+                    className="fluent-input h-8 px-2.5 text-[12px] font-mono w-56"
+                  />
+                }
+              />
+            )}
+            {caps.defaultDownloadUrl && (
+              <SettingsRow
+                title={t.settings.downloadUrl}
+                control={
+                  <input
+                    value={sysRaw.defaultDownloadURL ?? ""}
                     onChange={(e) =>
-                      setSysField("obsWsPort", Number(e.target.value))
+                      setSysField("defaultDownloadURL", e.target.value)
                     }
-                    className="fluent-input h-8 px-2.5 text-[12px] font-mono w-24 tabular-nums"
+                    placeholder="https://gingerrush.com/download/package/%s"
+                    className="fluent-input h-8 px-2.5 text-[12px] font-mono w-80"
                   />
-                </div>
-              }
-            />
+                }
+              />
+            )}
+            {caps.downloadDirectory && (
+              <SettingsRow
+                title={t.settings.downloadDir}
+                control={
+                  <input
+                    value={sysRaw.downloadDirectory ?? "http_download"}
+                    onChange={(e) =>
+                      setSysField("downloadDirectory", e.target.value)
+                    }
+                    className="fluent-input h-8 px-2.5 text-[12px] font-mono w-56"
+                  />
+                }
+              />
+            )}
+            {caps.obsWs && (
+              <>
+                <SettingsRow
+                  title={t.settings.obsEnable}
+                  control={
+                    <ToggleSwitch
+                      checked={Boolean(sysRaw.useObsWs ?? false)}
+                      onChange={(v) => setSysField("useObsWs", v)}
+                    />
+                  }
+                />
+                <SettingsRow
+                  title={`${t.settings.obsHost} : ${t.settings.obsPort}`}
+                  control={
+                    <div className="flex items-center gap-2">
+                      <input
+                        value={sysRaw.obsWsHost ?? "localhost"}
+                        onChange={(e) => setSysField("obsWsHost", e.target.value)}
+                        className="fluent-input h-8 px-2.5 text-[12px] font-mono w-40"
+                      />
+                      <input
+                        type="number"
+                        value={sysRaw.obsWsPort ?? 4455}
+                        onChange={(e) =>
+                          setSysField("obsWsPort", Number(e.target.value))
+                        }
+                        className="fluent-input h-8 px-2.5 text-[12px] font-mono w-24 tabular-nums"
+                      />
+                    </div>
+                  }
+                />
+              </>
+            )}
           </div>
         )}
       </div>

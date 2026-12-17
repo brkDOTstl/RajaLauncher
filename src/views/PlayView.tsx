@@ -10,6 +10,7 @@ import { LauncherDialog } from "../components/LauncherShell";
 import { TrackArtwork } from "../components/TrackArtwork";
 import { launcherCopy } from "../i18n/launcher";
 import { api } from "../api";
+import { useCoreCapabilities } from "../hooks/useCoreCapabilities";
 import {
   Badge,
   ToggleSwitch,
@@ -17,8 +18,10 @@ import {
 import type { BadgeTone } from "../components/ui";
 import type { Translations } from "../i18n";
 import {
+  coreKey,
   getPerfFlagOverrides,
   normalizeWasapiMode,
+  resolveCoreFile,
   type BatImportSuggestion,
   type GameInstance,
   type Language,
@@ -58,17 +61,6 @@ function formatScoreDbSize(bytes: number): string {
 }
 
 const MAX_PLAYER_UTF16_LEN = 64;
-
-// BAT files and older presets may name the same JAR differently from the directory scan.
-// Keep the original path for the native launcher. Fold separators only for UI comparison.
-function resolveCoreFile(directory: string, jar: string) {
-  if (!jar) return "";
-  return /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(jar) ? jar : directory.replace(/[\\/]+$/, "") + "/" + jar;
-}
-
-function coreKey(path: string) {
-  return path.replaceAll("\\", "/").replace(/\/(?:\.\/|\/)*/g, "/").toLowerCase();
-}
 
 const VARIANT_TONE: Record<string, BadgeTone> = {
   endlessdream: "accent",
@@ -409,6 +401,13 @@ export const PlayView: React.FC<Props> = ({
   const windowsRawKeyboard = Boolean(instance.windowsRawKeyboard);
   const audioDiagnostics = Boolean(instance.audioDiagnostics);
   const perfOverrides = getPerfFlagOverrides(instance);
+  const { capabilities: caps } = useCoreCapabilities(
+    instance.gameDir,
+    instance.selectedCoreJar,
+    scan
+  );
+  const showQuickPerf =
+    caps.wasapiMode || caps.windowsRawKeyboard || caps.audioDiagnostics;
 
   const currentPreset = instance.presets.find(p => p.id === instance.activePresetId);
   // Missing metadata alone must not disable a valid custom path outside scan coverage.
@@ -530,40 +529,48 @@ export const PlayView: React.FC<Props> = ({
           </button>
         ) : null}
 
-        <div className="launch-columns">
-          <section className="desk-panel">
-            <div className="panel-title"><h2>{c.quick}</h2>
-              <button type="button" onClick={() => onNavigate("runtime")}>{c.detailed}<ArrowUpRight/></button>
-            </div>
-            <div className="panel-rows">
-              <div className="panel-row">
-                <Volume2/>
-                <div className="panel-label"><span>{c.labelAudio}</span>{override(perfOverrides.wasapiMode)}
-                  {wasapiMode === "exclusive" && !perfOverrides.wasapiMode && <small className="row-note is-warning">{t.runtime.wasapiExclusiveNote}</small>}</div>
-                <label className="mode-select" title={wasapiMode === "exclusive" ? t.runtime.wasapiExclusiveNote : t.runtime.wasapiMode}>
-                  <select value={wasapiMode} aria-label={t.runtime.wasapiMode}
-                    onChange={e => onUpdateInstance({ ...instance, wasapiMode: e.target.value as WasapiMode })}>
-                    <option value="off">{t.runtime.wasapiOff}</option>
-                    <option value="shared-lowlatency">{t.runtime.wasapiShared}</option>
-                    <option value="exclusive">{t.runtime.wasapiExclusive}</option>
-                  </select>
-                  <span>{modes[wasapiMode]}</span><ChevronDown size={14}/>
-                </label>
+        <div className={`launch-columns${showQuickPerf ? "" : " is-single"}`}>
+          {showQuickPerf && (
+            <section className="desk-panel">
+              <div className="panel-title"><h2>{c.quick}</h2>
+                <button type="button" onClick={() => onNavigate("runtime")}>{c.detailed}<ArrowUpRight/></button>
               </div>
-              <div className="panel-row" title={t.play.rawKeyboardHint}>
-                <Keyboard/>
-                <div className="panel-label"><span>{c.raw}</span>{override(perfOverrides.windowsRawKeyboard)}</div>
-                <ToggleSwitch label={c.raw} checked={windowsRawKeyboard}
-                  onChange={value => onUpdateInstance({ ...instance, windowsRawKeyboard: value })}/>
+              <div className="panel-rows">
+                {caps.wasapiMode && (
+                  <div className="panel-row">
+                    <Volume2/>
+                    <div className="panel-label"><span>{c.labelAudio}</span>{override(perfOverrides.wasapiMode)}
+                      {wasapiMode === "exclusive" && !perfOverrides.wasapiMode && <small className="row-note is-warning">{t.runtime.wasapiExclusiveNote}</small>}</div>
+                    <label className="mode-select" title={wasapiMode === "exclusive" ? t.runtime.wasapiExclusiveNote : t.runtime.wasapiMode}>
+                      <select value={wasapiMode} aria-label={t.runtime.wasapiMode}
+                        onChange={e => onUpdateInstance({ ...instance, wasapiMode: e.target.value as WasapiMode })}>
+                        <option value="off">{t.runtime.wasapiOff}</option>
+                        <option value="shared-lowlatency">{t.runtime.wasapiShared}</option>
+                        <option value="exclusive">{t.runtime.wasapiExclusive}</option>
+                      </select>
+                      <span>{modes[wasapiMode]}</span><ChevronDown size={14}/>
+                    </label>
+                  </div>
+                )}
+                {caps.windowsRawKeyboard && (
+                  <div className="panel-row" title={t.play.rawKeyboardHint}>
+                    <Keyboard/>
+                    <div className="panel-label"><span>{c.raw}</span>{override(perfOverrides.windowsRawKeyboard)}</div>
+                    <ToggleSwitch label={c.raw} checked={windowsRawKeyboard}
+                      onChange={value => onUpdateInstance({ ...instance, windowsRawKeyboard: value })}/>
+                  </div>
+                )}
+                {caps.audioDiagnostics && (
+                  <div className="panel-row" title={t.play.audioDiagHint}>
+                    <Activity/>
+                    <div className="panel-label"><span>{c.diagnostics}</span>{override(perfOverrides.audioDiagnostics)}</div>
+                    <ToggleSwitch label={c.diagnostics} checked={audioDiagnostics}
+                      onChange={value => onUpdateInstance({ ...instance, audioDiagnostics: value })}/>
+                  </div>
+                )}
               </div>
-              <div className="panel-row" title={t.play.audioDiagHint}>
-                <Activity/>
-                <div className="panel-label"><span>{c.diagnostics}</span>{override(perfOverrides.audioDiagnostics)}</div>
-                <ToggleSwitch label={c.diagnostics} checked={audioDiagnostics}
-                  onChange={value => onUpdateInstance({ ...instance, audioDiagnostics: value })}/>
-              </div>
-            </div>
-          </section>
+            </section>
+          )}
           <section className="desk-panel">
             <div className="panel-title"><h2>{c.tools}</h2></div>
             <div className="panel-rows">

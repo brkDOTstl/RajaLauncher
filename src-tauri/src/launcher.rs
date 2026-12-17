@@ -3,7 +3,9 @@ use crate::config::{
     capture_disabled_ir_snapshot, parse_tolerant_json, restore_disabled_ir_accounts,
     restore_extended_keys, write_json_atomic, DisabledIrGuardSnapshot,
 };
-use crate::models::{GameInstance, GameStateEvent, LaunchRequest, LogLineEvent};
+use crate::models::{
+    CoreJarCapabilities, GameInstance, GameStateEvent, LaunchRequest, LogLineEvent,
+};
 use crate::runtime::resolve_compatible_java_exe;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -614,23 +616,30 @@ where
     }
 }
 
-fn append_perf_jvm_flags(args: &mut Vec<String>, instance: &GameInstance, mode: &str) {
+fn append_perf_jvm_flags(
+    args: &mut Vec<String>,
+    instance: &GameInstance,
+    mode: &str,
+    caps: &CoreJarCapabilities,
+) {
     if mode == "config" {
         return;
     }
-    match instance.wasapi_mode.trim() {
-        "shared-lowlatency" => {
-            push_default_prop_if_absent(args, "-Dbeatoraja.wasapiMode=shared-lowlatency");
+    if caps.wasapi_mode {
+        match instance.wasapi_mode.trim() {
+            "shared-lowlatency" => {
+                push_default_prop_if_absent(args, "-Dbeatoraja.wasapiMode=shared-lowlatency");
+            }
+            "exclusive" => {
+                push_default_prop_if_absent(args, "-Dbeatoraja.wasapiMode=exclusive");
+            }
+            _ => {}
         }
-        "exclusive" => {
-            push_default_prop_if_absent(args, "-Dbeatoraja.wasapiMode=exclusive");
-        }
-        _ => {}
     }
-    if instance.windows_raw_keyboard {
+    if caps.windows_raw_keyboard && instance.windows_raw_keyboard {
         push_default_prop_if_absent(args, "-Dbeatoraja.windowsRawKeyboard=true");
     }
-    if instance.audio_diagnostics {
+    if caps.audio_diagnostics && instance.audio_diagnostics {
         push_default_prop_if_absent(args, "-Dbeatoraja.audioDiagnostics=true");
     }
 }
@@ -845,6 +854,7 @@ where
     let mut args: Vec<String> = Vec::new();
     let core_jar_full = resolve_path(game_dir, core_jar);
     let has_desktop_launcher = crate::scanner::jar_has_desktop_launcher(&core_jar_full);
+    let core_caps = crate::scanner::inspect_core_jar_capabilities(&core_jar_full);
 
     // 1. Enabled Mods / JavaAgents (decoupled from core JAR!)
     let mut extra_cp: Vec<String> = Vec::new();
@@ -922,7 +932,7 @@ where
     }
     let gc_notice =
         apply_gc_preset_flags(&mut args, instance, mode, java_exe, runtime_version, zgc_probe)?;
-    append_perf_jvm_flags(&mut args, instance, mode);
+    append_perf_jvm_flags(&mut args, instance, mode, &core_caps);
 
     // 3. Classpath: Core JAR (+ Gradle lib/*.jar siblings) + [IR JARs only for MainLoader] + Mod extra classpath
     let mut cp_entries = collect_core_jar_entries(game_dir, &core_jar_full);
@@ -2500,10 +2510,69 @@ public class DesktopLauncher {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn build_minimal_utf8_class(this_cls: &str, extra_utf8s: &[&str]) -> Vec<u8> {
+        let mut cp_bytes = Vec::new();
+        push_cp_utf8(&mut cp_bytes, this_cls);
+        push_cp_class(&mut cp_bytes, 1);
+        push_cp_utf8(&mut cp_bytes, "java/lang/Object");
+        push_cp_class(&mut cp_bytes, 3);
+        let mut cp_count = 5u16;
+        for s in extra_utf8s {
+            push_cp_utf8(&mut cp_bytes, s);
+            cp_count += 1;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xCAFEBABEu32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&61u16.to_be_bytes());
+        out.extend_from_slice(&cp_count.to_be_bytes());
+        out.extend_from_slice(&cp_bytes);
+        out.extend_from_slice(&0x0021u16.to_be_bytes());
+        out.extend_from_slice(&2u16.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out
+    }
+
+    fn write_perf_capable_core_jar(path: &Path) {
+        let main_loader = build_minimal_utf8_class("bms/player/beatoraja/MainLoader", &[]);
+        let wasapi_cfg = build_minimal_utf8_class(
+            "bms/player/beatoraja/audio/WasapiConfig",
+            &["beatoraja.wasapiMode"],
+        );
+        let raw_kb = build_minimal_utf8_class(
+            "bms/player/beatoraja/input/keyboard/WindowsRawKeyboard",
+            &["beatoraja.windowsRawKeyboard"],
+        );
+        let audio_diag = build_minimal_utf8_class(
+            "bms/player/beatoraja/audio/AudioDiagnostics",
+            &["beatoraja.audioDiagnostics"],
+        );
+        write_synthetic_jar(
+            path,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", &main_loader),
+                ("bms/player/beatoraja/audio/WasapiConfig.class", &wasapi_cfg),
+                (
+                    "bms/player/beatoraja/input/keyboard/WindowsRawKeyboard.class",
+                    &raw_kb,
+                ),
+                (
+                    "bms/player/beatoraja/audio/AudioDiagnostics.class",
+                    &audio_diag,
+                ),
+            ],
+        );
+    }
+
     #[test]
     fn perf_jvm_flags_inject_for_enabled_modes_and_toggles() {
         let tmp = std::env::temp_dir().join(format!("raja-perf-flags-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
+        write_perf_capable_core_jar(&tmp.join("beatoraja.jar"));
 
         let mut inst = sample_instance(&tmp, "-XX:+UseG1GC", vec![]);
         inst.wasapi_mode = "shared-lowlatency".to_string();
@@ -2531,6 +2600,7 @@ public class DesktopLauncher {
     fn perf_jvm_flags_omit_when_off_unknown_or_config_mode() {
         let tmp = std::env::temp_dir().join(format!("raja-perf-omit-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
+        write_perf_capable_core_jar(&tmp.join("beatoraja.jar"));
 
         // Off / false omits all three flags
         let mut inst = sample_instance(&tmp, "", vec![]);
@@ -2561,6 +2631,7 @@ public class DesktopLauncher {
         let tmp = std::env::temp_dir().join(format!("raja-perf-ovr-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(tmp.join("mod")).unwrap();
         fs::write(tmp.join("mod").join("agent.jar"), b"dummy").unwrap();
+        write_perf_capable_core_jar(&tmp.join("beatoraja.jar"));
 
         let mod_cfg = ModAgentConfig {
             id: "auto:mod/agent.jar".to_string(),
@@ -2636,6 +2707,7 @@ public class DesktopLauncher {
     fn perf_jvm_flags_shared_across_gui_preview_and_cli_modes() {
         let tmp = std::env::temp_dir().join(format!("raja-perf-cli-gui-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&tmp).unwrap();
+        write_perf_capable_core_jar(&tmp.join("beatoraja.jar"));
 
         let mut inst = sample_instance(&tmp, "-XX:+UseG1GC", vec![]);
         inst.wasapi_mode = "shared-lowlatency".to_string();
@@ -2666,6 +2738,31 @@ public class DesktopLauncher {
         assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.wasapiMode")));
         assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.windowsRawKeyboard")));
         assert!(!cfg_args.iter().any(|a| a.starts_with("-Dbeatoraja.audioDiagnostics")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn perf_jvm_flags_omit_when_core_jar_lacks_capabilities() {
+        let tmp = std::env::temp_dir().join(format!("raja-perf-nocap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let main_loader = build_minimal_utf8_class("bms/player/beatoraja/MainLoader", &[]);
+        write_synthetic_jar(
+            &tmp.join("beatoraja.jar"),
+            &[("bms/player/beatoraja/MainLoader.class", &main_loader)],
+        );
+
+        let mut inst = sample_instance(&tmp, "-Duser.custom=1", vec![]);
+        inst.wasapi_mode = "exclusive".to_string();
+        inst.windows_raw_keyboard = true;
+        inst.audio_diagnostics = true;
+
+        let args = build_java_args(&inst, &tmp, "beatoraja.jar", "play", None);
+        assert!(!args.iter().any(|a| a.starts_with("-Dbeatoraja.wasapiMode")));
+        assert!(!args.iter().any(|a| a.starts_with("-Dbeatoraja.windowsRawKeyboard")));
+        assert!(!args.iter().any(|a| a.starts_with("-Dbeatoraja.audioDiagnostics")));
+        assert!(args.contains(&"-Duser.custom=1".to_string()));
 
         let _ = fs::remove_dir_all(&tmp);
     }

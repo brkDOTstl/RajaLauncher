@@ -441,6 +441,9 @@ html.dark .fluent-btn-primary { color: var(--brand-ink); box-shadow: none; }
   gap: var(--desk-gap);
   margin-top: var(--desk-gap);
 }
+.launch-columns.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
 .desk-panel {
   min-width: 0;
   border-radius: var(--desk-radius);

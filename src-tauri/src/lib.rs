@@ -20,11 +20,11 @@ mod updater;
 
 use launcher::{RunningProcessState, SharedProcessState};
 use models::{
-    EverythingStatus, GameInstance, GameScanResult, GameStateEvent, IrAccountEntry,
-    IrLoginTestResult, JavaRuntimeInfo, LaunchRequest, LauncherData, ModAgentConfig,
-    PlayerConfigPayload, SkinDetailPayload, SkinListItem, SkinPropertyValues, SkinSlotConfig,
-    SongDbStats, SongScanSummary, SysConfigPayload, TableEntryInfo, TableUpdateBatchResult,
-    TableUpdateCheckResult, ToolboxActionResult, ZgcProbeResult,
+    CoreJarCapabilities, EverythingStatus, GameInstance, GameScanResult, GameStateEvent,
+    IrAccountEntry, IrLoginTestResult, JavaRuntimeInfo, LaunchRequest, LauncherData,
+    ModAgentConfig, PlayerConfigPayload, SkinDetailPayload, SkinListItem, SkinPropertyValues,
+    SkinSlotConfig, SongDbStats, SongScanSummary, SysConfigPayload, TableEntryInfo,
+    TableUpdateBatchResult, TableUpdateCheckResult, ToolboxActionResult, ZgcProbeResult,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -232,6 +232,31 @@ fn inspect_mod_jar(jar_path: String, game_dir: String) -> Result<ModAgentConfig,
 #[tauri::command]
 fn inspect_java_path(path: String) -> JavaRuntimeInfo {
     runtime::inspect_custom_java(&path)
+}
+
+#[tauri::command]
+fn inspect_core_capabilities_cmd(
+    game_dir: String,
+    selected_core_jar: String,
+) -> CoreJarCapabilities {
+    let trimmed = selected_core_jar.trim();
+    if trimmed.is_empty() {
+        return CoreJarCapabilities::default();
+    }
+    let core_path = Path::new(trimmed);
+    let full = if core_path.is_absolute() {
+        core_path.to_path_buf()
+    } else {
+        let gd = game_dir.trim();
+        if gd.is_empty() {
+            return CoreJarCapabilities::default();
+        }
+        Path::new(gd).join(core_path)
+    };
+    if !full.is_file() {
+        return CoreJarCapabilities::default();
+    }
+    scanner::inspect_core_jar_capabilities(&full)
 }
 
 #[tauri::command]
@@ -1165,6 +1190,7 @@ pub fn run() {
             update_game_instance,
             scan_instance,
             inspect_mod_jar,
+            inspect_core_capabilities_cmd,
             inspect_java_path,
             probe_instance_zgc_support,
             read_sys_config_cmd,

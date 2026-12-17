@@ -158,6 +158,19 @@ pub fn read_class_header(bytes: &[u8]) -> Option<ClassFileHeader> {
     Some(ClassFileHeader { major, super_class })
 }
 
+/// Returns true if the `.class` constant pool contains an exact `CONSTANT_Utf8` entry
+/// matching any string in `targets`.
+pub fn class_has_utf8_exact(bytes: &[u8], targets: &[&str]) -> bool {
+    let mut c = Cursor::new(bytes);
+    let Some((_major, cp)) = parse_constant_pool(&mut c) else {
+        return false;
+    };
+    cp.iter().any(|entry| match entry {
+        CpEntry::Utf8(s) => targets.contains(&s.as_str()),
+        _ => false,
+    })
+}
+
 /// Returns true if the `.class` constant pool references any of `targets`
 /// (either via a `Class` entry or inside a `Utf8` entry such as a field/method descriptor).
 pub fn class_references_any(bytes: &[u8], targets: &[&str]) -> bool {
@@ -490,5 +503,26 @@ mod tests {
             &fx_cls,
             &["javafx/scene/web/WebView", "javafx/scene/web/WebEngine"]
         ));
+    }
+
+    #[test]
+    fn class_has_utf8_exact_matches_only_whole_entries() {
+        assert!(!class_has_utf8_exact(b"not-a-class", &["anything"]));
+
+        let cls = build_header_class(
+            61,
+            "bms/player/beatoraja/PlayerConfig",
+            Some("java/lang/Object"),
+            Some("beatoraja.wasapiMode"),
+        );
+
+        assert!(class_has_utf8_exact(&cls, &["beatoraja.wasapiMode"]));
+        assert!(class_has_utf8_exact(
+            &cls,
+            &["other", "bms/player/beatoraja/PlayerConfig"]
+        ));
+        assert!(!class_has_utf8_exact(&cls, &["wasapiMode"]));
+        assert!(!class_has_utf8_exact(&cls, &["beatoraja.wasapi"]));
+        assert!(!class_has_utf8_exact(&cls, &["PlayerConfig"]));
     }
 }

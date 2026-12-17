@@ -21,6 +21,7 @@ import {
   ChevronUp,
 } from "lucide-react";
 import { api } from "../api";
+import { useCoreCapabilities } from "../hooks/useCoreCapabilities";
 import {
   Badge,
   PageHeader,
@@ -138,6 +139,13 @@ export const RuntimeView: React.FC<Props> = ({
   const windowsRawKeyboard = Boolean(instance.windowsRawKeyboard);
   const audioDiagnostics = Boolean(instance.audioDiagnostics);
   const perfOverrides = getPerfFlagOverrides(instance);
+  const { capabilities: caps } = useCoreCapabilities(
+    instance.gameDir,
+    instance.selectedCoreJar,
+    scan
+  );
+  const showPerfSection =
+    caps.wasapiMode || caps.windowsRawKeyboard || caps.audioDiagnostics;
 
   const bundledRuntime = React.useMemo(
     () => scan?.runtimes.find((rt) => rt.source === "bundled") ?? null,
@@ -769,6 +777,7 @@ export const RuntimeView: React.FC<Props> = ({
         </section>
 
         {/* beatoraja-perf Performance & Low-Latency Overrides */}
+        {showPerfSection && (
         <section className="space-y-2">
           <div>
             <SectionTitle>{t.runtime.perfSection}</SectionTitle>
@@ -777,6 +786,7 @@ export const RuntimeView: React.FC<Props> = ({
             </p>
           </div>
 
+          {caps.wasapiMode && (
           <SettingsRow
             icon={<Volume2 className="w-4 h-4 text-[var(--accent)]" />}
             title={
@@ -823,7 +833,9 @@ export const RuntimeView: React.FC<Props> = ({
               </select>
             }
           />
+          )}
 
+          {caps.windowsRawKeyboard && (
           <SettingsRow
             icon={<Keyboard className="w-4 h-4 text-[var(--accent)]" />}
             title={
@@ -853,7 +865,9 @@ export const RuntimeView: React.FC<Props> = ({
               />
             }
           />
+          )}
 
+          {caps.audioDiagnostics && (
           <SettingsRow
             icon={<Activity className="w-4 h-4 text-[var(--accent)]" />}
             title={
@@ -883,7 +897,9 @@ export const RuntimeView: React.FC<Props> = ({
               />
             }
           />
+          )}
         </section>
+        )}
 
         {/* Maintenance Toolbox */}
         <section className="space-y-3">
