@@ -244,8 +244,6 @@ export const EMPTY_CORE_CAPABILITIES: CoreJarCapabilities = {
 
 export const DEFAULT_FALLBACK_CORE_CAPABILITIES: CoreJarCapabilities = {
   ...EMPTY_CORE_CAPABILITIES,
-  discordRpc: true,
-  clipboardScreenshot: true,
 };
 
 export interface CoreJarInfo {
