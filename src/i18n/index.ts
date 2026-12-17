@@ -420,7 +420,7 @@ const zh = {
   },
   updates: {
     title: "安装与更新",
-    subtitle: "游戏和启动器可以分别更新。检查版本不会改动本地文件。",
+    subtitle: "游戏、启动器和运行环境库可以分别更新。检查版本不会改动本地文件。",
     enhancedSection: "beatoraja Enhanced",
     enhancedRepoHint: "brkDOTstl/beatoraja · enhanced",
     targetDirLabel: "目标安装 / 更新目录",
@@ -524,6 +524,8 @@ const zh = {
     runtimeUpdateAvailable: "发现运行环境新版本",
     runtimePortableHint: "未选择游戏目录，将安装到启动器同级 runtime/ 目录（便携模式）。",
     runtimeInstallDoneToast: "运行环境安装 / 更新完成",
+    runtimeCheckFailed: "检查运行环境版本失败",
+    runtimeComponentId: "组件 ID",
   },
 };
 
@@ -934,7 +936,7 @@ const ja: typeof zh = {
   },
   updates: {
     title: "インストールと更新",
-    subtitle: "ゲームとランチャーを個別に更新できます。確認だけではファイルを変更しません。",
+    subtitle: "ゲーム、ランチャー、実行環境を個別に更新できます。確認だけではファイルを変更しません。",
     enhancedSection: "beatoraja Enhanced",
     enhancedRepoHint: "brkDOTstl/beatoraja · enhanced",
     targetDirLabel: "インストール／更新先フォルダ",
@@ -1038,6 +1040,8 @@ const ja: typeof zh = {
     runtimeUpdateAvailable: "新しいランタイムバージョンが利用可能",
     runtimePortableHint: "ゲームフォルダ未選択のため、ランチャー直下の runtime/ に導入されます。",
     runtimeInstallDoneToast: "ランタイムの導入・更新が完了しました",
+    runtimeCheckFailed: "ランタイムバージョンの確認に失敗しました",
+    runtimeComponentId: "コンポーネント ID",
   },
 };
 
@@ -1448,7 +1452,7 @@ const en: typeof zh = {
   },
   updates: {
     title: "Install & update",
-    subtitle: "Update the game and launcher independently. Checking leaves local files unchanged.",
+    subtitle: "Update the game, launcher, and runtime independently. Checking leaves local files unchanged.",
     enhancedSection: "beatoraja Enhanced",
     enhancedRepoHint: "brkDOTstl/beatoraja · enhanced",
     targetDirLabel: "Target Install / Update Folder",
@@ -1552,6 +1556,8 @@ const en: typeof zh = {
     runtimeUpdateAvailable: "Runtime update available",
     runtimePortableHint: "No active game folder; installing to the launcher's runtime/ directory (portable mode).",
     runtimeInstallDoneToast: "Java runtime installed / updated successfully",
+    runtimeCheckFailed: "Failed to check runtime updates",
+    runtimeComponentId: "Component ID",
   },
 };
 

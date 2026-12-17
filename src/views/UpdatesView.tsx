@@ -241,9 +241,30 @@ export const UpdatesView: React.FC<Props> = ({
   const [installingRuntime, setInstallingRuntime] = useState(false);
   const [runtimeStatus, setRuntimeStatus] =
     useState<BundledRuntimeStatusResult | null>(null);
+  const [runtimeCheckError, setRuntimeCheckError] = useState<string | null>(
+    null
+  );
   const [runtimeResultWarning, setRuntimeResultWarning] = useState<
     string | null
   >(null);
+
+  const runtimeCheckKey = `${activeInstance?.gameDir ?? ""}|${
+    activeInstance?.selectedCoreJar ?? ""
+  }|${includePrerelease ? "1" : "0"}`;
+  const runtimeCheckAttemptedKeyRef = useRef<string | null>(null);
+  const runtimeCheckSeqRef = useRef(0);
+  const runtimeCheckKeyRef = useRef(runtimeCheckKey);
+  runtimeCheckKeyRef.current = runtimeCheckKey;
+  const checkingRuntimeRef = useRef(false);
+  const installingRuntimeRef = useRef(false);
+  installingRuntimeRef.current = installingRuntime;
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const enhancedBusy =
     choosingFolder ||
@@ -656,8 +677,12 @@ export const UpdatesView: React.FC<Props> = ({
   };
 
   const handleCheckRuntimeUpdate = useCallback(async () => {
-    if (checkingRuntime || installingRuntime) return;
+    if (checkingRuntimeRef.current || installingRuntimeRef.current) return;
+    const keyAtStart = runtimeCheckKeyRef.current;
+    const seq = ++runtimeCheckSeqRef.current;
+    checkingRuntimeRef.current = true;
     setCheckingRuntime(true);
+    setRuntimeCheckError(null);
     setRuntimeResultWarning(null);
     try {
       const res = await api.checkBundledRuntimeStatus(
@@ -665,15 +690,37 @@ export const UpdatesView: React.FC<Props> = ({
         activeInstance?.selectedCoreJar ?? null,
         includePrerelease
       );
+      if (
+        !isMountedRef.current ||
+        seq !== runtimeCheckSeqRef.current ||
+        keyAtStart !== runtimeCheckKeyRef.current
+      ) {
+        return;
+      }
       setRuntimeStatus(res);
     } catch (e) {
-      notify(String(e), true);
+      if (
+        !isMountedRef.current ||
+        seq !== runtimeCheckSeqRef.current ||
+        keyAtStart !== runtimeCheckKeyRef.current
+      ) {
+        return;
+      }
+      const msg = String(e);
+      setRuntimeStatus(null);
+      setRuntimeCheckError(msg);
+      notify(msg, true);
     } finally {
-      setCheckingRuntime(false);
+      if (
+        isMountedRef.current &&
+        seq === runtimeCheckSeqRef.current &&
+        keyAtStart === runtimeCheckKeyRef.current
+      ) {
+        checkingRuntimeRef.current = false;
+        setCheckingRuntime(false);
+      }
     }
   }, [
-    checkingRuntime,
-    installingRuntime,
     activeInstance?.gameDir,
     activeInstance?.selectedCoreJar,
     includePrerelease,
@@ -681,19 +728,25 @@ export const UpdatesView: React.FC<Props> = ({
   ]);
 
   useEffect(() => {
+    runtimeCheckSeqRef.current += 1;
+    runtimeCheckAttemptedKeyRef.current = null;
+    checkingRuntimeRef.current = false;
+    setCheckingRuntime(false);
     setRuntimeStatus(null);
+    setRuntimeCheckError(null);
     setRuntimeResultWarning(null);
-  }, [
-    activeInstance?.gameDir,
-    activeInstance?.selectedCoreJar,
-    includePrerelease,
-  ]);
+  }, [runtimeCheckKey]);
 
   useEffect(() => {
-    if (section === "runtime" && runtimeStatus === null && !checkingRuntime) {
+    if (
+      section === "runtime" &&
+      runtimeCheckAttemptedKeyRef.current !== runtimeCheckKey
+    ) {
+      runtimeCheckAttemptedKeyRef.current = runtimeCheckKey;
       void handleCheckRuntimeUpdate();
     }
-  }, [section, runtimeStatus, checkingRuntime, handleCheckRuntimeUpdate]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [section, runtimeCheckKey]);
 
   const handleInstallOrUpdateRuntime = async () => {
     if (
@@ -726,6 +779,13 @@ export const UpdatesView: React.FC<Props> = ({
         includePrerelease
       );
       setRuntimeStatus(fresh);
+      setRuntimeCheckError(null);
+
+      const rawInstalledVer = res.installedRuntime?.version?.trim();
+      const installedJavaVer =
+        rawInstalledVer && rawInstalledVer.toLowerCase() !== "unknown"
+          ? rawInstalledVer
+          : String(fresh.expectedJavaMajor ?? runtimeStatus.expectedJavaMajor);
 
       if (!res.compatibleWithPlay) {
         const reason =
@@ -738,11 +798,11 @@ export const UpdatesView: React.FC<Props> = ({
       ) {
         setRuntimeResultWarning(res.configIncompatibilityReason);
         notify(
-          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${res.runtimeVersion})`
+          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${installedJavaVer})`
         );
       } else {
         notify(
-          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${res.runtimeVersion})`
+          `${t.updates.runtimeInstallDoneToast} (${res.tag} · Java ${installedJavaVer})`
         );
       }
     } catch (e) {
@@ -1566,6 +1626,10 @@ export const UpdatesView: React.FC<Props> = ({
 
                   <Badge tone="neutral" className="font-mono">
                     {runtimeStatus.latestTag} · Java{" "}
+                    {runtimeStatus.expectedJavaMajor}
+                  </Badge>
+                  <Badge tone="neutral" className="font-mono">
+                    {t.updates.runtimeComponentId}:{" "}
                     {runtimeStatus.latestRuntimeVersion}
                   </Badge>
                   <span className="text-[11px] font-mono text-[var(--text-tertiary)]">
@@ -1575,6 +1639,18 @@ export const UpdatesView: React.FC<Props> = ({
                 </div>
               )}
             </div>
+
+            {runtimeCheckError && (
+              <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-2 text-[12px] flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="font-medium">{t.updates.runtimeCheckFailed}</div>
+                  <div className="text-[11px] font-mono break-all opacity-90">
+                    {runtimeCheckError}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {runtimeStatus?.targetCoreCompatibilityWarning && (
               <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-3 py-2 text-[12px] flex items-start gap-2">
@@ -1617,6 +1693,8 @@ export const UpdatesView: React.FC<Props> = ({
                 />
                 {checkingRuntime
                   ? t.updates.checking
+                  : runtimeCheckError
+                  ? t.runtime.bundledRetryCheck
                   : t.updates.runtimeCheckBtn}
               </button>
 

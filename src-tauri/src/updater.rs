@@ -3668,12 +3668,28 @@ pub fn upsert_enhanced_instance(
 
 // === Standalone Bundled Runtime Status & Installer ===
 
-struct RuntimeStagingDirGuard(PathBuf);
+struct RuntimeStagingDirGuard {
+    path: PathBuf,
+    retain_on_drop: bool,
+}
+
+impl RuntimeStagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            retain_on_drop: false,
+        }
+    }
+
+    fn preserve(&mut self) {
+        self.retain_on_drop = true;
+    }
+}
 
 impl Drop for RuntimeStagingDirGuard {
     fn drop(&mut self) {
-        if self.0.exists() {
-            let _ = fs::remove_dir_all(&self.0);
+        if !self.retain_on_drop && self.path.exists() {
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
@@ -3834,13 +3850,10 @@ pub async fn check_bundled_runtime_status_with_endpoints_and_exe_dir(
         if let Some(st) = read_installed_enhanced_state(&target_root)? {
             let upd = st.components.runtime.version != runtime_comp.version
                 || st.components.runtime.sha256 != runtime_comp.sha256;
-            (
-                upd,
-                bundled_version.or_else(|| Some(st.components.runtime.version.clone())),
-            )
+            (upd, bundled_version)
         } else if let Some(st) = read_standalone_runtime_state(&target_root)? {
             let upd = st.version != runtime_comp.version || st.sha256 != runtime_comp.sha256;
-            (upd, bundled_version.or_else(|| Some(st.version.clone())))
+            (upd, bundled_version)
         } else {
             let bundled_home = Path::new(&bundled.home_dir);
             let mut checked_any = false;
@@ -3909,14 +3922,20 @@ pub async fn check_bundled_runtime_status(
     .await
 }
 
-fn commit_staged_runtime(
+fn commit_staged_runtime_with_states<W>(
     target_root: &Path,
     extract_dir: &Path,
     backup_dir: &Path,
     managed_files: &[ManifestFileEntry],
     prune_targets: &[String],
+    has_previous_enhanced_state: bool,
     cancel_flag: &AtomicBool,
-) -> Result<usize, String> {
+    staging_guard: &mut RuntimeStagingDirGuard,
+    write_states: W,
+) -> Result<(usize, crate::models::JavaRuntimeInfo), String>
+where
+    W: FnOnce(&crate::models::JavaRuntimeInfo) -> Result<(), String>,
+{
     let mut backed_up: Vec<(String, PathBuf)> = Vec::new();
     let mut backed_up_seen: HashSet<String> = HashSet::new();
     let mut created_files: Vec<String> = Vec::new();
@@ -3968,7 +3987,47 @@ fn commit_staged_runtime(
         }
     }
 
-    let apply_result: Result<usize, String> = (|| {
+    ensure_no_symlink_or_reparse(target_root, RUNTIME_STATE_FILE)?;
+    let runtime_state_dest = target_root.join(RUNTIME_STATE_FILE);
+    probe_file_writable_unlocked(&runtime_state_dest)?;
+    let runtime_state_backup = if runtime_state_dest.is_file() {
+        let backup_dest = backup_dir.join(RUNTIME_STATE_FILE);
+        if let Some(parent) = backup_dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating runtime state backup dir: {}", e))?;
+        }
+        fs::copy(&runtime_state_dest, &backup_dest).map_err(|e| {
+            format!("Failed backing up {}: {}", RUNTIME_STATE_FILE, e)
+        })?;
+        Some(backup_dest)
+    } else {
+        None
+    };
+
+    let enhanced_state_dest = target_root.join(STATE_FILE);
+    let enhanced_state_backup = if has_previous_enhanced_state {
+        ensure_no_symlink_or_reparse(target_root, STATE_FILE)?;
+        probe_file_writable_unlocked(&enhanced_state_dest)?;
+        if !enhanced_state_dest.is_file() {
+            return Err(format!(
+                "Expected existing {} before runtime commit",
+                enhanced_state_dest.display()
+            ));
+        }
+        let backup_dest = backup_dir.join(STATE_FILE);
+        if let Some(parent) = backup_dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating enhanced state backup dir: {}", e))?;
+        }
+        fs::copy(&enhanced_state_dest, &backup_dest).map_err(|e| {
+            format!("Failed backing up {}: {}", STATE_FILE, e)
+        })?;
+        Some(backup_dest)
+    } else {
+        None
+    };
+
+    let apply_result: Result<(usize, crate::models::JavaRuntimeInfo), String> = (|| {
         for prune_rel in prune_targets {
             if cancel_flag.load(AtomicOrdering::SeqCst) {
                 return Err("Update cancelled by user".to_string());
@@ -3999,22 +4058,113 @@ fn commit_staged_runtime(
             })?;
             files_written += 1;
         }
-        Ok(files_written)
+
+        let runtime_dir = target_root.join("runtime");
+        let installed_runtime = crate::runtime::inspect_java_home("bundled", &runtime_dir);
+        if !installed_runtime.exists {
+            return Err(format!(
+                "Runtime installation completed, but {} was not found",
+                runtime_dir.join("bin").join("java.exe").display()
+            ));
+        }
+
+        if cancel_flag.load(AtomicOrdering::SeqCst) {
+            return Err("Update cancelled by user".to_string());
+        }
+        write_states(&installed_runtime)?;
+        Ok((files_written, installed_runtime))
     })();
 
     match apply_result {
-        Ok(files_written) => Ok(files_written),
+        Ok(res) => Ok(res),
         Err(apply_err) => {
+            let mut rollback_errors: Vec<String> = Vec::new();
+
             for created in &created_files {
-                let _ = safe_remove_managed_file(target_root, created);
+                if let Err(e) = safe_remove_managed_file(target_root, created) {
+                    rollback_errors.push(format!("remove created '{}': {}", created, e));
+                }
             }
             for (rel_path, backup_src) in &backed_up {
                 let dst = target_root.join(rel_path.replace('/', "\\"));
-                let _ = restore_file_from_backup(backup_src, &dst);
+                if let Err(e) = restore_file_from_backup(backup_src, &dst) {
+                    rollback_errors.push(e);
+                }
             }
+
+            if let Some(backup_src) = &runtime_state_backup {
+                if let Err(e) = restore_file_from_backup(backup_src, &runtime_state_dest) {
+                    rollback_errors.push(e);
+                }
+            } else {
+                match fs::symlink_metadata(&runtime_state_dest) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => rollback_errors.push(format!(
+                        "Failed inspecting {} during rollback: {}",
+                        runtime_state_dest.display(),
+                        e
+                    )),
+                    Ok(meta) => {
+                        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                            rollback_errors.push(format!(
+                                "Refusing to delete non-file {} during rollback",
+                                runtime_state_dest.display()
+                            ));
+                        } else if let Err(e) = fs::remove_file(&runtime_state_dest) {
+                            rollback_errors.push(format!(
+                                "Failed removing {} during rollback: {}",
+                                runtime_state_dest.display(),
+                                e
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some(backup_src) = &enhanced_state_backup {
+                if let Err(e) = restore_file_from_backup(backup_src, &enhanced_state_dest) {
+                    rollback_errors.push(e);
+                }
+            }
+
+            if !rollback_errors.is_empty() {
+                staging_guard.preserve();
+                return Err(format!(
+                    "{} (rollback also encountered errors: {}; recovery backup preserved at {})",
+                    apply_err,
+                    rollback_errors.join("; "),
+                    backup_dir.display()
+                ));
+            }
+
             Err(apply_err)
         }
     }
+}
+
+#[cfg(test)]
+fn commit_staged_runtime(
+    target_root: &Path,
+    extract_dir: &Path,
+    backup_dir: &Path,
+    managed_files: &[ManifestFileEntry],
+    prune_targets: &[String],
+    cancel_flag: &AtomicBool,
+) -> Result<usize, String> {
+    let mut guard = RuntimeStagingDirGuard::new(backup_dir.to_path_buf());
+    guard.preserve();
+    commit_staged_runtime_with_states(
+        target_root,
+        extract_dir,
+        backup_dir,
+        managed_files,
+        prune_targets,
+        false,
+        cancel_flag,
+        &mut guard,
+        |_| Ok(()),
+    )
+    .map(|(written, _)| written)
 }
 
 pub async fn install_bundled_runtime_with_endpoints_and_exe_dir<F, G>(
@@ -4091,7 +4241,7 @@ where
     let staging_dir = target_root.join(format!(".raja-runtime-staging-{}", Uuid::new_v4()));
     fs::create_dir_all(&staging_dir)
         .map_err(|e| format!("Failed creating runtime staging dir: {}", e))?;
-    let _staging_guard = RuntimeStagingDirGuard(staging_dir.clone());
+    let mut staging_guard = RuntimeStagingDirGuard::new(staging_dir.clone());
     let download_dir = staging_dir.join("downloads");
     let extract_dir = staging_dir.join("extracted");
     let backup_dir = staging_dir.join("backup");
@@ -4160,10 +4310,10 @@ where
 
     let mut prune_targets = Vec::new();
     if allow_update_existing {
-        let old_entries: &[ManifestFileEntry] = if let Some(st) = &previous_standalone_state {
-            &st.managed_files
-        } else if let Some(st) = &previous_enhanced_state {
+        let old_entries: &[ManifestFileEntry] = if let Some(st) = &previous_enhanced_state {
             &st.components.runtime.managed_files
+        } else if let Some(st) = &previous_standalone_state {
+            &st.managed_files
         } else {
             &[]
         };
@@ -4206,43 +4356,40 @@ where
         runtime_comp.size,
         runtime_comp.size,
     );
-    let files_written = commit_staged_runtime(
+    let runtime_dir = target_root.join("runtime");
+    let has_previous_enhanced_state = previous_enhanced_state.is_some();
+    let (files_written, installed_runtime) = commit_staged_runtime_with_states(
         &target_root,
         &extract_dir,
         &backup_dir,
         &runtime_comp.managed_files,
         &prune_targets,
+        has_previous_enhanced_state,
         cancel_flag,
+        &mut staging_guard,
+        |_| {
+            let standalone_state = InstalledStandaloneRuntimeState {
+                schema_version: 1,
+                tag: manifest.tag.clone(),
+                build_id: manifest.build_id,
+                version: runtime_comp.version.clone(),
+                sha256: runtime_comp.sha256.clone(),
+                installed_at: Utc::now().to_rfc3339(),
+                managed_files: runtime_comp.managed_files.clone(),
+            };
+            write_json_atomic(&target_root.join(RUNTIME_STATE_FILE), &standalone_state)?;
+
+            if let Some(mut enh_state) = previous_enhanced_state {
+                enh_state.components.runtime = InstalledComponentState {
+                    version: runtime_comp.version.clone(),
+                    sha256: runtime_comp.sha256.clone(),
+                    managed_files: runtime_comp.managed_files.clone(),
+                };
+                write_json_atomic(&target_root.join(STATE_FILE), &enh_state)?;
+            }
+            Ok(())
+        },
     )?;
-
-    let runtime_dir = target_root.join("runtime");
-    let installed_runtime = crate::runtime::inspect_java_home("bundled", &runtime_dir);
-    if !installed_runtime.exists {
-        return Err(format!(
-            "Runtime installation completed, but {} was not found",
-            runtime_dir.join("bin").join("java.exe").display()
-        ));
-    }
-
-    let standalone_state = InstalledStandaloneRuntimeState {
-        schema_version: 1,
-        tag: manifest.tag.clone(),
-        build_id: manifest.build_id,
-        version: runtime_comp.version.clone(),
-        sha256: runtime_comp.sha256.clone(),
-        installed_at: Utc::now().to_rfc3339(),
-        managed_files: runtime_comp.managed_files.clone(),
-    };
-    write_json_atomic(&target_root.join(RUNTIME_STATE_FILE), &standalone_state)?;
-
-    if let Some(mut enh_state) = previous_enhanced_state {
-        enh_state.components.runtime = InstalledComponentState {
-            version: runtime_comp.version.clone(),
-            sha256: runtime_comp.sha256.clone(),
-            managed_files: runtime_comp.managed_files.clone(),
-        };
-        write_json_atomic(&target_root.join(STATE_FILE), &enh_state)?;
-    }
 
     let (
         compatible_with_play,
@@ -8500,6 +8647,539 @@ mod tests {
             b"PORTABLE_JAVA_V2"
         );
         assert!(!exe_dir.join(STATE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn standalone_runtime_commit_state_write_failure_rolls_back_files_and_both_json_states() {
+        let root = std::env::temp_dir().join(format!("raja-rt-state-rb-{}", Uuid::new_v4()));
+        let target_root = root.join("game");
+        fs::create_dir_all(target_root.join("runtime/bin")).unwrap();
+        fs::create_dir_all(target_root.join("runtime/lib")).unwrap();
+
+        let java_v1 = b"JAVA_V1";
+        let release_v1 = b"JAVA_VERSION=\"17.0.9\"\n";
+        let old_only_v1 = b"OLD_ONLY_V1";
+        fs::write(target_root.join("runtime/bin/java.exe"), java_v1).unwrap();
+        fs::write(target_root.join("runtime/release"), release_v1).unwrap();
+        fs::write(target_root.join("runtime/lib/old-only.txt"), old_only_v1).unwrap();
+
+        let v1_entries = vec![
+            make_entry("runtime/bin/java.exe", java_v1),
+            make_entry("runtime/release", release_v1),
+            make_entry("runtime/lib/old-only.txt", old_only_v1),
+        ];
+        let v1_enh_state = InstalledEnhancedState {
+            schema_version: 1,
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            commit_sha: "deadbeef".to_string(),
+            installed_at: "2026-01-01T00:00:00Z".to_string(),
+            components: InstalledEnhancedComponents {
+                core: InstalledComponentState {
+                    version: "0.9.0".to_string(),
+                    sha256: "core_sha".to_string(),
+                    managed_files: vec![],
+                },
+                deps: InstalledComponentState {
+                    version: "1.0.0".to_string(),
+                    sha256: "deps_sha".to_string(),
+                    managed_files: vec![],
+                },
+                runtime: InstalledComponentState {
+                    version: "17.0.9".to_string(),
+                    sha256: "rt_v1_sha".to_string(),
+                    managed_files: v1_entries.clone(),
+                },
+            },
+        };
+        write_json_atomic(&target_root.join(STATE_FILE), &v1_enh_state).unwrap();
+
+        let java_v2 = b"JAVA_V2";
+        let release_v2 = b"JAVA_VERSION=\"17.0.10\"\n";
+        let new_only_v2 = b"NEW_ONLY_V2";
+        let v2_entries = vec![
+            make_entry("runtime/bin/java.exe", java_v2),
+            make_entry("runtime/release", release_v2),
+            make_entry("runtime/lib/new-only.txt", new_only_v2),
+        ];
+        let prune_targets = vec!["runtime/lib/old-only.txt".to_string()];
+        let cancel = AtomicBool::new(false);
+
+        let stage_v2 = |staging_dir: &Path| {
+            let extract_dir = staging_dir.join("extracted");
+            let backup_dir = staging_dir.join("backup");
+            fs::create_dir_all(extract_dir.join("runtime/bin")).unwrap();
+            fs::create_dir_all(extract_dir.join("runtime/lib")).unwrap();
+            fs::create_dir_all(&backup_dir).unwrap();
+            fs::write(extract_dir.join("runtime/bin/java.exe"), java_v2).unwrap();
+            fs::write(extract_dir.join("runtime/release"), release_v2).unwrap();
+            fs::write(extract_dir.join("runtime/lib/new-only.txt"), new_only_v2).unwrap();
+            (extract_dir, backup_dir)
+        };
+
+        // Case A: No pre-existing .raja-runtime-state.json; .raja-runtime-state.json succeeds,
+        // then .raja-enhanced-state.json fails -> removes newly written .raja-runtime-state.json
+        // and rolls back all runtime files + .raja-enhanced-state.json to v1.
+        let staging_a = target_root.join(".raja-runtime-staging-a");
+        let (extract_a, backup_a) = stage_v2(&staging_a);
+        {
+            let mut guard_a = RuntimeStagingDirGuard::new(staging_a.clone());
+            let err = commit_staged_runtime_with_states(
+                &target_root,
+                &extract_a,
+                &backup_a,
+                &v2_entries,
+                &prune_targets,
+                true,
+                &cancel,
+                &mut guard_a,
+                |_| {
+                    let rt_v2 = InstalledStandaloneRuntimeState {
+                        schema_version: 1,
+                        tag: "enhanced-v0.9.0-b2".to_string(),
+                        build_id: 2,
+                        version: "17.0.10".to_string(),
+                        sha256: "rt_v2_sha".to_string(),
+                        installed_at: "2026-01-02T00:00:00Z".to_string(),
+                        managed_files: v2_entries.clone(),
+                    };
+                    write_json_atomic(&target_root.join(RUNTIME_STATE_FILE), &rt_v2)?;
+                    Err("injected enhanced state write failure".to_string())
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("injected enhanced state write failure"));
+        }
+        assert!(!staging_a.exists(), "staging_a should be cleaned up after clean rollback");
+        assert!(!target_root.join(RUNTIME_STATE_FILE).exists());
+        assert_eq!(fs::read(target_root.join("runtime/bin/java.exe")).unwrap(), java_v1);
+        assert_eq!(fs::read(target_root.join("runtime/release")).unwrap(), release_v1);
+        assert_eq!(fs::read(target_root.join("runtime/lib/old-only.txt")).unwrap(), old_only_v1);
+        assert!(!target_root.join("runtime/lib/new-only.txt").exists());
+        assert_eq!(
+            read_installed_enhanced_state(&target_root).unwrap().unwrap().build_id,
+            1
+        );
+
+        // Now write pre-existing v1 .raja-runtime-state.json
+        let v1_rt_state = InstalledStandaloneRuntimeState {
+            schema_version: 1,
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            build_id: 1,
+            version: "17.0.9".to_string(),
+            sha256: "rt_v1_sha".to_string(),
+            installed_at: "2026-01-01T00:00:00Z".to_string(),
+            managed_files: v1_entries.clone(),
+        };
+        write_json_atomic(&target_root.join(RUNTIME_STATE_FILE), &v1_rt_state).unwrap();
+
+        // Case B: Failing .raja-runtime-state.json write directly
+        let staging_b = target_root.join(".raja-runtime-staging-b");
+        let (extract_b, backup_b) = stage_v2(&staging_b);
+        {
+            let mut guard_b = RuntimeStagingDirGuard::new(staging_b.clone());
+            let err = commit_staged_runtime_with_states(
+                &target_root,
+                &extract_b,
+                &backup_b,
+                &v2_entries,
+                &prune_targets,
+                true,
+                &cancel,
+                &mut guard_b,
+                |_| Err("injected runtime state write failure".to_string()),
+            )
+            .unwrap_err();
+            assert!(err.contains("injected runtime state write failure"));
+        }
+        assert!(!staging_b.exists());
+        assert_eq!(fs::read(target_root.join("runtime/bin/java.exe")).unwrap(), java_v1);
+        assert_eq!(fs::read(target_root.join("runtime/release")).unwrap(), release_v1);
+        assert_eq!(fs::read(target_root.join("runtime/lib/old-only.txt")).unwrap(), old_only_v1);
+        assert!(!target_root.join("runtime/lib/new-only.txt").exists());
+        assert_eq!(
+            read_standalone_runtime_state(&target_root).unwrap().unwrap().build_id,
+            1
+        );
+        assert_eq!(
+            read_installed_enhanced_state(&target_root).unwrap().unwrap().build_id,
+            1
+        );
+
+        // Case C: Pre-existing v1 .raja-runtime-state.json overwritten with v2, THEN
+        // .raja-enhanced-state.json write fails -> both JSON states + all files roll back to v1!
+        let staging_c = target_root.join(".raja-runtime-staging-c");
+        let (extract_c, backup_c) = stage_v2(&staging_c);
+        {
+            let mut guard_c = RuntimeStagingDirGuard::new(staging_c.clone());
+            let err = commit_staged_runtime_with_states(
+                &target_root,
+                &extract_c,
+                &backup_c,
+                &v2_entries,
+                &prune_targets,
+                true,
+                &cancel,
+                &mut guard_c,
+                |_| {
+                    let rt_v2 = InstalledStandaloneRuntimeState {
+                        schema_version: 1,
+                        tag: "enhanced-v0.9.0-b2".to_string(),
+                        build_id: 2,
+                        version: "17.0.10".to_string(),
+                        sha256: "rt_v2_sha".to_string(),
+                        installed_at: "2026-01-02T00:00:00Z".to_string(),
+                        managed_files: v2_entries.clone(),
+                    };
+                    write_json_atomic(&target_root.join(RUNTIME_STATE_FILE), &rt_v2)?;
+                    Err("injected enhanced state failure after runtime state".to_string())
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("injected enhanced state failure after runtime state"));
+        }
+        assert!(!staging_c.exists());
+        assert_eq!(fs::read(target_root.join("runtime/bin/java.exe")).unwrap(), java_v1);
+        assert_eq!(fs::read(target_root.join("runtime/release")).unwrap(), release_v1);
+        assert_eq!(fs::read(target_root.join("runtime/lib/old-only.txt")).unwrap(), old_only_v1);
+        assert!(!target_root.join("runtime/lib/new-only.txt").exists());
+        let rt_after = read_standalone_runtime_state(&target_root).unwrap().unwrap();
+        assert_eq!(rt_after.build_id, 1);
+        assert_eq!(rt_after.version, "17.0.9");
+        let enh_after = read_installed_enhanced_state(&target_root).unwrap().unwrap();
+        assert_eq!(enh_after.build_id, 1);
+        assert_eq!(enh_after.components.runtime.version, "17.0.9");
+
+        // Case D: Missing java.exe after commit triggers rollback before state writes
+        let staging_d = target_root.join(".raja-runtime-staging-d");
+        let extract_d = staging_d.join("extracted");
+        let backup_d = staging_d.join("backup");
+        fs::create_dir_all(extract_d.join("runtime/lib")).unwrap();
+        fs::create_dir_all(&backup_d).unwrap();
+        fs::write(extract_d.join("runtime/lib/new-only.txt"), new_only_v2).unwrap();
+        let no_java_entries = vec![make_entry("runtime/lib/new-only.txt", new_only_v2)];
+        let prune_java = vec![
+            "runtime/bin/java.exe".to_string(),
+            "runtime/lib/old-only.txt".to_string(),
+        ];
+        {
+            let mut guard_d = RuntimeStagingDirGuard::new(staging_d.clone());
+            let mut writer_called = false;
+            let err = commit_staged_runtime_with_states(
+                &target_root,
+                &extract_d,
+                &backup_d,
+                &no_java_entries,
+                &prune_java,
+                true,
+                &cancel,
+                &mut guard_d,
+                |_| {
+                    writer_called = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(!writer_called, "write_states must not run if java.exe is missing");
+            assert!(err.contains("was not found"));
+        }
+        assert_eq!(fs::read(target_root.join("runtime/bin/java.exe")).unwrap(), java_v1);
+        assert_eq!(fs::read(target_root.join("runtime/lib/old-only.txt")).unwrap(), old_only_v1);
+        assert!(!target_root.join("runtime/lib/new-only.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standalone_runtime_commit_rollback_failure_preserves_backup_dir_and_mentions_path() {
+        let root = std::env::temp_dir().join(format!("raja-rt-rb-fail-{}", Uuid::new_v4()));
+        let target_root = root.join("game");
+        fs::create_dir_all(target_root.join("runtime/bin")).unwrap();
+        fs::create_dir_all(target_root.join("runtime/lib")).unwrap();
+
+        let java_v1 = b"JAVA_V1";
+        let replaced_v1 = b"REPLACED_V1";
+        let old_only_v1 = b"OLD_ONLY_V1";
+        fs::write(target_root.join("runtime/bin/java.exe"), java_v1).unwrap();
+        fs::write(target_root.join("runtime/lib/replaced.txt"), replaced_v1).unwrap();
+        fs::write(target_root.join("runtime/lib/old-only.txt"), old_only_v1).unwrap();
+
+        let v1_entries = vec![
+            make_entry("runtime/bin/java.exe", java_v1),
+            make_entry("runtime/lib/replaced.txt", replaced_v1),
+            make_entry("runtime/lib/old-only.txt", old_only_v1),
+        ];
+        let v1_rt_state = InstalledStandaloneRuntimeState {
+            schema_version: 1,
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            build_id: 1,
+            version: "17.0.9".to_string(),
+            sha256: "rt_v1_sha".to_string(),
+            installed_at: "2026-01-01T00:00:00Z".to_string(),
+            managed_files: v1_entries,
+        };
+        write_json_atomic(&target_root.join(RUNTIME_STATE_FILE), &v1_rt_state).unwrap();
+
+        let staging_dir = target_root.join(".raja-runtime-staging-preserve");
+        let extract_dir = staging_dir.join("extracted");
+        let backup_dir = staging_dir.join("backup");
+        fs::create_dir_all(extract_dir.join("runtime/bin")).unwrap();
+        fs::create_dir_all(extract_dir.join("runtime/lib")).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        let java_v2 = b"JAVA_V2";
+        let replaced_v2 = b"REPLACED_V2";
+        let new_v2 = b"NEW_V2";
+        fs::write(extract_dir.join("runtime/bin/java.exe"), java_v2).unwrap();
+        fs::write(extract_dir.join("runtime/lib/replaced.txt"), replaced_v2).unwrap();
+        fs::write(extract_dir.join("runtime/lib/new-v2.txt"), new_v2).unwrap();
+
+        let v2_entries = vec![
+            make_entry("runtime/bin/java.exe", java_v2),
+            make_entry("runtime/lib/replaced.txt", replaced_v2),
+            make_entry("runtime/lib/new-v2.txt", new_v2),
+        ];
+        let prune_targets = vec!["runtime/lib/old-only.txt".to_string()];
+        let cancel = AtomicBool::new(false);
+
+        let err = {
+            let mut staging_guard = RuntimeStagingDirGuard::new(staging_dir.clone());
+            commit_staged_runtime_with_states(
+                &target_root,
+                &extract_dir,
+                &backup_dir,
+                &v2_entries,
+                &prune_targets,
+                false,
+                &cancel,
+                &mut staging_guard,
+                |_| {
+                    let replaced_dest = target_root.join("runtime/lib/replaced.txt");
+                    fs::remove_file(&replaced_dest).unwrap();
+                    fs::create_dir_all(replaced_dest.join("blocker")).unwrap();
+                    fs::write(replaced_dest.join("blocker/keep.txt"), b"BLOCK").unwrap();
+                    Err("injected post-commit state failure".to_string())
+                },
+            )
+            .unwrap_err()
+        };
+
+        let backup_str = backup_dir.to_string_lossy().to_string();
+        assert!(
+            err.contains(&backup_str),
+            "expected error to mention preserved backup path '{}', got: {}",
+            backup_str,
+            err
+        );
+        assert!(
+            staging_dir.is_dir() && backup_dir.is_dir(),
+            "staging/backup dir must remain on disk when rollback fails"
+        );
+        assert_eq!(
+            fs::read(backup_dir.join("runtime/lib/replaced.txt")).unwrap(),
+            replaced_v1
+        );
+        assert_eq!(fs::read(target_root.join("runtime/bin/java.exe")).unwrap(), java_v1);
+        assert_eq!(
+            fs::read(target_root.join("runtime/lib/old-only.txt")).unwrap(),
+            old_only_v1
+        );
+        assert!(!target_root.join("runtime/lib/new-v2.txt").exists());
+        assert_eq!(
+            read_standalone_runtime_state(&target_root).unwrap().unwrap().build_id,
+            1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standalone_runtime_state_priority_uses_enhanced_state_for_pruning_and_keeps_java_version_clean() {
+        block_on(async {
+        let root = std::env::temp_dir().join(format!("raja-rt-prio-{}", Uuid::new_v4()));
+        let exe_dir = root.join("exe");
+        let game_dir = root.join("game");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(game_dir.join("runtime/bin")).unwrap();
+        fs::create_dir_all(game_dir.join("runtime/lib")).unwrap();
+
+        let java_v2 = b"JAVA_V2";
+        let release_v2 = b"JAVA_VERSION=\"17.0.21\"\nMODULES=\"java.base javafx.controls\"\n";
+        let enh_only_v2 = b"ENH_ONLY_V2";
+        fs::write(game_dir.join("runtime/bin/java.exe"), java_v2).unwrap();
+        fs::write(game_dir.join("runtime/release"), release_v2).unwrap();
+        fs::write(game_dir.join("runtime/lib/enh-only.txt"), enh_only_v2).unwrap();
+
+        // Stale standalone state (v1) does NOT include runtime/lib/enh-only.txt
+        let stale_rt_state = InstalledStandaloneRuntimeState {
+            schema_version: 1,
+            tag: "enhanced-v0.9.0-b1".to_string(),
+            build_id: 1,
+            version: "a0a0a0a0a0a0".to_string(),
+            sha256: "stale_sha".to_string(),
+            installed_at: "2026-01-01T00:00:00Z".to_string(),
+            managed_files: vec![
+                make_entry("runtime/bin/java.exe", b"JAVA_V1"),
+                make_entry("runtime/lib/stale-only.txt", b"STALE_V1"),
+            ],
+        };
+        write_json_atomic(&game_dir.join(RUNTIME_STATE_FILE), &stale_rt_state).unwrap();
+
+        // Newer enhanced state (v2) has fingerprint hash version "b1f8d18ebd39" and tracks enh-only.txt
+        let newer_enh_entries = vec![
+            make_entry("runtime/bin/java.exe", java_v2),
+            make_entry("runtime/release", release_v2),
+            make_entry("runtime/lib/enh-only.txt", enh_only_v2),
+        ];
+        let newer_enh_state = InstalledEnhancedState {
+            schema_version: 1,
+            build_id: 2,
+            game_version: "0.9.0".to_string(),
+            tag: "enhanced-v0.9.0-b2".to_string(),
+            commit_sha: "cafebabe".to_string(),
+            installed_at: "2026-01-02T00:00:00Z".to_string(),
+            components: InstalledEnhancedComponents {
+                core: InstalledComponentState {
+                    version: "0.9.0".to_string(),
+                    sha256: "core_sha".to_string(),
+                    managed_files: vec![],
+                },
+                deps: InstalledComponentState {
+                    version: "1.0.0".to_string(),
+                    sha256: "deps_sha".to_string(),
+                    managed_files: vec![],
+                },
+                runtime: InstalledComponentState {
+                    version: "b1f8d18ebd39".to_string(),
+                    sha256: "rt_v2_sha".to_string(),
+                    managed_files: newer_enh_entries,
+                },
+            },
+        };
+        write_json_atomic(&game_dir.join(STATE_FILE), &newer_enh_state).unwrap();
+
+        let (base_v3, m_v3, urls_v3, _, srv_v3) = build_routes_for_server(
+            |b| {
+                build_synthetic_release_routes(
+                    b,
+                    "enhanced-v0.9.0-b3",
+                    3,
+                    "0.9.0",
+                    &[("lib/beatoraja-0.9.0.jar", b"CORE_V3")],
+                    &[],
+                    &[("lib/gdx.jar", b"DEP_V3")],
+                    &[
+                        ("runtime/bin/java.exe", b"JAVA_V3"),
+                        ("runtime/lib/new-v3.txt", b"NEW_V3"),
+                        ("runtime/release", b"JAVA_VERSION=\"17.0.22\"\n"),
+                    ],
+                    vec![],
+                    "0.9.0-b3",
+                    "1.0.0",
+                    "c2d3e4f5a6b7",
+                )
+            },
+            0,
+        );
+        let ep_v3 = EndpointConfig {
+            api_base_url: base_v3.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+
+        // Real Java version 17.0.21 is returned cleanly
+        let status_with_release = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            false,
+            &ep_v3,
+        )
+        .await
+        .unwrap();
+        assert!(status_with_release.bundled_exists);
+        assert!(status_with_release.update_available);
+        assert_eq!(
+            status_with_release.installed_runtime_version.as_deref(),
+            Some("17.0.21")
+        );
+
+        // When release file lacks JAVA_VERSION (bundled.version == "Unknown"),
+        // installed_runtime_version MUST be None — never fall back to fingerprint "b1f8d18ebd39".
+        fs::remove_file(game_dir.join("runtime/release")).unwrap();
+        let status_unknown = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            false,
+            &ep_v3,
+        )
+        .await
+        .unwrap();
+        assert!(status_unknown.bundled_exists);
+        assert!(status_unknown.update_available);
+        assert_eq!(status_unknown.installed_runtime_version, None);
+
+        // Also verify standalone fallback when STATE_FILE is absent never leaks fingerprint hash
+        fs::remove_file(game_dir.join(STATE_FILE)).unwrap();
+        let status_unknown_standalone = check_bundled_runtime_status_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            false,
+            &ep_v3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status_unknown_standalone.installed_runtime_version, None);
+
+        // Restore release and STATE_FILE before running upgrade
+        fs::write(game_dir.join("runtime/release"), release_v2).unwrap();
+        write_json_atomic(&game_dir.join(STATE_FILE), &newer_enh_state).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let res_v3 = install_bundled_runtime_with_endpoints_and_exe_dir(
+            &exe_dir,
+            Some(&game_dir),
+            None,
+            &m_v3,
+            &urls_v3.runtime,
+            None,
+            true,
+            &cancel,
+            || false,
+            &ep_v3,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base_v3, srv_v3);
+
+        assert_eq!(res_v3.installed_runtime.version, "17.0.22");
+        assert!(
+            !game_dir.join("runtime/lib/enh-only.txt").exists(),
+            "expected obsolete file tracked by .raja-enhanced-state.json to be pruned"
+        );
+        assert_eq!(
+            fs::read(game_dir.join("runtime/lib/new-v3.txt")).unwrap(),
+            b"NEW_V3"
+        );
+        assert_eq!(
+            read_standalone_runtime_state(&game_dir).unwrap().unwrap().build_id,
+            3
+        );
+        assert_eq!(
+            read_installed_enhanced_state(&game_dir)
+                .unwrap()
+                .unwrap()
+                .components
+                .runtime
+                .version,
+            m_v3.components.runtime.version
+        );
 
         let _ = fs::remove_dir_all(&root);
         });

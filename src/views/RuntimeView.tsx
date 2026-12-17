@@ -259,6 +259,12 @@ export const RuntimeView: React.FC<Props> = ({
       await onRescan();
       setRetryNonce((n) => n + 1);
 
+      const rawInstalledVer = res.installedRuntime?.version?.trim();
+      const installedJavaVer =
+        rawInstalledVer && rawInstalledVer.toLowerCase() !== "unknown"
+          ? rawInstalledVer
+          : String(bundledStatus.expectedJavaMajor);
+
       if (!res.compatibleWithPlay) {
         const reason =
           res.playIncompatibilityReason || t.runtime.bundledIncompatibleWarn;
@@ -270,11 +276,11 @@ export const RuntimeView: React.FC<Props> = ({
       ) {
         setInstallWarning(res.configIncompatibilityReason);
         notify(
-          `${t.runtime.bundledInstallSuccess} (${res.tag} · Java ${res.runtimeVersion})`
+          `${t.runtime.bundledInstallSuccess} (${res.tag} · Java ${installedJavaVer})`
         );
       } else {
         notify(
-          `${t.runtime.bundledInstallSuccess} (${res.tag} · Java ${res.runtimeVersion})`
+          `${t.runtime.bundledInstallSuccess} (${res.tag} · Java ${installedJavaVer})`
         );
       }
     } catch (e) {
@@ -548,9 +554,12 @@ export const RuntimeView: React.FC<Props> = ({
                               </button>
                             </div>
                           ) : bundledStatus ? (
-                            <div className="text-[var(--text-secondary)] font-mono truncate">
+                            <div
+                              className="text-[var(--text-secondary)] font-mono truncate"
+                              title={`${t.updates.runtimeComponentId}: ${bundledStatus.latestRuntimeVersion}`}
+                            >
                               {bundledStatus.latestTag} · Java{" "}
-                              {bundledStatus.latestRuntimeVersion} ·{" "}
+                              {bundledStatus.expectedJavaMajor} ·{" "}
                               {t.runtime.bundledSizeLabel}{" "}
                               {formatBytes(bundledStatus.runtimeSizeBytes)}
                             </div>
