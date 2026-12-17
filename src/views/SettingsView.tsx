@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Monitor,
   Volume2,
@@ -128,6 +128,11 @@ export const SettingsView: React.FC<Props> = ({
   const [sysRaw, setSysRaw] = useState<Record<string, any>>({});
   const [hasEd, setHasEd] = useState(false);
   const [playerRaw, setPlayerRaw] = useState<Record<string, any>>({});
+  const [playerLoadState, setPlayerLoadState] = useState<
+    "idle" | "loading" | "ready" | "error"
+  >("idle");
+  const [playerLoadedKey, setPlayerLoadedKey] = useState<string>("");
+  const [playerLoadError, setPlayerLoadError] = useState<string | null>(null);
   const [scoringSwitchesDirty, setScoringSwitchesDirty] = useState(false);
   const [audioDevices, setAudioDevices] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
@@ -138,12 +143,29 @@ export const SettingsView: React.FC<Props> = ({
   const [newDisplayName, setNewDisplayName] = useState("");
   const [activateOnCreate, setActivateOnCreate] = useState(false);
 
+  const currentPlayerKey = activePlayerId
+    ? `${instance.gameDir.toLowerCase()}|${activePlayerId.toLowerCase()}`
+    : "";
+  const playerLoadSeqRef = useRef(0);
+  const currentPlayerKeyRef = useRef(currentPlayerKey);
+  currentPlayerKeyRef.current = currentPlayerKey;
+  const currentGameDirRef = useRef(instance.gameDir);
+  currentGameDirRef.current = instance.gameDir;
+  const playerReady = Boolean(
+    activePlayerId &&
+      playerLoadState === "ready" &&
+      playerLoadedKey === currentPlayerKey
+  );
+
   const loadAll = async () => {
+    const targetGameDir = instance.gameDir;
     try {
-      const sys = await api.readSysConfig(instance.gameDir);
+      const sys = await api.readSysConfig(targetGameDir);
+      if (currentGameDirRef.current !== targetGameDir) return;
       setSysRaw(sys.raw || {});
       setHasEd(sys.hasEndlessDreamFields);
       const devs = await api.listAudioDevices();
+      if (currentGameDirRef.current !== targetGameDir) return;
       setAudioDevices(devs);
     } catch (e) {
       notify(String(e), true);
@@ -155,22 +177,42 @@ export const SettingsView: React.FC<Props> = ({
   }, [instance.gameDir, launchPlayerId, playerReloadKey]);
 
   useEffect(() => {
+    const seq = ++playerLoadSeqRef.current;
+    currentPlayerKeyRef.current = currentPlayerKey;
     setScoringSwitchesDirty(false);
+    setPlayerRaw({});
+    setDisplayNameDraft("");
+    setPlayerLoadedKey("");
+    setPlayerLoadError(null);
     if (!activePlayerId) {
-      setPlayerRaw({});
-      setDisplayNameDraft("");
+      setPlayerLoadState("idle");
       return;
     }
+    setPlayerLoadState("loading");
     let cancelled = false;
     api
       .readPlayerConfig(instance.gameDir, activePlayerId)
       .then((res) => {
-        if (cancelled) return;
+        if (
+          cancelled ||
+          seq !== playerLoadSeqRef.current ||
+          currentPlayerKeyRef.current !== currentPlayerKey
+        ) {
+          return;
+        }
         setPlayerRaw(res.raw || {});
         setDisplayNameDraft(String(res.raw?.name ?? activePlayerId));
+        setPlayerLoadedKey(currentPlayerKey);
+        setPlayerLoadState("ready");
+        setPlayerLoadError(null);
       })
       .catch((e) => {
-        if (!cancelled) notify(String(e), true);
+        if (cancelled || seq !== playerLoadSeqRef.current) return;
+        setPlayerRaw({});
+        setPlayerLoadedKey("");
+        setPlayerLoadState("error");
+        setPlayerLoadError(String(e));
+        notify(String(e), true);
       });
     return () => {
       cancelled = true;
@@ -189,10 +231,12 @@ export const SettingsView: React.FC<Props> = ({
   };
 
   const setPlayerField = (key: string, val: any) => {
+    if (!playerReady) return;
     setPlayerRaw((prev) => ({ ...prev, [key]: val }));
   };
 
   const handleToggleLr2Mode = (v: boolean) => {
+    if (!playerReady) return;
     setPlayerRaw((prev) => {
       const prevResolved = resolvePlayerScoringSwitches(prev);
       return {
@@ -208,6 +252,7 @@ export const SettingsView: React.FC<Props> = ({
   };
 
   const handleToggleSyncScoring = (v: boolean) => {
+    if (!playerReady) return;
     setPlayerRaw((prev) => {
       const prevResolved = resolvePlayerScoringSwitches(prev);
       return {
@@ -228,6 +273,15 @@ export const SettingsView: React.FC<Props> = ({
   };
 
   const handleSave = async () => {
+    const saveGameDir = instance.gameDir;
+    const savePlayerId = activePlayerId;
+    const savePlayerKey = currentPlayerKey;
+    const saveLoadSeq = playerLoadSeqRef.current;
+    const shouldSavePlayer =
+      playerReady && Boolean(savePlayerId) && Object.keys(playerRaw).length > 0;
+    const savePlayerSnapshot = playerRaw;
+    const saveScoringDirty = scoringSwitchesDirty;
+
     setSaving(true);
     try {
       const audio = sysRaw.audio || {};
@@ -274,26 +328,28 @@ export const SettingsView: React.FC<Props> = ({
         }
       }
 
-      const updatedSys = await api.saveSysConfig(instance.gameDir, sysPatch);
-      setSysRaw(updatedSys.raw);
-      setHasEd(updatedSys.hasEndlessDreamFields);
+      const updatedSys = await api.saveSysConfig(saveGameDir, sysPatch);
+      if (currentGameDirRef.current === saveGameDir) {
+        setSysRaw(updatedSys.raw);
+        setHasEd(updatedSys.hasEndlessDreamFields);
+      }
 
-      if (activePlayerId && Object.keys(playerRaw).length > 0) {
-        const resolvedScoring = resolvePlayerScoringSwitches(playerRaw);
+      if (shouldSavePlayer) {
+        const resolvedScoring = resolvePlayerScoringSwitches(savePlayerSnapshot);
         const playerPatch: Record<string, any> = {
-          name: playerRaw.name ?? activePlayerId,
-          judgetiming: Number(playerRaw.judgetiming ?? 0),
+          name: savePlayerSnapshot.name ?? savePlayerId,
+          judgetiming: Number(savePlayerSnapshot.judgetiming ?? 0),
           notesDisplayTimingAutoAdjust: Boolean(
-            playerRaw.notesDisplayTimingAutoAdjust ?? false
+            savePlayerSnapshot.notesDisplayTimingAutoAdjust ?? false
           ),
-          lnmode: Number(playerRaw.lnmode ?? 0),
-          drawLongNoteEnd: Boolean(playerRaw.drawLongNoteEnd ?? true),
-          gaugeAutoShift: Number(playerRaw.gaugeAutoShift ?? 0),
-          misslayerDuration: Number(playerRaw.misslayerDuration ?? 500),
-          exitPressDuration: Number(playerRaw.exitPressDuration ?? 1000),
-          ...(scoringSwitchesDirty ||
-          typeof playerRaw.lr2Mode === "boolean" ||
-          typeof playerRaw.syncScoring === "boolean"
+          lnmode: Number(savePlayerSnapshot.lnmode ?? 0),
+          drawLongNoteEnd: Boolean(savePlayerSnapshot.drawLongNoteEnd ?? true),
+          gaugeAutoShift: Number(savePlayerSnapshot.gaugeAutoShift ?? 0),
+          misslayerDuration: Number(savePlayerSnapshot.misslayerDuration ?? 500),
+          exitPressDuration: Number(savePlayerSnapshot.exitPressDuration ?? 1000),
+          ...(saveScoringDirty ||
+          typeof savePlayerSnapshot.lr2Mode === "boolean" ||
+          typeof savePlayerSnapshot.syncScoring === "boolean"
             ? {
                 lr2Mode: resolvedScoring.lr2Mode,
                 syncScoring: resolvedScoring.syncScoring,
@@ -301,15 +357,22 @@ export const SettingsView: React.FC<Props> = ({
             : {}),
         };
         const updatedPlayer = await api.savePlayerConfig(
-          instance.gameDir,
-          activePlayerId,
+          saveGameDir,
+          savePlayerId,
           playerPatch
         );
-        setPlayerRaw(updatedPlayer.raw);
-        setScoringSwitchesDirty(false);
+        if (
+          saveLoadSeq === playerLoadSeqRef.current &&
+          currentPlayerKeyRef.current === savePlayerKey
+        ) {
+          setPlayerRaw(updatedPlayer.raw);
+          setScoringSwitchesDirty(false);
+        }
       }
 
-      await onSysConfigUpdated();
+      if (currentGameDirRef.current === saveGameDir) {
+        await onSysConfigUpdated();
+      }
       notify(t.app.saved);
     } catch (e) {
       notify(String(e), true);
@@ -319,10 +382,13 @@ export const SettingsView: React.FC<Props> = ({
   };
 
   const handleRestoreBak = async () => {
+    const restoreGameDir = instance.gameDir;
     try {
-      const count = await api.restoreSysConfigBak(instance.gameDir);
-      await loadAll();
-      await onSysConfigUpdated();
+      const count = await api.restoreSysConfigBak(restoreGameDir);
+      if (currentGameDirRef.current === restoreGameDir) {
+        await loadAll();
+        await onSysConfigUpdated();
+      }
       notify(`${t.settings.restoredMsg}${count}`);
     } catch (e) {
       notify(String(e), true);
@@ -359,8 +425,9 @@ export const SettingsView: React.FC<Props> = ({
   const trimmedDisplayName = displayNameDraft.trim();
   const displayNameTooLong = trimmedDisplayName.length > MAX_PLAYER_UTF16_LEN;
   const profileActionDisabled = Boolean(profileBusy || gameRunning);
+  const playerControlsDisabled = !playerReady || saving || gameRunning;
   const resolvedScoring = resolvePlayerScoringSwitches(playerRaw);
-  const scoringControlsDisabled = !activePlayerId || gameRunning;
+  const scoringControlsDisabled = playerControlsDisabled;
 
   const handleSwitchLaunch = async (playerId: string) => {
     if (!playerId || playerId === launchPlayerId || gameRunning) return;
@@ -375,7 +442,7 @@ export const SettingsView: React.FC<Props> = ({
   };
 
   const handleSaveDisplayName = async () => {
-    if (!activePlayerId || gameRunning) return;
+    if (!activePlayerId || !playerReady || saving || gameRunning) return;
     if (!trimmedDisplayName) {
       notify(t.player.errEmptyDisplayName, true);
       return;
@@ -384,10 +451,13 @@ export const SettingsView: React.FC<Props> = ({
       notify(t.player.errDisplayNameTooLong, true);
       return;
     }
+    const targetPlayerKey = currentPlayerKey;
     setProfileBusy(true);
     try {
       await onRenamePlayerDisplayName(activePlayerId, trimmedDisplayName);
-      setPlayerField("name", trimmedDisplayName);
+      if (currentPlayerKeyRef.current === targetPlayerKey) {
+        setPlayerField("name", trimmedDisplayName);
+      }
     } catch {
       // notified by parent
     } finally {
@@ -447,7 +517,10 @@ export const SettingsView: React.FC<Props> = ({
           actions={
             <button
               onClick={handleSave}
-              disabled={saving}
+              disabled={
+                saving ||
+                (subTab === "player" && Boolean(activePlayerId) && !playerReady)
+              }
               className="fluent-btn-primary h-9 px-4 rounded-[7px] text-[13px] font-medium flex items-center gap-1.5 disabled:opacity-40"
             >
               <Save className="w-4 h-4" />
@@ -1083,14 +1156,20 @@ export const SettingsView: React.FC<Props> = ({
                       <input
                         value={displayNameDraft}
                         maxLength={MAX_PLAYER_UTF16_LEN}
+                        disabled={playerControlsDisabled || profileBusy}
                         onChange={(e) => setDisplayNameDraft(e.target.value)}
                         onKeyDown={(e) => e.key === "Enter" && handleSaveDisplayName()}
-                        className="fluent-input h-8 px-2.5 text-[12px] w-52"
+                        className="fluent-input h-8 px-2.5 text-[12px] w-52 disabled:opacity-40"
                       />
                       <button
                         type="button"
                         onClick={handleSaveDisplayName}
-                        disabled={profileActionDisabled || !trimmedDisplayName || displayNameTooLong}
+                        disabled={
+                          profileActionDisabled ||
+                          playerControlsDisabled ||
+                          !trimmedDisplayName ||
+                          displayNameTooLong
+                        }
                         className="fluent-btn-primary h-8 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
                       >
                         <Check className="w-3.5 h-3.5" />
@@ -1124,13 +1203,32 @@ export const SettingsView: React.FC<Props> = ({
               >
                 {t.player.playerSettingsTitle}
               </SectionTitle>
+              {playerLoadState === "loading" && (
+                <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5 text-[12px] text-[var(--text-secondary)] flex items-center gap-2">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0 text-[var(--accent)]" />
+                  <span>{t.settings.playerConfigLoading}</span>
+                </div>
+              )}
+              {playerLoadState === "error" && (
+                <div
+                  role="alert"
+                  className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12px] text-[var(--danger-text)] flex items-center gap-2 font-medium"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>
+                    {t.settings.playerConfigLoadFailed}
+                    {playerLoadError ? `: ${playerLoadError}` : ""}
+                  </span>
+                </div>
+              )}
               <SettingsRow
                 title={t.settings.judgeTiming}
                 control={
                   <SignedIntInput
                     value={Number(playerRaw.judgetiming ?? 0)}
+                    disabled={playerControlsDisabled}
                     onChange={(v) => setPlayerField("judgetiming", v)}
-                    className="fluent-input h-8 px-2.5 text-[12px] w-28 font-mono text-right tabular-nums"
+                    className="fluent-input h-8 px-2.5 text-[12px] w-28 font-mono text-right tabular-nums disabled:opacity-40"
                   />
                 }
               />
@@ -1139,6 +1237,7 @@ export const SettingsView: React.FC<Props> = ({
                 control={
                   <ToggleSwitch
                     checked={Boolean(playerRaw.notesDisplayTimingAutoAdjust ?? false)}
+                    disabled={playerControlsDisabled}
                     onChange={(v) =>
                       setPlayerField("notesDisplayTimingAutoAdjust", v)
                     }
@@ -1150,10 +1249,11 @@ export const SettingsView: React.FC<Props> = ({
                 control={
                   <select
                     value={playerRaw.lnmode ?? 0}
+                    disabled={playerControlsDisabled}
                     onChange={(e) =>
                       setPlayerField("lnmode", Number(e.target.value))
                     }
-                    className="fluent-input h-8 px-2.5 text-[12px] w-56"
+                    className="fluent-input h-8 px-2.5 text-[12px] w-56 disabled:opacity-40"
                   >
                     <option value={0}>{t.settings.lnMode0}</option>
                     <option value={1}>{t.settings.lnMode1}</option>
@@ -1166,6 +1266,7 @@ export const SettingsView: React.FC<Props> = ({
                 control={
                   <ToggleSwitch
                     checked={Boolean(playerRaw.drawLongNoteEnd ?? true)}
+                    disabled={playerControlsDisabled}
                     onChange={(v) => setPlayerField("drawLongNoteEnd", v)}
                   />
                 }
@@ -1175,10 +1276,11 @@ export const SettingsView: React.FC<Props> = ({
                 control={
                   <select
                     value={playerRaw.gaugeAutoShift ?? 0}
+                    disabled={playerControlsDisabled}
                     onChange={(e) =>
                       setPlayerField("gaugeAutoShift", Number(e.target.value))
                     }
-                    className="fluent-input h-8 px-2.5 text-[12px] w-56"
+                    className="fluent-input h-8 px-2.5 text-[12px] w-56 disabled:opacity-40"
                   >
                     <option value={0}>{t.settings.gaugeShiftNone}</option>
                     <option value={1}>{t.settings.gaugeShiftContinue}</option>
@@ -1194,10 +1296,11 @@ export const SettingsView: React.FC<Props> = ({
                   <input
                     type="number"
                     value={playerRaw.misslayerDuration ?? 500}
+                    disabled={playerControlsDisabled}
                     onChange={(e) =>
                       setPlayerField("misslayerDuration", Number(e.target.value))
                     }
-                    className="fluent-input h-8 px-2.5 text-[12px] w-28 tabular-nums"
+                    className="fluent-input h-8 px-2.5 text-[12px] w-28 tabular-nums disabled:opacity-40"
                   />
                 }
               />
@@ -1207,10 +1310,11 @@ export const SettingsView: React.FC<Props> = ({
                   <input
                     type="number"
                     value={playerRaw.exitPressDuration ?? 1000}
+                    disabled={playerControlsDisabled}
                     onChange={(e) =>
                       setPlayerField("exitPressDuration", Number(e.target.value))
                     }
-                    className="fluent-input h-8 px-2.5 text-[12px] w-28 tabular-nums"
+                    className="fluent-input h-8 px-2.5 text-[12px] w-28 tabular-nums disabled:opacity-40"
                   />
                 }
               />

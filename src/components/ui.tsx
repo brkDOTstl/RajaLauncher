@@ -204,16 +204,20 @@ export const SignedIntInput: React.FC<{
   onFocus?: () => void;
   min?: number;
   max?: number;
+  disabled?: boolean;
   className?: string;
-}> = ({ value, onChange, onFocus, min, max, className = "" }) => {
+}> = ({ value, onChange, onFocus, min, max, disabled, className = "" }) => {
   const [draft, setDraft] = useState(String(value));
   const [focused, setFocused] = useState(false);
 
   useEffect(() => {
-    if (!focused) {
+    if (disabled && focused) {
+      setFocused(false);
+    }
+    if (!focused || disabled) {
       setDraft(String(value));
     }
-  }, [value, focused]);
+  }, [value, focused, disabled]);
 
   const clampVal = (n: number) => {
     let r = Math.round(n);
@@ -223,6 +227,7 @@ export const SignedIntInput: React.FC<{
   };
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (disabled) return;
     const raw = e.target.value;
     // Allow empty string, lone "-", or optional leading "-" followed by digits
     if (!/^-?\d*$/.test(raw)) return;
@@ -249,6 +254,7 @@ export const SignedIntInput: React.FC<{
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (disabled) return;
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
@@ -265,6 +271,7 @@ export const SignedIntInput: React.FC<{
       type="text"
       inputMode="numeric"
       value={draft}
+      disabled={disabled}
       onFocus={() => {
         setFocused(true);
         onFocus?.();
