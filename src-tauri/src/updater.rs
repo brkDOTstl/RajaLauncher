@@ -268,6 +268,10 @@ pub struct BundledRuntimeStatusResult {
     pub target_core_requires_javafx_web: bool,
     pub target_core_compatibility_warning: Option<String>,
     #[serde(default)]
+    pub downgrade_blocked: bool,
+    #[serde(default)]
+    pub installed_build_id: Option<u64>,
+    #[serde(default)]
     pub release_feed: ReleaseFeedInfo,
 }
 
@@ -4501,6 +4505,49 @@ pub async fn check_bundled_runtime_status_with_endpoints_and_exe_dir(
     .await
 }
 
+#[derive(Debug, Clone)]
+struct EffectiveInstalledRuntime {
+    build_id: u64,
+    version: String,
+    sha256: String,
+}
+
+fn read_effective_installed_runtime(
+    target_root: &Path,
+) -> Result<Option<EffectiveInstalledRuntime>, String> {
+    let enhanced = read_installed_enhanced_state(target_root)?;
+    let standalone = read_standalone_runtime_state(target_root)?;
+    let eff = match (enhanced, standalone) {
+        (Some(enh), Some(st)) => {
+            if st.build_id >= enh.build_id {
+                Some(EffectiveInstalledRuntime {
+                    build_id: st.build_id,
+                    version: st.version,
+                    sha256: st.sha256,
+                })
+            } else {
+                Some(EffectiveInstalledRuntime {
+                    build_id: enh.build_id,
+                    version: enh.components.runtime.version,
+                    sha256: enh.components.runtime.sha256,
+                })
+            }
+        }
+        (Some(enh), None) => Some(EffectiveInstalledRuntime {
+            build_id: enh.build_id,
+            version: enh.components.runtime.version,
+            sha256: enh.components.runtime.sha256,
+        }),
+        (None, Some(st)) => Some(EffectiveInstalledRuntime {
+            build_id: st.build_id,
+            version: st.version,
+            sha256: st.sha256,
+        }),
+        (None, None) => None,
+    };
+    Ok(eff)
+}
+
 pub async fn check_bundled_runtime_status_with_options(
     launcher_exe_dir: &Path,
     game_dir: Option<&Path>,
@@ -4519,17 +4566,21 @@ pub async fn check_bundled_runtime_status_with_options(
             .await?;
     let runtime_comp = &enhanced.manifest.components.runtime;
 
+    let installed_runtime_state = read_effective_installed_runtime(&target_root)?;
+    let installed_build_id = installed_runtime_state.as_ref().map(|st| st.build_id);
+    let downgrade_blocked = installed_build_id
+        .map(|id| enhanced.manifest.build_id < id)
+        .unwrap_or(false);
+
     let (update_available, installed_runtime_version) = if bundled.exists {
         let bundled_version = if !bundled.version.is_empty() && bundled.version != "Unknown" {
             Some(bundled.version.clone())
         } else {
             None
         };
-        if let Some(st) = read_installed_enhanced_state(&target_root)? {
-            let upd = st.components.runtime.version != runtime_comp.version
-                || st.components.runtime.sha256 != runtime_comp.sha256;
-            (upd, bundled_version)
-        } else if let Some(st) = read_standalone_runtime_state(&target_root)? {
+        if downgrade_blocked {
+            (false, bundled_version)
+        } else if let Some(st) = &installed_runtime_state {
             let upd = st.version != runtime_comp.version || st.sha256 != runtime_comp.sha256;
             (upd, bundled_version)
         } else {
@@ -4582,6 +4633,8 @@ pub async fn check_bundled_runtime_status_with_options(
         target_core_config_java_major: core_reqs.config_java_major,
         target_core_requires_javafx_web: core_reqs.requires_javafx_web,
         target_core_compatibility_warning: core_reqs.compatibility_warning,
+        downgrade_blocked,
+        installed_build_id,
         release_feed: enhanced.release_feed,
     })
 }
@@ -4897,6 +4950,14 @@ where
     }
 
     validate_enhanced_manifest(manifest)?;
+    if let Some(installed) = read_effective_installed_runtime(&target_root)? {
+        if manifest.build_id < installed.build_id {
+            return Err(format!(
+                "Refusing to downgrade Java runtime from build {} to older build {} ({}).",
+                installed.build_id, manifest.build_id, manifest.tag
+            ));
+        }
+    }
     let allow_test_http = endpoints.allows_test_http();
     validate_official_url(runtime_asset_url, allow_test_http)?;
 
@@ -10994,5 +11055,259 @@ fn main() {
         .is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundled_runtime_status_and_install_block_downgrade_from_stale_or_older_manifest() {
+        block_on(async {
+            let tmp = std::env::temp_dir().join(format!("raja-rt-downgrade-{}", Uuid::new_v4()));
+            let launcher_dir = tmp.join("launcher");
+            let game_dir = tmp.join("game");
+            let rt_bin = game_dir.join("runtime").join("bin");
+            fs::create_dir_all(&launcher_dir).unwrap();
+            fs::create_dir_all(&rt_bin).unwrap();
+            fs::write(rt_bin.join("java.exe"), b"installed-newer-java").unwrap();
+            fs::write(
+                game_dir.join("runtime").join("release"),
+                "JAVA_VERSION=\"17.0.21\"\n",
+            )
+            .unwrap();
+
+            let limited = Arc::new(AtomicBool::new(false));
+            let limited_srv = limited.clone();
+            let reset_at = Utc::now().timestamp() + 1800;
+            let (base, log, srv) = spawn_scripted_server(move |base| {
+                // Feed serves an older build (build_id = 10) that becomes stale cache under rate limit.
+                let (_, _, routes) = synthetic_feed_release(base, "enhanced-v0.9.0-b10", 10);
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == enhanced_releases_path() && limited_srv.load(AtomicOrdering::SeqCst) {
+                        return rate_limited_response(reset_at);
+                    }
+                    route_response(&routes, &req.path)
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+
+            // Seed release feed cache with older build 10, then expire & rate-limit -> staleCache.
+            let initial = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(initial.manifest.build_id, 10);
+            expire_release_feed_cache_for_tests(&base, ENHANCED_REPO);
+            limited.store(true, AtomicOrdering::SeqCst);
+
+            // Case A: target game_dir has newer Enhanced install (build_id = 20) with a different runtime hash.
+            let newer_enh_state = InstalledEnhancedState {
+                schema_version: 1,
+                build_id: 20,
+                game_version: "0.9.0".to_string(),
+                tag: "enhanced-v0.9.0-b20".to_string(),
+                commit_sha: "b".repeat(40),
+                installed_at: Utc::now().to_rfc3339(),
+                components: InstalledEnhancedComponents {
+                    core: InstalledComponentState {
+                        version: "core-20".to_string(),
+                        sha256: "1".repeat(64),
+                        managed_files: vec![],
+                    },
+                    deps: InstalledComponentState {
+                        version: "deps-20".to_string(),
+                        sha256: "2".repeat(64),
+                        managed_files: vec![],
+                    },
+                    runtime: InstalledComponentState {
+                        version: "rt-20".to_string(),
+                        sha256: "3".repeat(64),
+                        managed_files: vec![],
+                    },
+                },
+            };
+            write_json_atomic(&game_dir.join(STATE_FILE), &newer_enh_state).unwrap();
+
+            let status = check_bundled_runtime_status_with_options(
+                &launcher_dir,
+                Some(&game_dir),
+                None,
+                false,
+                false,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status.release_feed.source, "staleCache");
+            assert!(status.downgrade_blocked, "stale older build 10 must be downgrade_blocked vs installed 20");
+            assert_eq!(status.installed_build_id, Some(20));
+            assert!(!status.update_available, "downgrade must NEVER be reported as update_available");
+
+            let cancel = AtomicBool::new(false);
+            let before_reqs = log.lock().unwrap().len();
+            let err = install_bundled_runtime_with_endpoints_and_exe_dir(
+                &launcher_dir,
+                Some(&game_dir),
+                None,
+                &status.manifest,
+                &status.runtime_asset_url,
+                None,
+                true,
+                &cancel,
+                || false,
+                &endpoints,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_ascii_lowercase().contains("downgrade"), "unexpected err: {}", err);
+            assert_eq!(
+                log.lock().unwrap().len(),
+                before_reqs,
+                "blocked downgrade must abort BEFORE downloading runtime asset"
+            );
+            assert_eq!(
+                fs::read(rt_bin.join("java.exe")).unwrap(),
+                b"installed-newer-java"
+            );
+
+            // Case B: mixed states — Enhanced at build_id = 8, standalone runtime upgraded to build_id = 25.
+            let mut older_enh = newer_enh_state.clone();
+            older_enh.build_id = 8;
+            write_json_atomic(&game_dir.join(STATE_FILE), &older_enh).unwrap();
+            let newer_standalone = InstalledStandaloneRuntimeState {
+                schema_version: 1,
+                tag: "enhanced-v0.9.0-b25".to_string(),
+                build_id: 25,
+                version: "rt-25".to_string(),
+                sha256: "4".repeat(64),
+                installed_at: Utc::now().to_rfc3339(),
+                managed_files: vec![],
+            };
+            write_json_atomic(&game_dir.join(RUNTIME_STATE_FILE), &newer_standalone).unwrap();
+
+            let status_mixed = check_bundled_runtime_status_with_options(
+                &launcher_dir,
+                Some(&game_dir),
+                None,
+                false,
+                false,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert!(status_mixed.downgrade_blocked);
+            assert_eq!(status_mixed.installed_build_id, Some(25));
+            assert!(!status_mixed.update_available);
+
+            // Case C: portable target (game_dir = None -> target_root = launcher_dir) with standalone state build_id = 30.
+            let portable_rt_bin = launcher_dir.join("runtime").join("bin");
+            fs::create_dir_all(&portable_rt_bin).unwrap();
+            fs::write(portable_rt_bin.join("java.exe"), b"portable-newer-java").unwrap();
+            let portable_standalone = InstalledStandaloneRuntimeState {
+                schema_version: 1,
+                tag: "enhanced-v0.9.0-b30".to_string(),
+                build_id: 30,
+                version: "rt-30".to_string(),
+                sha256: "5".repeat(64),
+                installed_at: Utc::now().to_rfc3339(),
+                managed_files: vec![],
+            };
+            write_json_atomic(&launcher_dir.join(RUNTIME_STATE_FILE), &portable_standalone).unwrap();
+
+            let status_portable = check_bundled_runtime_status_with_options(
+                &launcher_dir,
+                None,
+                None,
+                false,
+                false,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert!(status_portable.downgrade_blocked);
+            assert_eq!(status_portable.installed_build_id, Some(30));
+            assert!(!status_portable.update_available);
+
+            let portable_err = install_bundled_runtime_with_endpoints_and_exe_dir(
+                &launcher_dir,
+                None,
+                None,
+                &status_portable.manifest,
+                &status_portable.runtime_asset_url,
+                None,
+                true,
+                &cancel,
+                || false,
+                &endpoints,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                portable_err.to_ascii_lowercase().contains("downgrade"),
+                "unexpected portable err: {}",
+                portable_err
+            );
+
+            // Case C2: distinct launcher_dir (with bundled runtime build_id = 30) + older game_dir (build_id = 5):
+            // resolve_runtime_target_root chooses launcher_dir, so build_id check MUST use launcher_dir (30), NOT game_dir (5)!
+            let mut older_game_enh = newer_enh_state.clone();
+            older_game_enh.build_id = 5;
+            write_json_atomic(&game_dir.join(STATE_FILE), &older_game_enh).unwrap();
+            fs::remove_file(game_dir.join(RUNTIME_STATE_FILE)).unwrap();
+            let status_launcher_root = check_bundled_runtime_status_with_options(
+                &launcher_dir,
+                Some(&game_dir),
+                None,
+                false,
+                false,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert!(status_launcher_root.downgrade_blocked);
+            assert_eq!(status_launcher_root.installed_build_id, Some(30));
+            assert!(!status_launcher_root.update_available);
+
+            // Case D: with fresh launcher_dir (no launcher/runtime), target_root is game_dir.
+            // Same build_id (10 == 10) is NOT downgrade_blocked; older installed (build_id = 5) reports update_available = true.
+            let clean_launcher_dir = tmp.join("launcher_clean");
+            fs::create_dir_all(&clean_launcher_dir).unwrap();
+            let mut same_enh = newer_enh_state.clone();
+            same_enh.build_id = 10;
+            same_enh.components.runtime.version = status.manifest.components.runtime.version.clone();
+            same_enh.components.runtime.sha256 = status.manifest.components.runtime.sha256.clone();
+            write_json_atomic(&game_dir.join(STATE_FILE), &same_enh).unwrap();
+            let status_same = check_bundled_runtime_status_with_options(
+                &clean_launcher_dir,
+                Some(&game_dir),
+                None,
+                false,
+                false,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert!(!status_same.downgrade_blocked);
+            assert_eq!(status_same.installed_build_id, Some(10));
+            assert!(!status_same.update_available);
+
+            let mut older_local = newer_enh_state;
+            older_local.build_id = 5;
+            write_json_atomic(&game_dir.join(STATE_FILE), &older_local).unwrap();
+            let status_upgrade = check_bundled_runtime_status_with_options(
+                &clean_launcher_dir,
+                Some(&game_dir),
+                None,
+                false,
+                false,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert!(!status_upgrade.downgrade_blocked);
+            assert_eq!(status_upgrade.installed_build_id, Some(5));
+            assert!(status_upgrade.update_available);
+
+            stop_mock_server(&base, srv);
+            let _ = fs::remove_dir_all(&tmp);
+        });
     }
 }

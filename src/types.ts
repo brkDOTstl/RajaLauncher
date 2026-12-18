@@ -921,6 +921,8 @@ export interface BundledRuntimeStatusResult {
   targetCoreConfigJavaMajor: number | null;
   targetCoreRequiresJavafxWeb: boolean;
   targetCoreCompatibilityWarning: string | null;
+  downgradeBlocked?: boolean;
+  installedBuildId?: number | null;
   releaseFeed?: ReleaseFeedInfo;
 }
 

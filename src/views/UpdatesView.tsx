@@ -31,7 +31,11 @@ import {
 } from "../components/ui";
 import { launcherCopy } from "../i18n/launcher";
 import type { Translations } from "../i18n";
-import { formatUpdaterError, releaseFeedNotices } from "../updateFeed";
+import {
+  formatUpdaterError,
+  isStaleCacheFeed,
+  releaseFeedNotices,
+} from "../updateFeed";
 import {
   hasEnhancedCoreOrDepsUpdate,
   type BundledRuntimeStatusResult,
@@ -117,13 +121,16 @@ function resolveTargetCoreJarPath(manifest?: EnhancedManifest | null): string {
 
 function getPlanModeMeta(
   mode: string,
-  t: Translations
+  t: Translations,
+  staleCache = false
 ): { label: string; tone: BadgeTone } {
   switch (mode) {
     case "fresh_install":
       return { label: t.updates.modeFreshInstall, tone: "accent" };
     case "up_to_date":
-      return { label: t.updates.modeUpToDate, tone: "success" };
+      return staleCache
+        ? { label: t.updates.modeMatchesStaleCache, tone: "warn" }
+        : { label: t.updates.modeUpToDate, tone: "success" };
     case "upgrade":
       return { label: t.updates.modeUpgrade, tone: "accent" };
     case "first_adoption_exact":
@@ -624,6 +631,7 @@ export const UpdatesView: React.FC<Props> = ({
         });
       }
       notify(`${t.updates.applyDoneToast} (${res.appliedTag})`);
+      runtimeCheckAttemptedKeyRef.current = null;
       await onEnhancedApplied(res);
       await runPlanForDir(trimmedDir, enhancedCheck);
     } catch (e) {
@@ -710,6 +718,7 @@ export const UpdatesView: React.FC<Props> = ({
         }`
       );
       await refreshDirInspection(trimmedDir);
+      runtimeCheckAttemptedKeyRef.current = null;
       await syncEnhancedAlertForDir(trimmedDir, res.removedState);
       if (enhancedCheck) {
         await runPlanForDir(trimmedDir, enhancedCheck);
@@ -788,7 +797,9 @@ export const UpdatesView: React.FC<Props> = ({
       }
       setRuntimeStatus(res);
       onUpdateAlertPatch({
-        runtimeUpdate: Boolean(res.bundledExists && res.updateAvailable),
+        runtimeUpdate: Boolean(
+          res.bundledExists && res.updateAvailable && !res.downgradeBlocked
+        ),
       });
     } catch (e) {
       if (
@@ -844,6 +855,7 @@ export const UpdatesView: React.FC<Props> = ({
   const handleInstallOrUpdateRuntime = async () => {
     if (
       !runtimeStatus ||
+      runtimeStatus.downgradeBlocked ||
       anyUpdaterBusy ||
       gameRunning ||
       mirrorInvalid
@@ -883,6 +895,8 @@ export const UpdatesView: React.FC<Props> = ({
         installTargetDir: res.runtimeDir || runtimeStatus.installTargetDir,
         installedRuntimeVersion: installedJavaVer,
         updateAvailable: false,
+        downgradeBlocked: false,
+        installedBuildId: runtimeStatus.latestBuildId,
         targetCoreCompatibilityWarning: compatibilityWarning,
       };
       setRuntimeStatus(optimisticStatus);
@@ -927,7 +941,9 @@ export const UpdatesView: React.FC<Props> = ({
         setRuntimeStatus(fresh);
         setRuntimeCheckError(null);
         onUpdateAlertPatch({
-          runtimeUpdate: Boolean(fresh.bundledExists && fresh.updateAvailable),
+          runtimeUpdate: Boolean(
+            fresh.bundledExists && fresh.updateAvailable && !fresh.downgradeBlocked
+          ),
         });
       } catch (refreshErr) {
         if (!isMountedRef.current) return;
@@ -951,7 +967,11 @@ export const UpdatesView: React.FC<Props> = ({
     locally_modified_before_delete: c.modified,
   };
   const planModeMeta = enhancedPlan
-    ? getPlanModeMeta(enhancedPlan.mode, t)
+    ? getPlanModeMeta(
+        enhancedPlan.mode,
+        t,
+        isStaleCacheFeed(enhancedCheck?.releaseFeed)
+      )
     : null;
 
   return (
@@ -1629,6 +1649,11 @@ export const UpdatesView: React.FC<Props> = ({
                       {t.updates.launcherUpdateAvailable}: v
                       {launcherCheck.manifest.version}
                     </Badge>
+                  ) : isStaleCacheFeed(launcherCheck.releaseFeed) ? (
+                    <Badge tone="warn">
+                      <AlertTriangle className="w-3 h-3" />
+                      {t.updates.launcherMatchesStaleCache}
+                    </Badge>
                   ) : (
                     <Badge tone="success">
                       <CheckCircle2 className="w-3 h-3" />
@@ -1763,9 +1788,19 @@ export const UpdatesView: React.FC<Props> = ({
                   )}
 
                   {runtimeStatus.bundledExists &&
-                    (runtimeStatus.updateAvailable ? (
+                    (runtimeStatus.downgradeBlocked ? (
+                      <Badge tone="warn">
+                        <AlertTriangle className="w-3 h-3" />
+                        {t.updates.runtimeDowngradeBlocked}
+                      </Badge>
+                    ) : runtimeStatus.updateAvailable ? (
                       <Badge tone="accent">
                         {t.updates.runtimeUpdateAvailable}
+                      </Badge>
+                    ) : isStaleCacheFeed(runtimeStatus.releaseFeed) ? (
+                      <Badge tone="warn">
+                        <AlertTriangle className="w-3 h-3" />
+                        {t.updates.runtimeMatchesStaleCache}
                       </Badge>
                     ) : (
                       <Badge tone="success">
@@ -1802,6 +1837,18 @@ export const UpdatesView: React.FC<Props> = ({
             )}
 
             <ReleaseFeedNotices feed={runtimeStatus?.releaseFeed} t={t} />
+
+            {runtimeStatus?.downgradeBlocked && (
+              <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-2 text-[12px] flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  {t.updates.downgradeBlockedWarn}
+                  {runtimeStatus.installedBuildId != null
+                    ? ` (#${runtimeStatus.installedBuildId} → #${runtimeStatus.latestBuildId})`
+                    : ""}
+                </span>
+              </div>
+            )}
 
             {runtimeStatus?.targetCoreCompatibilityWarning && (
               <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-3 py-2 text-[12px] flex items-start gap-2">
@@ -1855,7 +1902,8 @@ export const UpdatesView: React.FC<Props> = ({
                   anyUpdaterBusy ||
                   gameRunning ||
                   mirrorInvalid ||
-                  !runtimeStatus
+                  !runtimeStatus ||
+                  Boolean(runtimeStatus.downgradeBlocked)
                 }
                 onClick={handleInstallOrUpdateRuntime}
                 className="fluent-btn-primary h-9 px-4 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"

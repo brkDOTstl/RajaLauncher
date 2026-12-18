@@ -21,7 +21,7 @@ import {
   ChevronUp,
 } from "lucide-react";
 import { api } from "../api";
-import { formatUpdaterError, parseGitHubRateLimitError } from "../updateFeed";
+import { formatUpdaterError, parseGitHubRateLimitError, releaseFeedNotices } from "../updateFeed";
 import { useCoreCapabilities } from "../hooks/useCoreCapabilities";
 import {
   Badge,
@@ -43,16 +43,6 @@ import {
   type UpdaterProgressEvent,
   type WasapiMode,
 } from "../types";
-
-const bundledStatusCache = new Map<string, BundledRuntimeStatusResult>();
-
-function makeBundledCacheKey(
-  gameDir: string,
-  selectedCoreJar: string | null | undefined,
-  bundledExists: boolean
-): string {
-  return `${gameDir.toLowerCase()}|${(selectedCoreJar ?? "").toLowerCase()}|${bundledExists ? "1" : "0"}`;
-}
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -152,17 +142,13 @@ export const RuntimeView: React.FC<Props> = ({
     () => scan?.runtimes.find((rt) => rt.source === "bundled") ?? null,
     [scan?.runtimes]
   );
+  const hasScan = Boolean(scan);
   const bundledExists = Boolean(bundledRuntime?.exists);
-  const cacheKey = makeBundledCacheKey(
-    instance.gameDir,
-    instance.selectedCoreJar,
-    bundledExists
-  );
+  const bundledHomeDir = bundledRuntime?.homeDir ?? "";
+  const bundledJavaVersion = bundledRuntime?.version ?? "";
 
   const [bundledStatus, setBundledStatus] =
-    React.useState<BundledRuntimeStatusResult | null>(() =>
-      scan ? bundledStatusCache.get(cacheKey) ?? null : null
-    );
+    React.useState<BundledRuntimeStatusResult | null>(null);
   const [checkingStatus, setCheckingStatus] = React.useState(false);
   const [checkError, setCheckError] = React.useState<string | null>(null);
   const [retryNonce, setRetryNonce] = React.useState(0);
@@ -190,7 +176,6 @@ export const RuntimeView: React.FC<Props> = ({
 
   React.useEffect(() => {
     const onExternalUpdate = () => {
-      bundledStatusCache.clear();
       setRetryNonce((n) => n + 1);
     };
     window.addEventListener("raja:bundled-runtime-updated", onExternalUpdate);
@@ -201,18 +186,11 @@ export const RuntimeView: React.FC<Props> = ({
       );
   }, []);
 
+  // Re-evaluate local bundled runtime state on every mount/rescan/update; Rust caches the
+  // remote release feed (TTL + dedupe) so this adds zero extra GitHub API requests while
+  // never resurrecting stale badges after an upgrade performed on another tab.
   React.useEffect(() => {
-    if (!scan) return;
-    const cached = bundledStatusCache.get(cacheKey);
-    if (cached) {
-      setBundledStatus(cached);
-      setCheckError(null);
-      setCheckingStatus(false);
-      onRuntimeAlertChangeRef.current?.(
-        Boolean(cached.bundledExists && cached.updateAvailable)
-      );
-      return;
-    }
+    if (!hasScan) return;
     let cancelled = false;
     const forceRefresh = forceRefreshNextRef.current;
     forceRefreshNextRef.current = false;
@@ -228,10 +206,9 @@ export const RuntimeView: React.FC<Props> = ({
       )
       .then((res) => {
         if (cancelled) return;
-        bundledStatusCache.set(cacheKey, res);
         setBundledStatus(res);
         onRuntimeAlertChangeRef.current?.(
-          Boolean(res.bundledExists && res.updateAvailable)
+          Boolean(res.bundledExists && res.updateAvailable && !res.downgradeBlocked)
         );
       })
       .catch((err) => {
@@ -244,14 +221,21 @@ export const RuntimeView: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [scan, cacheKey, instance.gameDir, instance.selectedCoreJar, retryNonce]);
+  }, [
+    hasScan,
+    instance.gameDir,
+    instance.selectedCoreJar,
+    bundledExists,
+    bundledHomeDir,
+    bundledJavaVersion,
+    retryNonce,
+  ]);
 
   const trimmedMirror = mirrorUrl.trim();
   const mirrorInvalid =
     trimmedMirror.length > 0 && !trimmedMirror.startsWith("https://");
 
   const handleRetryStatusCheck = () => {
-    bundledStatusCache.delete(cacheKey);
     forceRefreshNextRef.current = true;
     setRetryNonce((n) => n + 1);
   };
@@ -260,6 +244,7 @@ export const RuntimeView: React.FC<Props> = ({
     if (
       gameRunning ||
       !bundledStatus ||
+      bundledStatus.downgradeBlocked ||
       checkingStatus ||
       downloadingRuntime ||
       mirrorInvalid
@@ -279,7 +264,6 @@ export const RuntimeView: React.FC<Props> = ({
         mirrorBaseUrl: trimmedMirror || null,
         allowUpdateExisting: false,
       });
-      bundledStatusCache.clear();
       onRuntimeAlertChangeRef.current?.(false);
       onClearRuntimeProgress();
       await onRescan();
@@ -471,6 +455,30 @@ export const RuntimeView: React.FC<Props> = ({
 
                   {isBundled && !rt.exists && (
                     <div className="px-3.5 pb-3.5 pt-2.5 border-t border-[var(--border-subtle)] space-y-2.5">
+                      {bundledStatus?.downgradeBlocked && (
+                        <div className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span className="leading-snug">
+                            {t.updates.runtimeDowngradeBlocked}
+                            {bundledStatus.installedBuildId != null
+                              ? ` (#${bundledStatus.installedBuildId} → #${bundledStatus.latestBuildId})`
+                              : ""}
+                          </span>
+                        </div>
+                      )}
+
+                      {releaseFeedNotices(bundledStatus?.releaseFeed, t).map(
+                        (notice) => (
+                          <div
+                            key={notice}
+                            className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span className="leading-snug">{notice}</span>
+                          </div>
+                        )
+                      )}
+
                       {bundledStatus?.targetCoreCompatibilityWarning && (
                         <div className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2">
                           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -613,6 +621,7 @@ export const RuntimeView: React.FC<Props> = ({
                               disabled={
                                 gameRunning ||
                                 !bundledStatus ||
+                                Boolean(bundledStatus.downgradeBlocked) ||
                                 checkingStatus ||
                                 downloadingRuntime ||
                                 mirrorInvalid
@@ -631,7 +640,10 @@ export const RuntimeView: React.FC<Props> = ({
 
                   {isBundled &&
                     rt.exists &&
-                    (installWarning || bundledStatus?.updateAvailable) && (
+                    (installWarning ||
+                      bundledStatus?.downgradeBlocked ||
+                      bundledStatus?.updateAvailable ||
+                      releaseFeedNotices(bundledStatus?.releaseFeed, t).length > 0) && (
                       <div className="px-3.5 pb-3 pt-2 border-t border-[var(--border-subtle)] space-y-2">
                         {installWarning && (
                           <div className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2">
@@ -641,7 +653,30 @@ export const RuntimeView: React.FC<Props> = ({
                             </span>
                           </div>
                         )}
-                        {bundledStatus?.updateAvailable && (
+                        {bundledStatus?.downgradeBlocked && (
+                          <div className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <span className="leading-snug">
+                              {t.updates.runtimeDowngradeBlocked}
+                              {bundledStatus.installedBuildId != null
+                                ? ` (#${bundledStatus.installedBuildId} → #${bundledStatus.latestBuildId})`
+                                : ""}
+                            </span>
+                          </div>
+                        )}
+                        {releaseFeedNotices(bundledStatus?.releaseFeed, t).map(
+                          (notice) => (
+                            <div
+                              key={notice}
+                              className="rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-2.5 py-2 text-[11.5px] flex items-start gap-2"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                              <span className="leading-snug">{notice}</span>
+                            </div>
+                          )
+                        )}
+                        {bundledStatus?.updateAvailable &&
+                          !bundledStatus.downgradeBlocked && (
                           <div className="flex items-center justify-between gap-2 text-[11.5px]">
                             <span className="text-[var(--accent-text)] font-medium truncate">
                               {t.runtime.bundledUpdateAvailable}:{" "}

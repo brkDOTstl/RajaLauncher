@@ -377,7 +377,9 @@ export default function App() {
     api
       .checkBundledRuntimeStatus(gameDir, selectedCoreJar, false)
       .then((res) => {
-        const rtUpd = Boolean(res.bundledExists && res.updateAvailable);
+        const rtUpd = Boolean(
+          res.bundledExists && res.updateAvailable && !res.downgradeBlocked
+        );
         if ((bgCompEpochRef.current.get(rtCompKey) ?? 0) !== rtEpoch) return;
         const prev = bgInstanceStatusCacheRef.current.get(bgKey) ?? {
           gameUpdate: false,

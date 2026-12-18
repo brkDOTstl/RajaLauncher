@@ -55,6 +55,13 @@ export function formatUpdaterError(err: unknown, t: Translations): string {
   return fill(t.updates.githubRateLimited, resumeVars(limit.resumeAt));
 }
 
+/** True when check metadata came from an expired cache during a GitHub API rate limit. */
+export function isStaleCacheFeed(
+  feed: ReleaseFeedInfo | null | undefined
+): boolean {
+  return feed?.source === "staleCache";
+}
+
 /** Localized notices for results served from a stale cache / manifest fallback. */
 export function releaseFeedNotices(
   feed: ReleaseFeedInfo | null | undefined,
