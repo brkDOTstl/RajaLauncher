@@ -31,6 +31,7 @@ import {
 } from "../components/ui";
 import { launcherCopy } from "../i18n/launcher";
 import type { Translations } from "../i18n";
+import { formatUpdaterError, releaseFeedNotices } from "../updateFeed";
 import {
   hasEnhancedCoreOrDepsUpdate,
   type BundledRuntimeStatusResult,
@@ -42,6 +43,7 @@ import {
   type InstalledEnhancedState,
   type Language,
   type LauncherUpdateCheckResult,
+  type ReleaseFeedInfo,
   type StartupUpdateAlert,
   type UpdaterProgressEvent,
 } from "../types";
@@ -170,6 +172,28 @@ const ProgressPanel: React.FC<{
         />
       </div>
     </div>
+  );
+};
+
+/** Explains stale-cache / manifest-fallback results caused by the GitHub API rate limit. */
+const ReleaseFeedNotices: React.FC<{
+  feed?: ReleaseFeedInfo | null;
+  t: Translations;
+}> = ({ feed, t }) => {
+  const notices = releaseFeedNotices(feed, t);
+  if (notices.length === 0) return null;
+  return (
+    <>
+      {notices.map((notice) => (
+        <div
+          key={notice}
+          className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-3 py-2 text-[12px] flex items-start gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{notice}</span>
+        </div>
+      ))}
+    </>
   );
 };
 
@@ -492,7 +516,7 @@ export const UpdatesView: React.FC<Props> = ({
         setEnhancedPlan(null);
       }
     } catch (e) {
-      notify(String(e), true);
+      notify(formatUpdaterError(e, t), true);
     } finally {
       setCheckingEnhanced(false);
     }
@@ -708,7 +732,7 @@ export const UpdatesView: React.FC<Props> = ({
       setLauncherCheck(res);
       onUpdateAlertPatch({ launcherUpdate: Boolean(res.updateAvailable) });
     } catch (e) {
-      notify(String(e), true);
+      notify(formatUpdaterError(e, t), true);
     } finally {
       setCheckingLauncher(false);
     }
@@ -740,7 +764,7 @@ export const UpdatesView: React.FC<Props> = ({
     }
   };
 
-  const handleCheckRuntimeUpdate = useCallback(async () => {
+  const handleCheckRuntimeUpdate = useCallback(async (forceRefresh = false) => {
     if (checkingRuntimeRef.current || installingRuntimeRef.current) return;
     const keyAtStart = runtimeCheckKeyRef.current;
     const seq = ++runtimeCheckSeqRef.current;
@@ -752,7 +776,8 @@ export const UpdatesView: React.FC<Props> = ({
       const res = await api.checkBundledRuntimeStatus(
         activeInstance?.gameDir ?? null,
         activeInstance?.selectedCoreJar ?? null,
-        includePrerelease
+        includePrerelease,
+        forceRefresh
       );
       if (
         !isMountedRef.current ||
@@ -773,7 +798,7 @@ export const UpdatesView: React.FC<Props> = ({
       ) {
         return;
       }
-      const msg = String(e);
+      const msg = formatUpdaterError(e, t);
       setRuntimeStatus(null);
       setRuntimeCheckError(msg);
       notify(msg, true);
@@ -792,6 +817,7 @@ export const UpdatesView: React.FC<Props> = ({
     activeInstance?.selectedCoreJar,
     includePrerelease,
     notify,
+    t,
   ]);
 
   useEffect(() => {
@@ -907,7 +933,7 @@ export const UpdatesView: React.FC<Props> = ({
         if (!isMountedRef.current) return;
         setRuntimeStatus(optimisticStatus);
         setRuntimeCheckError(
-          `${t.updates.runtimeInstalledOnlineCheckFailed} (${String(refreshErr)})`
+          `${t.updates.runtimeInstalledOnlineCheckFailed} (${formatUpdaterError(refreshErr, t)})`
         );
       }
     } catch (e) {
@@ -1244,6 +1270,7 @@ export const UpdatesView: React.FC<Props> = ({
               </div>
 
               {/* Blocking version / downgrade checks */}
+              <ReleaseFeedNotices feed={enhancedCheck.releaseFeed} t={t} />
               {(enhancedPlan?.launcherTooOld || enhancedCheck.launcherTooOld) && (
                 <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3.5 py-2.5 text-[12px] flex items-center gap-2">
                   <ShieldAlert className="w-4 h-4 shrink-0" />
@@ -1630,6 +1657,8 @@ export const UpdatesView: React.FC<Props> = ({
                 )}
               </div>
 
+              <ReleaseFeedNotices feed={launcherCheck.releaseFeed} t={t} />
+
               {launcherCheck.manifest.notes && (
                 <pre className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-[11.5px] text-[var(--text-secondary)] whitespace-pre-wrap max-h-36 overflow-y-auto font-sans leading-relaxed">
                   {launcherCheck.manifest.notes}
@@ -1772,6 +1801,8 @@ export const UpdatesView: React.FC<Props> = ({
               </div>
             )}
 
+            <ReleaseFeedNotices feed={runtimeStatus?.releaseFeed} t={t} />
+
             {runtimeStatus?.targetCoreCompatibilityWarning && (
               <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-text)] px-3 py-2 text-[12px] flex items-start gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -1803,7 +1834,7 @@ export const UpdatesView: React.FC<Props> = ({
               <button
                 type="button"
                 disabled={anyUpdaterBusy}
-                onClick={handleCheckRuntimeUpdate}
+                onClick={() => void handleCheckRuntimeUpdate(Boolean(runtimeCheckError))}
                 className="fluent-btn-secondary h-9 px-3.5 rounded-[7px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
               >
                 <RefreshCw

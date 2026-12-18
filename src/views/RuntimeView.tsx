@@ -21,6 +21,7 @@ import {
   ChevronUp,
 } from "lucide-react";
 import { api } from "../api";
+import { formatUpdaterError, parseGitHubRateLimitError } from "../updateFeed";
 import { useCoreCapabilities } from "../hooks/useCoreCapabilities";
 import {
   Badge,
@@ -165,6 +166,8 @@ export const RuntimeView: React.FC<Props> = ({
   const [checkingStatus, setCheckingStatus] = React.useState(false);
   const [checkError, setCheckError] = React.useState<string | null>(null);
   const [retryNonce, setRetryNonce] = React.useState(0);
+  // Explicit "retry" bypasses the backend release-feed TTL (still conditional + deduped).
+  const forceRefreshNextRef = React.useRef(false);
 
   const [downloadingRuntime, setDownloadingRuntime] = React.useState(false);
   const [cancellingDownload, setCancellingDownload] = React.useState(false);
@@ -211,6 +214,8 @@ export const RuntimeView: React.FC<Props> = ({
       return;
     }
     let cancelled = false;
+    const forceRefresh = forceRefreshNextRef.current;
+    forceRefreshNextRef.current = false;
     setCheckingStatus(true);
     setCheckError(null);
     setBundledStatus(null);
@@ -218,7 +223,8 @@ export const RuntimeView: React.FC<Props> = ({
       .checkBundledRuntimeStatus(
         instance.gameDir,
         instance.selectedCoreJar ?? null,
-        false
+        false,
+        forceRefresh
       )
       .then((res) => {
         if (cancelled) return;
@@ -246,6 +252,7 @@ export const RuntimeView: React.FC<Props> = ({
 
   const handleRetryStatusCheck = () => {
     bundledStatusCache.delete(cacheKey);
+    forceRefreshNextRef.current = true;
     setRetryNonce((n) => n + 1);
   };
 
@@ -560,8 +567,10 @@ export const RuntimeView: React.FC<Props> = ({
                             </div>
                           ) : checkError ? (
                             <div className="text-[var(--danger-text)] flex flex-wrap items-center gap-1.5">
-                              <span className="truncate" title={checkError}>
-                                {t.runtime.bundledCheckFailed}
+                              <span className="truncate" title={formatUpdaterError(checkError, t)}>
+                                {parseGitHubRateLimitError(checkError)
+                                  ? formatUpdaterError(checkError, t)
+                                  : t.runtime.bundledCheckFailed}
                               </span>
                               <button
                                 type="button"

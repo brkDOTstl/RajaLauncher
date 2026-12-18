@@ -820,6 +820,16 @@ export interface EnhancedUpdateCheckResult {
   assetUrls: EnhancedAssetUrls;
   releaseNotes?: string | null;
   releaseHtmlUrl: string;
+  releaseFeed?: ReleaseFeedInfo;
+}
+
+/** Where the remote release metadata of a check result came from. */
+export interface ReleaseFeedInfo {
+  source: "network" | "cache" | "notModified" | "staleCache" | "manifestFallback" | string;
+  fetchedAt?: number | null;
+  rateLimited: boolean;
+  rateLimitResumeAt?: number | null;
+  prereleaseNotChecked: boolean;
 }
 
 export interface InstallConflict {
@@ -882,6 +892,7 @@ export interface LauncherUpdateCheckResult {
   manifest: LauncherManifest;
   assetUrl: string;
   releaseHtmlUrl: string;
+  releaseFeed?: ReleaseFeedInfo;
 }
 
 export interface LauncherSelfUpdateResult {
@@ -910,6 +921,7 @@ export interface BundledRuntimeStatusResult {
   targetCoreConfigJavaMajor: number | null;
   targetCoreRequiresJavafxWeb: boolean;
   targetCoreCompatibilityWarning: string | null;
+  releaseFeed?: ReleaseFeedInfo;
 }
 
 export interface StandaloneRuntimeInstallResult {

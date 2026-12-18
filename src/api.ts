@@ -754,11 +754,13 @@ export const api = {
       : Promise.resolve(null),
   checkEnhancedUpdate: (
     gameDir: string | null,
-    includePrerelease: boolean
+    includePrerelease: boolean,
+    forceRefresh = false
   ): Promise<EnhancedUpdateCheckResult> =>
     invoke<EnhancedUpdateCheckResult>("check_enhanced_update_cmd", {
       gameDir,
       includePrerelease,
+      forceRefresh,
     }),
   planEnhancedUpdate: (
     gameDir: string,
@@ -789,10 +791,12 @@ export const api = {
       ? invoke<boolean>("recover_enhanced_transaction_cmd", { gameDir })
       : Promise.resolve(false),
   checkLauncherUpdate: (
-    includePrerelease: boolean
+    includePrerelease: boolean,
+    forceRefresh = false
   ): Promise<LauncherUpdateCheckResult> =>
     invoke<LauncherUpdateCheckResult>("check_launcher_update_cmd", {
       includePrerelease,
+      forceRefresh,
     }),
   applyLauncherSelfUpdate: (params: {
     manifest: LauncherManifest;
@@ -803,7 +807,8 @@ export const api = {
   checkBundledRuntimeStatus: (
     gameDir: string | null,
     selectedCoreJar: string | null,
-    includePrerelease: boolean
+    includePrerelease: boolean,
+    forceRefresh = false
   ): Promise<BundledRuntimeStatusResult> => {
     if (!isTauriEnv()) {
       const bundledRt = mockScan.runtimes.find((r) => r.source === "bundled");
@@ -878,6 +883,7 @@ export const api = {
       gameDir: gameDir ?? null,
       selectedCoreJar: selectedCoreJar ?? null,
       includePrerelease,
+      forceRefresh,
     });
   },
   installBundledRuntime: (params: {

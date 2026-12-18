@@ -538,6 +538,10 @@ const zh = {
     alertRuntimeOnly: "发现 Java 运行环境可用更新",
     alertTabAvailable: "有可用更新",
     runtimeInstalledOnlineCheckFailed: "运行环境已在本地安装就绪，但刷新在线版本信息失败",
+    githubRateLimited: "GitHub API 访问次数已达上限，约 {minutes} 分钟后恢复（{time}）。",
+    feedStaleNotice: "GitHub API 访问次数已达上限，当前显示的是缓存的版本信息（约 {minutes} 分钟后恢复，{time}）。",
+    feedFallbackNotice: "GitHub API 访问次数已达上限，已改用发布页的最新正式版清单（约 {minutes} 分钟后恢复，{time}）。",
+    prereleaseNotCheckedNotice: "本次未检查预发布版本：GitHub API 受限期间只能读取最新正式版。",
   },
 };
 
@@ -1066,6 +1070,10 @@ const ja: typeof zh = {
     alertRuntimeOnly: "Java ランタイムの更新があります",
     alertTabAvailable: "更新が利用可能",
     runtimeInstalledOnlineCheckFailed: "ランタイムはローカルに導入されましたが、オンラインの更新確認に失敗しました",
+    githubRateLimited: "GitHub API の利用回数が上限に達しました。約 {minutes} 分後（{time}）に回復します。",
+    feedStaleNotice: "GitHub API の利用回数が上限に達したため、キャッシュ済みのリリース情報を表示しています（約 {minutes} 分後、{time} に回復）。",
+    feedFallbackNotice: "GitHub API の利用回数が上限に達したため、リリースページの最新安定版マニフェストを使用しています（約 {minutes} 分後、{time} に回復）。",
+    prereleaseNotCheckedNotice: "今回はプレリリースを確認していません。GitHub API の制限中は最新の安定版のみ取得できます。",
   },
 };
 
@@ -1594,6 +1602,10 @@ const en: typeof zh = {
     alertRuntimeOnly: "Java runtime update available",
     alertTabAvailable: "Update available",
     runtimeInstalledOnlineCheckFailed: "Runtime installed locally, but failed to refresh online status",
+    githubRateLimited: "GitHub API rate limit reached. It resets in about {minutes} min ({time}).",
+    feedStaleNotice: "GitHub API rate limit reached. Showing cached release info (resets in about {minutes} min, {time}).",
+    feedFallbackNotice: "GitHub API rate limit reached. Using the latest stable manifest from the release page (resets in about {minutes} min, {time}).",
+    prereleaseNotCheckedNotice: "Prereleases were not checked: only the latest stable release can be read while the GitHub API is rate limited.",
   },
 };
 

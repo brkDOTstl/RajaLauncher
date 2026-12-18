@@ -267,6 +267,8 @@ pub struct BundledRuntimeStatusResult {
     pub target_core_config_java_major: Option<u16>,
     pub target_core_requires_javafx_web: bool,
     pub target_core_compatibility_warning: Option<String>,
+    #[serde(default)]
+    pub release_feed: ReleaseFeedInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +356,30 @@ pub struct EnhancedUpdateCheckResult {
     pub asset_urls: EnhancedAssetUrls,
     pub release_notes: Option<String>,
     pub release_html_url: String,
+    #[serde(default)]
+    pub release_feed: ReleaseFeedInfo,
+}
+
+/// Describes where the remote release metadata behind a check result came from, so the UI
+/// can explain stale/fallback data instead of surfacing raw GitHub API errors.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseFeedInfo {
+    /// `network` | `cache` | `notModified` | `staleCache` | `manifestFallback`
+    #[serde(default)]
+    pub source: String,
+    /// Unix seconds when the release list used for this result was last confirmed by GitHub.
+    #[serde(default)]
+    pub fetched_at: Option<i64>,
+    /// True when the GitHub API was rate limited and stale/fallback data was served instead.
+    #[serde(default)]
+    pub rate_limited: bool,
+    /// Unix seconds when the GitHub API rate limit is expected to reset.
+    #[serde(default)]
+    pub rate_limit_resume_at: Option<i64>,
+    /// True when prereleases were requested but only the latest stable manifest could be read.
+    #[serde(default)]
+    pub prerelease_not_checked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,6 +452,8 @@ pub struct LauncherUpdateCheckResult {
     pub manifest: LauncherManifest,
     pub asset_url: String,
     pub release_html_url: String,
+    #[serde(default)]
+    pub release_feed: ReleaseFeedInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,6 +512,18 @@ impl EndpointConfig {
         #[cfg(not(test))]
         {
             false
+        }
+    }
+
+    /// Base URL for non-API GitHub web endpoints (e.g. `releases/latest/download/<asset>`),
+    /// which are not subject to the REST API rate limit. The official API host maps to
+    /// `https://github.com`; any other (test/mock) API base serves both from the same origin.
+    fn web_base_url(&self) -> String {
+        let api = self.api_base_url.trim_end_matches('/');
+        if api.eq_ignore_ascii_case("https://api.github.com") {
+            "https://github.com".to_string()
+        } else {
+            api.to_string()
         }
     }
 }
@@ -1220,6 +1260,481 @@ async fn fetch_json_official<T: serde::de::DeserializeOwned>(
 
     serde_json::from_slice::<T>(&buf)
         .map_err(|e| format!("Failed parsing JSON from {}: {}", url, e))
+}
+
+// === GitHub Release Feed Cache, Conditional Requests & Rate-Limit Handling ===
+//
+// Anonymous GitHub REST API access is limited to 60 requests/hour per IP. The game, runtime
+// and launcher tabs (plus the background startup checks) all need the releases list, so the
+// list is fetched at most once per repo per TTL window: concurrent callers share one
+// in-flight request (per-repo async lock), the result is cached in memory (and on disk in
+// production so restarts do not refetch), revalidation uses `If-None-Match`, and when the
+// API is rate limited a stale cache or the non-API `releases/latest/download/<manifest>`
+// URL is used instead. Only remote release metadata is cached; per-instance local state and
+// compatibility are recomputed by every caller.
+
+/// How long a fetched (or 304-confirmed) releases list is reused without contacting GitHub.
+const RELEASE_FEED_TTL_SECS: i64 = 10 * 60;
+/// Back-off used when a rate-limit response carries no usable reset hint.
+const RATE_LIMIT_MIN_BACKOFF_SECS: i64 = 60;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const RELEASE_FEED_CACHE_SCHEMA: u32 = 1;
+
+/// Machine-readable prefix of rate-limit errors returned to the frontend. It is followed by
+/// a compact JSON payload (`{"repo":"..","resumeAt":<unix secs>}`) and an English message.
+pub const GITHUB_RATE_LIMIT_ERROR_PREFIX: &str = "RAJA_GITHUB_RATE_LIMIT:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitHubRateLimit {
+    /// Unix seconds when API requests are expected to succeed again.
+    pub resume_at: i64,
+}
+
+fn header_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Classifies a GitHub API error response as a rate limit. Only 403/429 responses whose
+/// headers (`X-RateLimit-Remaining: 0`, `Retry-After`) or body explicitly signal a rate
+/// limit qualify (429 is "Too Many Requests" by definition). Ordinary 403 denials return
+/// `None` and keep surfacing as plain HTTP errors.
+pub fn classify_github_rate_limit(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+    now_unix: i64,
+) -> Option<GitHubRateLimit> {
+    if status != 403 && status != 429 {
+        return None;
+    }
+    let remaining_zero = header_value(headers, "x-ratelimit-remaining")
+        .map(|v| v == "0")
+        .unwrap_or(false);
+    let retry_after_raw = header_value(headers, "retry-after");
+    let retry_after_secs = retry_after_raw
+        .as_deref()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v >= 0);
+    let body_says_rate_limit = body.to_ascii_lowercase().contains("rate limit");
+    if !(remaining_zero || retry_after_raw.is_some() || body_says_rate_limit || status == 429) {
+        return None;
+    }
+    let reset = header_value(headers, "x-ratelimit-reset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0);
+    let resume_at = match (retry_after_secs, remaining_zero, reset) {
+        (Some(secs), _, _) => now_unix + secs,
+        (None, true, Some(reset_at)) => reset_at,
+        _ => now_unix + RATE_LIMIT_MIN_BACKOFF_SECS,
+    };
+    Some(GitHubRateLimit {
+        resume_at: resume_at.max(now_unix),
+    })
+}
+
+pub fn format_github_rate_limit_error(
+    repo: &str,
+    limit: &GitHubRateLimit,
+    fallback_error: Option<&str>,
+) -> String {
+    let payload = serde_json::json!({ "repo": repo, "resumeAt": limit.resume_at });
+    let resume = chrono::DateTime::<Utc>::from_timestamp(limit.resume_at, 0)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| limit.resume_at.to_string());
+    let mut msg = format!(
+        "{}{} GitHub API rate limit exceeded for {}; resets at {}",
+        GITHUB_RATE_LIMIT_ERROR_PREFIX, payload, repo, resume
+    );
+    if let Some(e) = fallback_error.filter(|e| !e.trim().is_empty()) {
+        msg.push_str(&format!(" (manifest fallback failed: {})", e));
+    }
+    msg
+}
+
+fn sha256_hex_of(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedReleaseList {
+    schema_version: u32,
+    url: String,
+    #[serde(default)]
+    etag: Option<String>,
+    fetched_at_ms: i64,
+    body: String,
+}
+
+struct ResolvedReleaseEntry {
+    /// SHA-256 of the release-list body the value was derived from (empty for fallbacks).
+    list_digest: String,
+    created_at_ms: i64,
+    value: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+#[derive(Default)]
+struct ReleaseFeedSlot {
+    list: Option<CachedReleaseList>,
+    disk_checked: bool,
+    rate_limit: Option<GitHubRateLimit>,
+    resolved: HashMap<String, ResolvedReleaseEntry>,
+}
+
+type ReleaseFeedSlotHandle = Arc<tokio::sync::Mutex<ReleaseFeedSlot>>;
+
+/// One slot per `api_base|owner/repo`, so the launcher and game repos never share data.
+fn release_feed_slot(key: &str) -> ReleaseFeedSlotHandle {
+    static SLOTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ReleaseFeedSlotHandle>>> =
+        std::sync::OnceLock::new();
+    let map = SLOTS.get_or_init(Default::default);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entry(key.to_string()).or_default().clone()
+}
+
+/// On-disk cache location (launcher data dir) for the official endpoints only.
+fn release_feed_cache_file(repo: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let _ = repo;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let data_file = storage::data_file_path();
+        let safe: String = repo
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+            .collect();
+        Some(
+            data_file
+                .parent()?
+                .join("cache")
+                .join(format!("github-releases-{}.json", safe)),
+        )
+    }
+}
+
+fn load_release_list_cache_file(path: &Path, expected_url: &str) -> Option<CachedReleaseList> {
+    let raw = fs::read(path).ok()?;
+    if raw.len() > MAX_MANIFEST_BYTES * 2 {
+        return None;
+    }
+    let entry: CachedReleaseList = serde_json::from_slice(&raw).ok()?;
+    if entry.schema_version != RELEASE_FEED_CACHE_SCHEMA || entry.url != expected_url {
+        return None;
+    }
+    serde_json::from_str::<Vec<GitHubRelease>>(&entry.body).ok()?;
+    Some(entry)
+}
+
+fn save_release_list_cache_file(path: &Path, entry: &CachedReleaseList) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create cache dir {}: {}", parent.display(), e))?;
+    }
+    write_json_atomic(path, entry)
+}
+
+enum ReleaseListFetch {
+    Modified { etag: Option<String>, body: String },
+    NotModified,
+}
+
+enum ReleaseListFetchError {
+    RateLimited(GitHubRateLimit),
+    Other(String),
+}
+
+async fn read_body_capped(
+    resp: &mut reqwest::Response,
+    cap: usize,
+    truncate: bool,
+    url: &str,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading response from {}: {}", url, e))?
+    {
+        if buf.len() + chunk.len() > cap {
+            if truncate {
+                let room = cap - buf.len();
+                buf.extend_from_slice(&chunk[..room]);
+                break;
+            }
+            return Err(format!("Response from {} exceeded max manifest size", url));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn fetch_release_list_conditional(
+    client: &reqwest::Client,
+    url: &str,
+    etag: Option<&str>,
+    allow_test_http: bool,
+) -> Result<ReleaseListFetch, ReleaseListFetchError> {
+    let parsed = validate_official_url(url, allow_test_http).map_err(ReleaseListFetchError::Other)?;
+    let mut req = client
+        .get(parsed)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(tag) = etag {
+        req = req.header("If-None-Match", tag);
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| ReleaseListFetchError::Other(format!("HTTP request failed for {}: {}", url, e)))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED && etag.is_some() {
+        return Ok(ReleaseListFetch::NotModified);
+    }
+    let headers = resp.headers().clone();
+    if !status.is_success() {
+        let body = read_body_capped(&mut resp, MAX_ERROR_BODY_BYTES, true, url)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&body);
+        if let Some(limit) =
+            classify_github_rate_limit(status.as_u16(), &headers, &body, Utc::now().timestamp())
+        {
+            return Err(ReleaseListFetchError::RateLimited(limit));
+        }
+        return Err(ReleaseListFetchError::Other(format!("HTTP {} from {}", status, url)));
+    }
+    let bytes = read_body_capped(&mut resp, MAX_MANIFEST_BYTES, false, url)
+        .await
+        .map_err(ReleaseListFetchError::Other)?;
+    let body = String::from_utf8(bytes).map_err(|e| {
+        ReleaseListFetchError::Other(format!("Response from {} is not UTF-8: {}", url, e))
+    })?;
+    serde_json::from_str::<Vec<GitHubRelease>>(&body).map_err(|e| {
+        ReleaseListFetchError::Other(format!("Failed parsing JSON from {}: {}", url, e))
+    })?;
+    Ok(ReleaseListFetch::Modified {
+        etag: header_value(&headers, "etag"),
+        body,
+    })
+}
+
+struct ReleaseFeedRequest<'a> {
+    endpoints: &'a EndpointConfig,
+    repo: &'a str,
+    /// Distinguishes derived values computed from the same list (e.g. prerelease on/off).
+    resolve_key: String,
+    include_prerelease: bool,
+    /// Explicit user retry: bypass the TTL (still conditional, still deduped).
+    force_refresh: bool,
+}
+
+/// Returns the remote release selected by `resolve` from the (cached) releases list of
+/// `req.repo`, or, if the API is rate limited and nothing is cached, the value produced by
+/// `fallback` (non-API latest stable manifest). All callers for the same repo are
+/// serialized on one async lock, so concurrent tabs share a single network round-trip.
+async fn resolve_release_feed<T, R, RFut, F, FFut>(
+    client: &reqwest::Client,
+    req: ReleaseFeedRequest<'_>,
+    resolve: R,
+    fallback: F,
+) -> Result<(T, ReleaseFeedInfo), String>
+where
+    T: Clone + Send + Sync + 'static,
+    R: FnOnce(Vec<GitHubRelease>) -> RFut,
+    RFut: std::future::Future<Output = Result<T, String>>,
+    F: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = Result<T, String>>,
+{
+    let allow_test_http = req.endpoints.allows_test_http();
+    let api_base = req.endpoints.api_base_url.trim_end_matches('/');
+    let url = format!("{}/repos/{}/releases?per_page=20", api_base, req.repo);
+    let slot_handle = release_feed_slot(&format!("{}|{}", api_base, req.repo));
+    let call_started_ms = Utc::now().timestamp_millis();
+    let mut slot = slot_handle.lock().await;
+
+    let disk_path = if allow_test_http {
+        None
+    } else {
+        release_feed_cache_file(req.repo)
+    };
+    if !slot.disk_checked {
+        slot.disk_checked = true;
+        if slot.list.is_none() {
+            if let Some(p) = &disk_path {
+                slot.list = load_release_list_cache_file(p, &url);
+            }
+        }
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    let now = now_ms / 1000;
+    let ttl_ms = RELEASE_FEED_TTL_SECS * 1000;
+    let list_fresh = slot
+        .list
+        .as_ref()
+        .map(|l| {
+            if req.force_refresh {
+                // Only reuse a list that some other caller fetched while we were waiting.
+                l.fetched_at_ms >= call_started_ms
+            } else {
+                (0..ttl_ms).contains(&(now_ms - l.fetched_at_ms))
+            }
+        })
+        .unwrap_or(false);
+
+    let mut info = ReleaseFeedInfo::default();
+    let mut rate_limited: Option<GitHubRateLimit> = None;
+
+    if list_fresh {
+        info.source = "cache".to_string();
+    } else if let Some(limit) = slot.rate_limit.filter(|l| l.resume_at > now) {
+        // Still inside a known rate-limit window: don't spend another request.
+        rate_limited = Some(limit);
+    } else {
+        let etag = slot.list.as_ref().and_then(|l| l.etag.clone());
+        match fetch_release_list_conditional(client, &url, etag.as_deref(), allow_test_http).await {
+            Ok(ReleaseListFetch::Modified { etag, body }) => {
+                slot.rate_limit = None;
+                slot.list = Some(CachedReleaseList {
+                    schema_version: RELEASE_FEED_CACHE_SCHEMA,
+                    url: url.clone(),
+                    etag,
+                    fetched_at_ms: Utc::now().timestamp_millis(),
+                    body,
+                });
+                info.source = "network".to_string();
+            }
+            Ok(ReleaseListFetch::NotModified) => {
+                slot.rate_limit = None;
+                if let Some(l) = slot.list.as_mut() {
+                    l.fetched_at_ms = Utc::now().timestamp_millis();
+                }
+                info.source = "notModified".to_string();
+            }
+            Err(ReleaseListFetchError::RateLimited(limit)) => {
+                slot.rate_limit = Some(limit);
+                rate_limited = Some(limit);
+            }
+            Err(ReleaseListFetchError::Other(e)) => return Err(e),
+        }
+        if !info.source.is_empty() {
+            if let (Some(p), Some(l)) = (&disk_path, slot.list.as_ref()) {
+                let _ = save_release_list_cache_file(p, l);
+            }
+        }
+    }
+
+    if let Some(limit) = rate_limited {
+        info.rate_limited = true;
+        info.rate_limit_resume_at = Some(limit.resume_at);
+        if slot.list.is_some() {
+            info.source = "staleCache".to_string();
+        } else {
+            info.source = "manifestFallback".to_string();
+            info.prerelease_not_checked = req.include_prerelease;
+            let fallback_key = format!("fallback|{}", req.resolve_key);
+            if !req.force_refresh {
+                if let Some(entry) = slot.resolved.get(&fallback_key) {
+                    if (0..ttl_ms).contains(&(now_ms - entry.created_at_ms)) {
+                        if let Some(v) = entry.value.downcast_ref::<T>() {
+                            info.fetched_at = Some(entry.created_at_ms / 1000);
+                            return Ok((v.clone(), info));
+                        }
+                    }
+                }
+            }
+            return match fallback().await {
+                Ok(value) => {
+                    info.fetched_at = Some(now);
+                    slot.resolved.insert(
+                        fallback_key,
+                        ResolvedReleaseEntry {
+                            list_digest: String::new(),
+                            created_at_ms: now_ms,
+                            value: Arc::new(value.clone()),
+                        },
+                    );
+                    Ok((value, info))
+                }
+                Err(e) => Err(format_github_rate_limit_error(req.repo, &limit, Some(&e))),
+            };
+        }
+    }
+
+    let list = slot
+        .list
+        .clone()
+        .ok_or_else(|| format!("Release list cache for {} is unexpectedly empty", req.repo))?;
+    info.fetched_at = Some(list.fetched_at_ms / 1000);
+    let digest = sha256_hex_of(list.body.as_bytes());
+    if let Some(entry) = slot.resolved.get(&req.resolve_key) {
+        if entry.list_digest == digest {
+            if let Some(v) = entry.value.downcast_ref::<T>() {
+                return Ok((v.clone(), info));
+            }
+        }
+    }
+    let releases: Vec<GitHubRelease> = serde_json::from_str(&list.body)
+        .map_err(|e| format!("Failed parsing JSON from {}: {}", url, e))?;
+    let value = resolve(releases).await?;
+    slot.resolved.insert(
+        req.resolve_key.clone(),
+        ResolvedReleaseEntry {
+            list_digest: digest,
+            created_at_ms: now_ms,
+            value: Arc::new(value.clone()),
+        },
+    );
+    Ok((value, info))
+}
+
+/// Rejects asset/tag strings that could escape the `releases/download/<tag>/<asset>` path.
+fn is_safe_release_path_segment(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s != "."
+        && s != ".."
+        && !s
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control())
+}
+
+fn release_download_url(
+    endpoints: &EndpointConfig,
+    repo: &str,
+    tag: &str,
+    asset: &str,
+    allow_test_http: bool,
+) -> Result<String, String> {
+    if !is_safe_release_path_segment(tag) || !is_safe_release_path_segment(asset) {
+        return Err(format!("Unsafe release tag/asset '{}' / '{}'", tag, asset));
+    }
+    let url = format!(
+        "{}/{}/releases/download/{}/{}",
+        endpoints.web_base_url(),
+        repo,
+        tag,
+        asset
+    );
+    validate_official_url(&url, allow_test_http)?;
+    Ok(url)
+}
+
+fn latest_release_manifest_url(endpoints: &EndpointConfig, repo: &str, manifest_asset: &str) -> String {
+    format!(
+        "{}/{}/releases/latest/download/{}",
+        endpoints.web_base_url(),
+        repo,
+        manifest_asset
+    )
 }
 
 // === Local File Hashing, Atomic Writes, and Lock Probes ===
@@ -1978,29 +2493,28 @@ pub fn rollback_last_enhanced_update(game_dir: &Path) -> Result<RollbackResult, 
 
 // === Release Enumeration ===
 
-pub async fn check_enhanced_update_with_endpoints(
-    game_dir: Option<&Path>,
+#[derive(Debug, Clone)]
+struct RemoteEnhancedRelease {
+    manifest: EnhancedManifest,
+    asset_urls: EnhancedAssetUrls,
+    release_notes: Option<String>,
+    release_html_url: String,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteLauncherRelease {
+    manifest: LauncherManifest,
+    asset_url: String,
+    release_html_url: String,
+}
+
+async fn select_enhanced_release(
+    client: &reqwest::Client,
+    releases: Vec<GitHubRelease>,
     include_prerelease: bool,
-    endpoints: &EndpointConfig,
-) -> Result<EnhancedUpdateCheckResult, String> {
-    let allow_test_http = endpoints.allows_test_http();
-    let client = build_http_client(30, None, allow_test_http)?;
-    let releases_url = format!(
-        "{}/repos/{}/releases?per_page=20",
-        endpoints.api_base_url.trim_end_matches('/'),
-        ENHANCED_REPO
-    );
-    let releases: Vec<GitHubRelease> =
-        fetch_json_official(&client, &releases_url, allow_test_http).await?;
-
-    struct Candidate {
-        manifest: EnhancedManifest,
-        asset_urls: EnhancedAssetUrls,
-        release_notes: Option<String>,
-        release_html_url: String,
-    }
-
-    let mut candidates: Vec<Candidate> = Vec::new();
+    allow_test_http: bool,
+) -> Result<RemoteEnhancedRelease, String> {
+    let mut candidates: Vec<RemoteEnhancedRelease> = Vec::new();
     let mut last_validation_err: Option<String> = None;
 
     for rel in releases {
@@ -2019,7 +2533,7 @@ pub async fn check_enhanced_update_with_endpoints(
         };
 
         let manifest: EnhancedManifest = match fetch_json_official(
-            &client,
+            client,
             &manifest_asset.browser_download_url,
             allow_test_http,
         )
@@ -2087,7 +2601,7 @@ pub async fn check_enhanced_update_with_endpoints(
             }
         };
 
-        candidates.push(Candidate {
+        candidates.push(RemoteEnhancedRelease {
             manifest,
             asset_urls: EnhancedAssetUrls {
                 core: core_url,
@@ -2110,14 +2624,92 @@ pub async fn check_enhanced_update_with_endpoints(
             .then_with(|| a.manifest.published_at.cmp(&b.manifest.published_at))
     });
 
-    let best = candidates.pop().ok_or_else(|| {
+    candidates.pop().ok_or_else(|| {
         last_validation_err.unwrap_or_else(|| {
             format!(
                 "No valid Enhanced release with '{}' found in {}",
                 ENHANCED_MANIFEST_ASSET, ENHANCED_REPO
             )
         })
-    })?;
+    })
+}
+
+/// Rate-limit fallback: reads the latest *stable* Enhanced manifest via the non-API
+/// `releases/latest/download/` URL. The manifest is fully validated (schema, channel,
+/// repo, platform, tag prefix, commit, component hashes/file lists); component archives
+/// are still SHA-256/size verified at download time exactly as on the API path.
+async fn enhanced_release_from_latest_manifest(
+    client: &reqwest::Client,
+    endpoints: &EndpointConfig,
+    allow_test_http: bool,
+) -> Result<RemoteEnhancedRelease, String> {
+    let url = latest_release_manifest_url(endpoints, ENHANCED_REPO, ENHANCED_MANIFEST_ASSET);
+    let manifest: EnhancedManifest = fetch_json_official(client, &url, allow_test_http).await?;
+    validate_enhanced_manifest(&manifest)?;
+    let asset_url = |asset: &str| {
+        release_download_url(endpoints, ENHANCED_REPO, &manifest.tag, asset, allow_test_http)
+    };
+    let asset_urls = EnhancedAssetUrls {
+        core: asset_url(&manifest.components.core.asset)?,
+        deps: asset_url(&manifest.components.deps.asset)?,
+        runtime: asset_url(&manifest.components.runtime.asset)?,
+    };
+    let release_html_url = format!(
+        "{}/{}/releases/tag/{}",
+        endpoints.web_base_url(),
+        ENHANCED_REPO,
+        manifest.tag
+    );
+    Ok(RemoteEnhancedRelease {
+        manifest,
+        asset_urls,
+        release_notes: None,
+        release_html_url,
+    })
+}
+
+async fn resolve_remote_enhanced_release(
+    client: &reqwest::Client,
+    include_prerelease: bool,
+    force_refresh: bool,
+    endpoints: &EndpointConfig,
+) -> Result<(RemoteEnhancedRelease, ReleaseFeedInfo), String> {
+    let allow_test_http = endpoints.allows_test_http();
+    resolve_release_feed(
+        client,
+        ReleaseFeedRequest {
+            endpoints,
+            repo: ENHANCED_REPO,
+            resolve_key: format!("enhanced|prerelease={}", include_prerelease),
+            include_prerelease,
+            force_refresh,
+        },
+        |releases| select_enhanced_release(client, releases, include_prerelease, allow_test_http),
+        || enhanced_release_from_latest_manifest(client, endpoints, allow_test_http),
+    )
+    .await
+}
+
+#[cfg(test)]
+pub async fn check_enhanced_update_with_endpoints(
+    game_dir: Option<&Path>,
+    include_prerelease: bool,
+    endpoints: &EndpointConfig,
+) -> Result<EnhancedUpdateCheckResult, String> {
+    check_enhanced_update_with_options(game_dir, include_prerelease, false, endpoints).await
+}
+
+pub async fn check_enhanced_update_with_options(
+    game_dir: Option<&Path>,
+    include_prerelease: bool,
+    force_refresh: bool,
+    endpoints: &EndpointConfig,
+) -> Result<EnhancedUpdateCheckResult, String> {
+    let allow_test_http = endpoints.allows_test_http();
+    let client = build_http_client(30, None, allow_test_http)?;
+    let (best, release_feed) =
+        resolve_remote_enhanced_release(&client, include_prerelease, force_refresh, endpoints)
+            .await?;
 
     let installed_state = match game_dir {
         Some(gd) => get_enhanced_install_state(gd)?,
@@ -2156,38 +2748,31 @@ pub async fn check_enhanced_update_with_endpoints(
         asset_urls: best.asset_urls,
         release_notes: best.release_notes,
         release_html_url: best.release_html_url,
+        release_feed,
     })
 }
 
 pub async fn check_enhanced_update(
     game_dir: Option<&Path>,
     include_prerelease: bool,
+    force_refresh: bool,
 ) -> Result<EnhancedUpdateCheckResult, String> {
-    check_enhanced_update_with_endpoints(game_dir, include_prerelease, &EndpointConfig::official())
-        .await
+    check_enhanced_update_with_options(
+        game_dir,
+        include_prerelease,
+        force_refresh,
+        &EndpointConfig::official(),
+    )
+    .await
 }
 
-pub async fn check_launcher_update_with_endpoints(
+async fn select_launcher_release(
+    client: &reqwest::Client,
+    releases: Vec<GitHubRelease>,
     include_prerelease: bool,
-    endpoints: &EndpointConfig,
-) -> Result<LauncherUpdateCheckResult, String> {
-    let allow_test_http = endpoints.allows_test_http();
-    let client = build_http_client(30, None, allow_test_http)?;
-    let releases_url = format!(
-        "{}/repos/{}/releases?per_page=20",
-        endpoints.api_base_url.trim_end_matches('/'),
-        LAUNCHER_REPO
-    );
-    let releases: Vec<GitHubRelease> =
-        fetch_json_official(&client, &releases_url, allow_test_http).await?;
-
-    struct Candidate {
-        manifest: LauncherManifest,
-        asset_url: String,
-        release_html_url: String,
-    }
-
-    let mut candidates: Vec<Candidate> = Vec::new();
+    allow_test_http: bool,
+) -> Result<RemoteLauncherRelease, String> {
+    let mut candidates: Vec<RemoteLauncherRelease> = Vec::new();
     let mut last_validation_err: Option<String> = None;
 
     for rel in releases {
@@ -2206,7 +2791,7 @@ pub async fn check_launcher_update_with_endpoints(
         };
 
         let manifest: LauncherManifest = match fetch_json_official(
-            &client,
+            client,
             &manifest_asset.browser_download_url,
             allow_test_http,
         )
@@ -2250,7 +2835,7 @@ pub async fn check_launcher_update_with_endpoints(
             continue;
         }
 
-        candidates.push(Candidate {
+        candidates.push(RemoteLauncherRelease {
             manifest,
             asset_url: exe_asset.browser_download_url.clone(),
             release_html_url: rel.html_url,
@@ -2263,14 +2848,82 @@ pub async fn check_launcher_update_with_endpoints(
             .then_with(|| a.manifest.published_at.cmp(&b.manifest.published_at))
     });
 
-    let best = candidates.pop().ok_or_else(|| {
+    candidates.pop().ok_or_else(|| {
         last_validation_err.unwrap_or_else(|| {
             format!(
                 "No valid Launcher release with '{}' found in {}",
                 LAUNCHER_MANIFEST_ASSET, LAUNCHER_REPO
             )
         })
-    })?;
+    })
+}
+
+/// Rate-limit fallback for the launcher repo: latest stable `launcher-manifest.json` via the
+/// non-API download URL. Repo/channel/platform/asset/size/sha256 format are validated and
+/// the tag must equal `v<version>` (as produced by the release workflow); the executable is
+/// still SHA-256/size verified when staged.
+async fn launcher_release_from_latest_manifest(
+    client: &reqwest::Client,
+    endpoints: &EndpointConfig,
+    allow_test_http: bool,
+) -> Result<RemoteLauncherRelease, String> {
+    let url = latest_release_manifest_url(endpoints, LAUNCHER_REPO, LAUNCHER_MANIFEST_ASSET);
+    let manifest: LauncherManifest = fetch_json_official(client, &url, allow_test_http).await?;
+    validate_launcher_manifest(&manifest)?;
+    if manifest.tag != format!("{}{}", LAUNCHER_TAG_PREFIX, manifest.version) {
+        return Err(format!(
+            "Launcher manifest tag '{}' does not match version '{}'",
+            manifest.tag, manifest.version
+        ));
+    }
+    let asset_url = release_download_url(
+        endpoints,
+        LAUNCHER_REPO,
+        &manifest.tag,
+        &manifest.asset,
+        allow_test_http,
+    )?;
+    let release_html_url = format!(
+        "{}/{}/releases/tag/{}",
+        endpoints.web_base_url(),
+        LAUNCHER_REPO,
+        manifest.tag
+    );
+    Ok(RemoteLauncherRelease {
+        manifest,
+        asset_url,
+        release_html_url,
+    })
+}
+
+#[cfg(test)]
+pub async fn check_launcher_update_with_endpoints(
+    include_prerelease: bool,
+    endpoints: &EndpointConfig,
+) -> Result<LauncherUpdateCheckResult, String> {
+    check_launcher_update_with_options(include_prerelease, false, endpoints).await
+}
+
+pub async fn check_launcher_update_with_options(
+    include_prerelease: bool,
+    force_refresh: bool,
+    endpoints: &EndpointConfig,
+) -> Result<LauncherUpdateCheckResult, String> {
+    let allow_test_http = endpoints.allows_test_http();
+    let client = build_http_client(30, None, allow_test_http)?;
+    let (best, release_feed) = resolve_release_feed(
+        &client,
+        ReleaseFeedRequest {
+            endpoints,
+            repo: LAUNCHER_REPO,
+            resolve_key: format!("launcher|prerelease={}", include_prerelease),
+            include_prerelease,
+            force_refresh,
+        },
+        |releases| select_launcher_release(&client, releases, include_prerelease, allow_test_http),
+        || launcher_release_from_latest_manifest(&client, endpoints, allow_test_http),
+    )
+    .await?;
 
     let current_version = get_launcher_version();
     let update_available =
@@ -2282,13 +2935,16 @@ pub async fn check_launcher_update_with_endpoints(
         manifest: best.manifest,
         asset_url: best.asset_url,
         release_html_url: best.release_html_url,
+        release_feed,
     })
 }
 
 pub async fn check_launcher_update(
     include_prerelease: bool,
+    force_refresh: bool,
 ) -> Result<LauncherUpdateCheckResult, String> {
-    check_launcher_update_with_endpoints(include_prerelease, &EndpointConfig::official()).await
+    check_launcher_update_with_options(include_prerelease, force_refresh, &EndpointConfig::official())
+        .await
 }
 
 // === Preflight & In-Place Adoption Planner ===
@@ -3826,6 +4482,7 @@ fn inspect_core_runtime_compatibility(
     )
 }
 
+#[cfg(test)]
 pub async fn check_bundled_runtime_status_with_endpoints_and_exe_dir(
     launcher_exe_dir: &Path,
     game_dir: Option<&Path>,
@@ -3833,12 +4490,33 @@ pub async fn check_bundled_runtime_status_with_endpoints_and_exe_dir(
     include_prerelease: bool,
     endpoints: &EndpointConfig,
 ) -> Result<BundledRuntimeStatusResult, String> {
+    check_bundled_runtime_status_with_options(
+        launcher_exe_dir,
+        game_dir,
+        selected_core_jar,
+        include_prerelease,
+        false,
+        endpoints,
+    )
+    .await
+}
+
+pub async fn check_bundled_runtime_status_with_options(
+    launcher_exe_dir: &Path,
+    game_dir: Option<&Path>,
+    selected_core_jar: Option<&str>,
+    include_prerelease: bool,
+    force_refresh: bool,
+    endpoints: &EndpointConfig,
+) -> Result<BundledRuntimeStatusResult, String> {
     let target_root = resolve_runtime_target_root(launcher_exe_dir, game_dir)?;
     let install_target_dir = target_root.join("runtime");
     let bundled = crate::runtime::discover_bundled_runtime(launcher_exe_dir, game_dir);
 
+    // Shares the per-repo release feed (cache + in-flight dedupe) with the game update check.
     let enhanced =
-        check_enhanced_update_with_endpoints(game_dir, include_prerelease, endpoints).await?;
+        check_enhanced_update_with_options(game_dir, include_prerelease, force_refresh, endpoints)
+            .await?;
     let runtime_comp = &enhanced.manifest.components.runtime;
 
     let (update_available, installed_runtime_version) = if bundled.exists {
@@ -3904,6 +4582,7 @@ pub async fn check_bundled_runtime_status_with_endpoints_and_exe_dir(
         target_core_config_java_major: core_reqs.config_java_major,
         target_core_requires_javafx_web: core_reqs.requires_javafx_web,
         target_core_compatibility_warning: core_reqs.compatibility_warning,
+        release_feed: enhanced.release_feed,
     })
 }
 
@@ -3911,12 +4590,14 @@ pub async fn check_bundled_runtime_status(
     game_dir: Option<&Path>,
     selected_core_jar: Option<&str>,
     include_prerelease: bool,
+    force_refresh: bool,
 ) -> Result<BundledRuntimeStatusResult, String> {
-    check_bundled_runtime_status_with_endpoints_and_exe_dir(
+    check_bundled_runtime_status_with_options(
         &crate::runtime::exe_dir(),
         game_dir,
         selected_core_jar,
         include_prerelease,
+        force_refresh,
         &EndpointConfig::official(),
     )
     .await
@@ -9212,7 +9893,7 @@ mod tests {
         );
 
         // When release file lacks JAVA_VERSION (bundled.version == "Unknown"),
-        // installed_runtime_version MUST be None — never fall back to fingerprint "b1f8d18ebd39".
+        // installed_runtime_version MUST be None 窶・never fall back to fingerprint "b1f8d18ebd39".
         fs::remove_file(game_dir.join("runtime/release")).unwrap();
         let status_unknown = check_bundled_runtime_status_with_endpoints_and_exe_dir(
             &exe_dir,
@@ -9481,6 +10162,837 @@ fn main() {
         );
 
         assert_eq!(fs::read(&cur_exe).unwrap(), b"DUMMY_V1");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // === GitHub release feed cache / rate-limit tests ===
+
+    #[derive(Debug, Clone)]
+    struct ScriptedRequest {
+        path: String,
+        headers: HashMap<String, String>,
+    }
+
+    type ScriptedResponse = (u16, Vec<(String, String)>, Vec<u8>);
+    type ScriptedHandler = Box<dyn Fn(&ScriptedRequest) -> ScriptedResponse + Send>;
+
+    /// Sequential mock server that records request headers and lets each test script
+    /// status codes / response headers (ETag, X-RateLimit-*, 304s) per request.
+    fn spawn_scripted_server(
+        build: impl FnOnce(&str) -> ScriptedHandler,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<ScriptedRequest>>>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let handler = build(&base_url);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_clone = log.clone();
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let mut headers = HashMap::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                let mut s = stream;
+                if path == "/__stop__" {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    break;
+                }
+                let req = ScriptedRequest { path, headers };
+                log_clone.lock().unwrap().push(req.clone());
+                let (status, extra_headers, body) = handler(&req);
+                let mut head = format!(
+                    "HTTP/1.1 {} Scripted\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    status,
+                    body.len()
+                );
+                for (k, v) in extra_headers {
+                    head.push_str(&format!("{}: {}\r\n", k, v));
+                }
+                head.push_str("\r\n");
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&body);
+                let _ = s.flush();
+            }
+        });
+        (base_url, log, handle)
+    }
+
+    fn count_requests(log: &Arc<std::sync::Mutex<Vec<ScriptedRequest>>>, path: &str) -> usize {
+        log.lock().unwrap().iter().filter(|r| r.path == path).count()
+    }
+
+    fn enhanced_releases_path() -> String {
+        format!("/repos/{}/releases?per_page=20", ENHANCED_REPO)
+    }
+
+    fn launcher_releases_path() -> String {
+        format!("/repos/{}/releases?per_page=20", LAUNCHER_REPO)
+    }
+
+    fn enhanced_latest_manifest_path() -> String {
+        format!("/{}/releases/latest/download/{}", ENHANCED_REPO, ENHANCED_MANIFEST_ASSET)
+    }
+
+    fn launcher_latest_manifest_path() -> String {
+        format!("/{}/releases/latest/download/{}", LAUNCHER_REPO, LAUNCHER_MANIFEST_ASSET)
+    }
+
+    fn feed_test_endpoints(base_url: &str) -> EndpointConfig {
+        EndpointConfig {
+            api_base_url: base_url.to_string(),
+            allow_insecure_http_for_tests: true,
+        }
+    }
+
+    fn rate_limited_response(reset_at: i64) -> ScriptedResponse {
+        (
+            403,
+            vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("X-RateLimit-Limit".to_string(), "60".to_string()),
+                ("X-RateLimit-Remaining".to_string(), "0".to_string()),
+                ("X-RateLimit-Reset".to_string(), reset_at.to_string()),
+            ],
+            br#"{"message":"API rate limit exceeded for 127.0.0.1. (But here's the good news: Authenticated requests get a higher rate limit.)","documentation_url":"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}"#.to_vec(),
+        )
+    }
+
+    fn route_response(
+        routes: &HashMap<String, (u16, String, Vec<u8>)>,
+        path: &str,
+    ) -> ScriptedResponse {
+        match routes.get(path) {
+            Some((code, ct, body)) => (*code, vec![("Content-Type".to_string(), ct.clone())], body.clone()),
+            None => (404, vec![], b"not found".to_vec()),
+        }
+    }
+
+    fn synthetic_feed_release(
+        base: &str,
+        tag: &str,
+        build_id: u64,
+    ) -> (EnhancedManifest, EnhancedAssetUrls, HashMap<String, (u16, String, Vec<u8>)>) {
+        build_synthetic_release_routes(
+            base,
+            tag,
+            build_id,
+            "0.9.0",
+            &[("lib/beatoraja-0.9.0.jar", b"FEED_CORE")],
+            &[],
+            &[("lib/gdx.jar", b"FEED_DEP")],
+            &[
+                ("runtime/bin/java.exe", b"FEED_JAVA"),
+                ("runtime/release", b"JAVA_VERSION=\"17.0.10\"\n"),
+            ],
+            vec![],
+            "",
+            "",
+            "",
+        )
+    }
+
+    fn synthetic_launcher_release(
+        base: &str,
+        version: &str,
+        tag: &str,
+    ) -> (LauncherManifest, HashMap<String, (u16, String, Vec<u8>)>) {
+        let exe = b"FAKE_LAUNCHER_EXE".to_vec();
+        let manifest = LauncherManifest {
+            schema_version: 1,
+            repo: LAUNCHER_REPO.to_string(),
+            channel: LAUNCHER_CHANNEL.to_string(),
+            platform: PLATFORM_WIN_X64.to_string(),
+            tag: tag.to_string(),
+            version: version.to_string(),
+            commit_sha: "b".repeat(40),
+            published_at: "2026-12-18T00:00:00Z".to_string(),
+            asset: LAUNCHER_EXE_ASSET.to_string(),
+            size: exe.len() as u64,
+            sha256: sha256_bytes_hex(&exe),
+            notes: Some(format!("RajaLauncher {}", tag)),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_path = format!("/assets/launcher/{}/{}", tag, LAUNCHER_MANIFEST_ASSET);
+        let exe_path = format!("/assets/launcher/{}/{}", tag, LAUNCHER_EXE_ASSET);
+        let releases = serde_json::json!([{
+            "tag_name": tag,
+            "draft": false,
+            "prerelease": false,
+            "body": "launcher notes",
+            "html_url": format!("{}/launcher/releases/{}", base, tag),
+            "assets": [
+                {
+                    "name": LAUNCHER_MANIFEST_ASSET,
+                    "browser_download_url": format!("{}{}", base, manifest_path),
+                    "size": manifest_bytes.len() as u64
+                },
+                {
+                    "name": LAUNCHER_EXE_ASSET,
+                    "browser_download_url": format!("{}{}", base, exe_path),
+                    "size": exe.len() as u64
+                }
+            ]
+        }]);
+        let mut routes = HashMap::new();
+        routes.insert(
+            launcher_releases_path(),
+            (200, "application/json".to_string(), serde_json::to_vec(&releases).unwrap()),
+        );
+        routes.insert(manifest_path, (200, "application/json".to_string(), manifest_bytes));
+        routes.insert(exe_path, (200, "application/octet-stream".to_string(), exe));
+        (manifest, routes)
+    }
+
+    fn expire_release_feed_cache_for_tests(api_base: &str, repo: &str) {
+        let slot = release_feed_slot(&format!("{}|{}", api_base.trim_end_matches('/'), repo));
+        let mut guard = slot.try_lock().expect("release feed slot must be idle");
+        if let Some(list) = guard.list.as_mut() {
+            list.fetched_at_ms = 0;
+        }
+    }
+
+    fn header_map(pairs: &[(&str, &str)]) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (k, v) in pairs {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                reqwest::header::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn github_rate_limit_classification_distinguishes_plain_403_and_parses_reset() {
+        let now = 1_766_000_000_i64;
+
+        let primary = classify_github_rate_limit(
+            403,
+            &header_map(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1766001800")]),
+            r#"{"message":"API rate limit exceeded for 1.2.3.4."}"#,
+            now,
+        );
+        assert_eq!(primary, Some(GitHubRateLimit { resume_at: 1_766_001_800 }));
+
+        // Remaining 0 is enough even with an unexpected body.
+        let headers_only = classify_github_rate_limit(
+            403,
+            &header_map(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1766000600")]),
+            "",
+            now,
+        );
+        assert_eq!(headers_only, Some(GitHubRateLimit { resume_at: 1_766_000_600 }));
+
+        // Ordinary permission denial: quota left, no Retry-After, no rate-limit text.
+        let plain = classify_github_rate_limit(
+            403,
+            &header_map(&[("x-ratelimit-remaining", "57"), ("x-ratelimit-reset", "1766001800")]),
+            r#"{"message":"Resource not accessible by integration"}"#,
+            now,
+        );
+        assert_eq!(plain, None);
+        assert_eq!(classify_github_rate_limit(403, &header_map(&[]), "Forbidden", now), None);
+
+        // Secondary limit without Retry-After: at least one minute back-off, not the primary reset.
+        let secondary = classify_github_rate_limit(
+            403,
+            &header_map(&[("x-ratelimit-remaining", "41"), ("x-ratelimit-reset", "1766001800")]),
+            r#"{"message":"You have exceeded a secondary rate limit. Please wait a few minutes."}"#,
+            now,
+        );
+        assert_eq!(secondary, Some(GitHubRateLimit { resume_at: now + 60 }));
+
+        // Retry-After wins over everything else.
+        let retry_after = classify_github_rate_limit(
+            429,
+            &header_map(&[("retry-after", "120"), ("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1766009999")]),
+            "",
+            now,
+        );
+        assert_eq!(retry_after, Some(GitHubRateLimit { resume_at: now + 120 }));
+        assert_eq!(
+            classify_github_rate_limit(429, &header_map(&[]), "", now),
+            Some(GitHubRateLimit { resume_at: now + 60 })
+        );
+
+        // Non-403/429 statuses are never rate limits, and a reset in the past clamps to now.
+        assert_eq!(
+            classify_github_rate_limit(404, &header_map(&[("x-ratelimit-remaining", "0")]), "rate limit", now),
+            None
+        );
+        assert_eq!(
+            classify_github_rate_limit(
+                403,
+                &header_map(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1765999000")]),
+                "",
+                now
+            ),
+            Some(GitHubRateLimit { resume_at: now })
+        );
+
+        // Error string: machine-readable prefix + JSON payload, then a readable description.
+        let msg = format_github_rate_limit_error(
+            ENHANCED_REPO,
+            &GitHubRateLimit { resume_at: 1_766_001_800 },
+            Some("HTTP 404 Not Found"),
+        );
+        let rest = msg.strip_prefix(GITHUB_RATE_LIMIT_ERROR_PREFIX).expect("prefix");
+        let json_end = rest.find('}').unwrap() + 1;
+        let payload: serde_json::Value = serde_json::from_str(&rest[..json_end]).unwrap();
+        assert_eq!(payload["repo"], ENHANCED_REPO);
+        assert_eq!(payload["resumeAt"], 1_766_001_800_i64);
+        assert!(rest.contains("2025-12-17T20:03:20Z"), "{}", msg);
+        assert!(rest.contains("manifest fallback failed: HTTP 404 Not Found"), "{}", msg);
+        assert!(!msg.contains("HTTP 403"), "{}", msg);
+    }
+
+    #[test]
+    fn release_feed_reuses_cache_within_ttl_and_revalidates_with_if_none_match_304() {
+        block_on(async {
+            let (base, log, srv) = spawn_scripted_server(|base| {
+                let (_, _, routes) = synthetic_feed_release(base, "enhanced-v0.9.0-b11", 11);
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == enhanced_releases_path() {
+                        if req.headers.get("if-none-match").map(String::as_str) == Some("\"feed-v1\"") {
+                            return (304, vec![("ETag".to_string(), "\"feed-v1\"".to_string())], vec![]);
+                        }
+                        let (code, mut headers, body) = route_response(&routes, &req.path);
+                        headers.push(("ETag".to_string(), "\"feed-v1\"".to_string()));
+                        return (code, headers, body);
+                    }
+                    route_response(&routes, &req.path)
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+            let manifest_path = "/assets/enhanced-v0.9.0-b11/enhanced-manifest.json";
+
+            let first = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(first.release_feed.source, "network");
+            assert!(!first.release_feed.rate_limited);
+            assert!(first.release_feed.fetched_at.is_some());
+            assert_eq!(first.manifest.build_id, 11);
+
+            // Within TTL: served from memory, no request at all.
+            let second = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(second.release_feed.source, "cache");
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 1);
+            assert_eq!(count_requests(&log, manifest_path), 1);
+
+            // Explicit retry bypasses the TTL but is conditional; 304 reuses list + resolved manifest.
+            let forced = check_enhanced_update_with_options(None, false, true, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(forced.release_feed.source, "notModified");
+            assert_eq!(forced.manifest.tag, "enhanced-v0.9.0-b11");
+            assert_eq!(forced.asset_urls.core, first.asset_urls.core);
+            {
+                let requests = log.lock().unwrap();
+                let list_requests: Vec<_> = requests
+                    .iter()
+                    .filter(|r| r.path == enhanced_releases_path())
+                    .collect();
+                assert_eq!(list_requests.len(), 2);
+                assert!(list_requests[0].headers.get("if-none-match").is_none());
+                assert_eq!(
+                    list_requests[1].headers.get("if-none-match").map(String::as_str),
+                    Some("\"feed-v1\"")
+                );
+                assert!(list_requests[1].headers.get("user-agent").unwrap().starts_with("RajaLauncher/"));
+            }
+            assert_eq!(count_requests(&log, manifest_path), 1);
+
+            // TTL expiry also revalidates conditionally.
+            expire_release_feed_cache_for_tests(&base, ENHANCED_REPO);
+            let expired = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(expired.release_feed.source, "notModified");
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 3);
+
+            stop_mock_server(&base, srv);
+        });
+    }
+
+    #[test]
+    fn release_feed_rate_limit_serves_stale_cache_and_skips_requests_until_reset() {
+        block_on(async {
+            let limited = Arc::new(AtomicBool::new(false));
+            let reset_at = Utc::now().timestamp() + 1800;
+            let limited_srv = limited.clone();
+            let (base, log, srv) = spawn_scripted_server(move |base| {
+                let (_, _, routes) = synthetic_feed_release(base, "enhanced-v0.9.0-b12", 12);
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == enhanced_releases_path() && limited_srv.load(AtomicOrdering::SeqCst) {
+                        return rate_limited_response(reset_at);
+                    }
+                    route_response(&routes, &req.path)
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+
+            let fresh = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(fresh.release_feed.source, "network");
+
+            limited.store(true, AtomicOrdering::SeqCst);
+            let stale = check_enhanced_update_with_options(None, true, true, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(stale.release_feed.source, "staleCache");
+            assert!(stale.release_feed.rate_limited);
+            assert_eq!(stale.release_feed.rate_limit_resume_at, Some(reset_at));
+            assert!(!stale.release_feed.prerelease_not_checked, "stale list still includes prereleases");
+            assert_eq!(stale.manifest.build_id, 12);
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 2);
+
+            // Inside the known rate-limit window an expired cache is served without a new request.
+            expire_release_feed_cache_for_tests(&base, ENHANCED_REPO);
+            let again = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(again.release_feed.source, "staleCache");
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 2);
+            assert_eq!(count_requests(&log, &enhanced_latest_manifest_path()), 0);
+
+            stop_mock_server(&base, srv);
+        });
+    }
+
+    #[test]
+    fn release_feed_rate_limit_without_cache_falls_back_to_latest_stable_manifest() {
+        block_on(async {
+            let reset_at = Utc::now().timestamp() + 900;
+            let tag = "enhanced-v0.9.0-b13";
+            let (base, log, srv) = spawn_scripted_server(move |base| {
+                let (_, _, mut routes) = synthetic_feed_release(base, tag, 13);
+                let manifest_bytes = routes
+                    .get(&format!("/assets/{}/enhanced-manifest.json", tag))
+                    .unwrap()
+                    .clone();
+                routes.insert(enhanced_latest_manifest_path(), manifest_bytes);
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == enhanced_releases_path() {
+                        return rate_limited_response(reset_at);
+                    }
+                    route_response(&routes, &req.path)
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+
+            let tmp = std::env::temp_dir().join(format!("raja-feed-fb-{}", Uuid::new_v4()));
+            let exe_dir = tmp.join("exe");
+            let game_dir = tmp.join("game");
+            fs::create_dir_all(&exe_dir).unwrap();
+            fs::create_dir_all(&game_dir).unwrap();
+
+            // Prerelease requested: stable-only fallback must say prereleases were not checked.
+            let with_pre = check_enhanced_update_with_options(Some(&game_dir), true, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(with_pre.release_feed.source, "manifestFallback");
+            assert!(with_pre.release_feed.rate_limited);
+            assert!(with_pre.release_feed.prerelease_not_checked);
+            assert_eq!(with_pre.release_feed.rate_limit_resume_at, Some(reset_at));
+            assert_eq!(with_pre.manifest.tag, tag);
+            assert_eq!(with_pre.manifest.channel, ENHANCED_CHANNEL);
+            assert!(with_pre.update_available);
+            assert_eq!(
+                with_pre.asset_urls.core,
+                format!(
+                    "{}/{}/releases/download/{}/{}",
+                    base, ENHANCED_REPO, tag, with_pre.manifest.components.core.asset
+                )
+            );
+            assert_eq!(
+                with_pre.asset_urls.runtime,
+                format!(
+                    "{}/{}/releases/download/{}/{}",
+                    base, ENHANCED_REPO, tag, with_pre.manifest.components.runtime.asset
+                )
+            );
+            assert_eq!(
+                with_pre.release_html_url,
+                format!("{}/{}/releases/tag/{}", base, ENHANCED_REPO, tag)
+            );
+
+            // Stable-only request through the runtime tab: same fallback, no prerelease notice.
+            let runtime = check_bundled_runtime_status_with_options(
+                &exe_dir,
+                Some(&game_dir),
+                None,
+                false,
+                false,
+                &endpoints,
+            )
+            .await
+            .unwrap();
+            assert_eq!(runtime.release_feed.source, "manifestFallback");
+            assert!(!runtime.release_feed.prerelease_not_checked);
+            assert_eq!(runtime.latest_tag, tag);
+            assert_eq!(runtime.runtime_asset_url, with_pre.asset_urls.runtime);
+
+            // Only one API request was ever spent; later calls honour the reset window.
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 1);
+            assert_eq!(count_requests(&log, &enhanced_latest_manifest_path()), 2);
+
+            let _ = fs::remove_dir_all(&tmp);
+            stop_mock_server(&base, srv);
+        });
+    }
+
+    #[test]
+    fn release_feed_fallback_validates_manifest_and_reports_localizable_rate_limit_error() {
+        block_on(async {
+            let reset_at = Utc::now().timestamp() + 600;
+            let (base, log, srv) = spawn_scripted_server(move |base| {
+                let (mut bad_manifest, _, _) = synthetic_feed_release(base, "enhanced-v0.9.0-b14", 14);
+                bad_manifest.channel = "nightly".to_string();
+                let bad_bytes = serde_json::to_vec(&bad_manifest).unwrap();
+                let (mut launcher_manifest, _) = synthetic_launcher_release(base, "9.9.9", "v9.9.9");
+                launcher_manifest.tag = "v9.9.8".to_string();
+                let launcher_bytes = serde_json::to_vec(&launcher_manifest).unwrap();
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == enhanced_releases_path() || req.path == launcher_releases_path() {
+                        return rate_limited_response(reset_at);
+                    }
+                    if req.path == enhanced_latest_manifest_path() {
+                        return (200, vec![], bad_bytes.clone());
+                    }
+                    if req.path == launcher_latest_manifest_path() {
+                        return (200, vec![], launcher_bytes.clone());
+                    }
+                    (404, vec![], b"not found".to_vec())
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+
+            let err = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap_err();
+            assert!(err.starts_with(GITHUB_RATE_LIMIT_ERROR_PREFIX), "{}", err);
+            assert!(err.contains(&format!("\"resumeAt\":{}", reset_at)), "{}", err);
+            assert!(err.contains("Unexpected EnhancedManifest channel: nightly"), "{}", err);
+            assert!(!err.contains("HTTP 403"), "{}", err);
+
+            let launcher_err = check_launcher_update_with_endpoints(false, &endpoints)
+                .await
+                .unwrap_err();
+            assert!(launcher_err.starts_with(GITHUB_RATE_LIMIT_ERROR_PREFIX), "{}", launcher_err);
+            assert!(launcher_err.contains(LAUNCHER_REPO), "{}", launcher_err);
+            assert!(launcher_err.contains("does not match version"), "{}", launcher_err);
+
+            // A failed fallback is not cached: the next call retries the (non-API) manifest only.
+            let _ = check_enhanced_update_with_options(None, false, false, &endpoints).await;
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 1);
+            assert_eq!(count_requests(&log, &enhanced_latest_manifest_path()), 2);
+
+            stop_mock_server(&base, srv);
+        });
+    }
+
+    #[test]
+    fn release_feed_plain_403_is_not_treated_as_rate_limit() {
+        block_on(async {
+            let (base, log, srv) = spawn_scripted_server(|base| {
+                let (_, _, mut routes) = synthetic_feed_release(base, "enhanced-v0.9.0-b15", 15);
+                let manifest = routes
+                    .get("/assets/enhanced-v0.9.0-b15/enhanced-manifest.json")
+                    .unwrap()
+                    .clone();
+                routes.insert(enhanced_latest_manifest_path(), manifest);
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == enhanced_releases_path() {
+                        return (
+                            403,
+                            vec![
+                                ("X-RateLimit-Remaining".to_string(), "58".to_string()),
+                                ("X-RateLimit-Reset".to_string(), "1766001800".to_string()),
+                            ],
+                            br#"{"message":"Repository access blocked"}"#.to_vec(),
+                        );
+                    }
+                    route_response(&routes, &req.path)
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+
+            let err = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap_err();
+            assert!(!err.starts_with(GITHUB_RATE_LIMIT_ERROR_PREFIX), "{}", err);
+            assert!(err.contains("HTTP 403"), "{}", err);
+            assert_eq!(count_requests(&log, &enhanced_latest_manifest_path()), 0);
+
+            // No rate-limit memo either: the next check asks the API again.
+            let _ = check_enhanced_update_with_options(None, false, false, &endpoints).await;
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 2);
+
+            stop_mock_server(&base, srv);
+        });
+    }
+
+    #[test]
+    fn release_feed_concurrent_runtime_and_game_checks_share_one_request() {
+        block_on(async {
+            let (base, log, srv) = spawn_scripted_server(|base| {
+                let (_, _, routes) = synthetic_feed_release(base, "enhanced-v0.9.0-b16", 16);
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == enhanced_releases_path() {
+                        // Make the in-flight window wide enough for all callers to overlap.
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                    route_response(&routes, &req.path)
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+            let tmp = std::env::temp_dir().join(format!("raja-feed-dedupe-{}", Uuid::new_v4()));
+            let exe_dir = tmp.join("exe");
+            let game_dir = tmp.join("game");
+            let other_game_dir = tmp.join("other-game");
+            fs::create_dir_all(&exe_dir).unwrap();
+            fs::create_dir_all(&game_dir).unwrap();
+            fs::create_dir_all(&other_game_dir).unwrap();
+
+            // Spawned on the multi-threaded runtime so the checks genuinely run in parallel
+            // (this also proves the check futures are Send, as Tauri commands require).
+            let game_task = {
+                let (gd, ep) = (game_dir.clone(), endpoints.clone());
+                tokio::spawn(async move { check_enhanced_update_with_endpoints(Some(&gd), false, &ep).await })
+            };
+            let runtime_task = {
+                let (xd, gd, ep) = (exe_dir.clone(), game_dir.clone(), endpoints.clone());
+                tokio::spawn(async move {
+                    check_bundled_runtime_status_with_endpoints_and_exe_dir(&xd, Some(&gd), None, false, &ep)
+                        .await
+                })
+            };
+            let other_task = {
+                let (gd, ep) = (other_game_dir.clone(), endpoints.clone());
+                tokio::spawn(async move { check_enhanced_update_with_endpoints(Some(&gd), false, &ep).await })
+            };
+            let portable_task = {
+                let (xd, ep) = (exe_dir.clone(), endpoints.clone());
+                tokio::spawn(async move {
+                    check_bundled_runtime_status_with_endpoints_and_exe_dir(&xd, None, None, false, &ep).await
+                })
+            };
+            let game = game_task.await.unwrap().unwrap();
+            let runtime = runtime_task.await.unwrap().unwrap();
+            let other = other_task.await.unwrap().unwrap();
+            let portable = portable_task.await.unwrap().unwrap();
+
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 1);
+            assert_eq!(
+                count_requests(&log, "/assets/enhanced-v0.9.0-b16/enhanced-manifest.json"),
+                1
+            );
+            assert_eq!(game.manifest.build_id, 16);
+            assert_eq!(runtime.latest_build_id, 16);
+            assert_eq!(other.manifest.tag, game.manifest.tag);
+            let sources: Vec<&str> = [
+                game.release_feed.source.as_str(),
+                runtime.release_feed.source.as_str(),
+                other.release_feed.source.as_str(),
+                portable.release_feed.source.as_str(),
+            ]
+            .to_vec();
+            assert_eq!(sources.iter().filter(|s| **s == "network").count(), 1, "{:?}", sources);
+            assert_eq!(sources.iter().filter(|s| **s == "cache").count(), 3, "{:?}", sources);
+
+            // Local per-instance state is still computed per caller, not cached.
+            assert_eq!(
+                PathBuf::from(&runtime.install_target_dir),
+                game_dir.join("runtime")
+            );
+            assert_eq!(
+                PathBuf::from(&portable.install_target_dir),
+                exe_dir.join("runtime")
+            );
+
+            let _ = fs::remove_dir_all(&tmp);
+            stop_mock_server(&base, srv);
+        });
+    }
+
+    #[test]
+    fn release_feed_caches_and_rate_limit_state_are_isolated_per_repo() {
+        block_on(async {
+            let reset_at = Utc::now().timestamp() + 1200;
+            let (base, log, srv) = spawn_scripted_server(move |base| {
+                let (_, _, mut routes) = synthetic_feed_release(base, "enhanced-v0.9.0-b17", 17);
+                let enhanced_manifest = routes
+                    .get("/assets/enhanced-v0.9.0-b17/enhanced-manifest.json")
+                    .unwrap()
+                    .clone();
+                routes.insert(enhanced_latest_manifest_path(), enhanced_manifest);
+                let (_, launcher_routes) = synthetic_launcher_release(base, "9.9.9", "v9.9.9");
+                routes.extend(launcher_routes);
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == enhanced_releases_path() {
+                        return rate_limited_response(reset_at);
+                    }
+                    route_response(&routes, &req.path)
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+
+            let enhanced = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(enhanced.release_feed.source, "manifestFallback");
+
+            // The game repo's rate-limit/fallback state must not leak into the launcher repo.
+            let launcher = check_launcher_update_with_endpoints(false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(launcher.release_feed.source, "network");
+            assert!(!launcher.release_feed.rate_limited);
+            assert_eq!(launcher.manifest.repo, LAUNCHER_REPO);
+            assert_eq!(launcher.manifest.version, "9.9.9");
+            assert!(launcher.update_available);
+            assert!(launcher.asset_url.ends_with("/assets/launcher/v9.9.9/RajaLauncher.exe"));
+
+            let launcher_again = check_launcher_update_with_endpoints(false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(launcher_again.release_feed.source, "cache");
+            let enhanced_again = check_enhanced_update_with_options(None, false, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(enhanced_again.release_feed.source, "manifestFallback");
+            assert_eq!(enhanced_again.manifest.repo, ENHANCED_REPO);
+
+            assert_eq!(count_requests(&log, &launcher_releases_path()), 1);
+            assert_eq!(count_requests(&log, &enhanced_releases_path()), 1);
+            // Fallback result is cached for the TTL too.
+            assert_eq!(count_requests(&log, &enhanced_latest_manifest_path()), 1);
+
+            // Distinct slot keys per repo.
+            let api = base.trim_end_matches('/');
+            assert!(!Arc::ptr_eq(
+                &release_feed_slot(&format!("{}|{}", api, ENHANCED_REPO)),
+                &release_feed_slot(&format!("{}|{}", api, LAUNCHER_REPO))
+            ));
+
+            stop_mock_server(&base, srv);
+        });
+    }
+
+    #[test]
+    fn launcher_rate_limit_fallback_uses_latest_launcher_manifest() {
+        block_on(async {
+            let reset_at = Utc::now().timestamp() + 300;
+            let (base, _log, srv) = spawn_scripted_server(move |base| {
+                let (manifest, _) = synthetic_launcher_release(base, "9.9.9", "v9.9.9");
+                let bytes = serde_json::to_vec(&manifest).unwrap();
+                Box::new(move |req: &ScriptedRequest| {
+                    if req.path == launcher_releases_path() {
+                        return rate_limited_response(reset_at);
+                    }
+                    if req.path == launcher_latest_manifest_path() {
+                        return (200, vec![], bytes.clone());
+                    }
+                    (404, vec![], b"not found".to_vec())
+                })
+            });
+            let endpoints = feed_test_endpoints(&base);
+            let res = check_launcher_update_with_options(true, false, &endpoints)
+                .await
+                .unwrap();
+            assert_eq!(res.release_feed.source, "manifestFallback");
+            assert!(res.release_feed.prerelease_not_checked);
+            assert_eq!(res.release_feed.rate_limit_resume_at, Some(reset_at));
+            assert_eq!(res.manifest.tag, "v9.9.9");
+            assert!(res.update_available);
+            assert_eq!(
+                res.asset_url,
+                format!("{}/{}/releases/download/v9.9.9/{}", base, LAUNCHER_REPO, LAUNCHER_EXE_ASSET)
+            );
+            stop_mock_server(&base, srv);
+        });
+    }
+
+    #[test]
+    fn release_feed_disk_cache_round_trip_rejects_mismatched_or_corrupt_files() {
+        let tmp = std::env::temp_dir().join(format!("raja-feed-disk-{}", Uuid::new_v4()));
+        let path = tmp.join("cache").join("github-releases-test.json");
+        let url = "https://api.github.com/repos/brkDOTstl/beatoraja/releases?per_page=20";
+        let entry = CachedReleaseList {
+            schema_version: RELEASE_FEED_CACHE_SCHEMA,
+            url: url.to_string(),
+            etag: Some("W/\"abc\"".to_string()),
+            fetched_at_ms: 1_766_000_000_000,
+            body: r#"[{"tag_name":"enhanced-v1","draft":false,"prerelease":false,"assets":[]}]"#
+                .to_string(),
+        };
+        save_release_list_cache_file(&path, &entry).unwrap();
+        let loaded = load_release_list_cache_file(&path, url).expect("round trip");
+        assert_eq!(loaded.etag.as_deref(), Some("W/\"abc\""));
+        assert_eq!(loaded.fetched_at_ms, entry.fetched_at_ms);
+        assert_eq!(loaded.body, entry.body);
+
+        assert!(load_release_list_cache_file(
+            &path,
+            "https://api.github.com/repos/brkDOTstl/RajaLauncher/releases?per_page=20"
+        )
+        .is_none());
+
+        let mut bad_body = entry.clone();
+        bad_body.body = "{not json".to_string();
+        save_release_list_cache_file(&path, &bad_body).unwrap();
+        assert!(load_release_list_cache_file(&path, url).is_none());
+
+        fs::write(&path, b"garbage").unwrap();
+        assert!(load_release_list_cache_file(&path, url).is_none());
+
+        // Official endpoints map to the non-API web host; test endpoints keep their origin.
+        assert_eq!(EndpointConfig::official().web_base_url(), "https://github.com");
+        assert_eq!(
+            latest_release_manifest_url(&EndpointConfig::official(), ENHANCED_REPO, ENHANCED_MANIFEST_ASSET),
+            "https://github.com/brkDOTstl/beatoraja/releases/latest/download/enhanced-manifest.json"
+        );
+        assert!(release_download_url(
+            &EndpointConfig::official(),
+            ENHANCED_REPO,
+            "enhanced-v1",
+            "../evil.zip",
+            false
+        )
+        .is_err());
+        assert!(release_download_url(
+            &EndpointConfig::official(),
+            LAUNCHER_REPO,
+            "v1.0.0",
+            LAUNCHER_EXE_ASSET,
+            false
+        )
+        .is_ok());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -938,8 +938,14 @@ fn get_enhanced_install_state_cmd(
 async fn check_enhanced_update_cmd(
     game_dir: Option<String>,
     include_prerelease: bool,
+    force_refresh: Option<bool>,
 ) -> Result<updater::EnhancedUpdateCheckResult, String> {
-    updater::check_enhanced_update(game_dir.as_deref().map(Path::new), include_prerelease).await
+    updater::check_enhanced_update(
+        game_dir.as_deref().map(Path::new),
+        include_prerelease,
+        force_refresh.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -947,11 +953,13 @@ async fn check_bundled_runtime_status_cmd(
     game_dir: Option<String>,
     selected_core_jar: Option<String>,
     include_prerelease: bool,
+    force_refresh: Option<bool>,
 ) -> Result<updater::BundledRuntimeStatusResult, String> {
     updater::check_bundled_runtime_status(
         game_dir.as_deref().map(Path::new),
         selected_core_jar.as_deref(),
         include_prerelease,
+        force_refresh.unwrap_or(false),
     )
     .await
 }
@@ -1098,8 +1106,9 @@ fn recover_enhanced_transaction_cmd(
 #[tauri::command]
 async fn check_launcher_update_cmd(
     include_prerelease: bool,
+    force_refresh: Option<bool>,
 ) -> Result<updater::LauncherUpdateCheckResult, String> {
-    updater::check_launcher_update(include_prerelease).await
+    updater::check_launcher_update(include_prerelease, force_refresh.unwrap_or(false)).await
 }
 
 #[tauri::command]
