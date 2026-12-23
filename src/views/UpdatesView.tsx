@@ -600,6 +600,9 @@ export const UpdatesView: React.FC<Props> = ({
     manualDirEditedRef.current = true;
     setTargetDir(selected);
     setConfirmGateChecked(false);
+    setOfflineInspect(null);
+    setOfflineConfirmChecked(false);
+    setOfflineError(null);
     setRollbackConfirmOpen(false);
     setLastApplyResult(null);
     if (enhancedCheck) {
@@ -613,6 +616,9 @@ export const UpdatesView: React.FC<Props> = ({
     setLastApplyResult(null);
     setTargetDir(activeInstance.gameDir);
     setConfirmGateChecked(false);
+    setOfflineInspect(null);
+    setOfflineConfirmChecked(false);
+    setOfflineError(null);
     setRollbackConfirmOpen(false);
     if (enhancedCheck) {
       await runPlanForDir(activeInstance.gameDir, enhancedCheck);
@@ -744,7 +750,9 @@ export const UpdatesView: React.FC<Props> = ({
     if (!offlineInspect || !canApplyOffline) return;
     const trimmedDir = targetPath;
     const trimmedBundle = offlineBundleDir.trim();
+    const offlineManifest = offlineInspect.manifest;
     setApplyingOffline(true);
+    setCancelling(false);
     setOfflineError(null);
     onClearEnhancedProgress();
     try {
@@ -765,6 +773,23 @@ export const UpdatesView: React.FC<Props> = ({
       setLastApplyResult(res);
       setOfflineConfirmChecked(false);
       setOfflineInspect(null);
+      const appliedToActive =
+        res.instance.id === activeInstance?.id ||
+        (activeInstance != null &&
+          normalizeDirPath(trimmedDir) ===
+            normalizeDirPath(activeInstance.gameDir));
+      if (appliedToActive) {
+        const runtimeUpdated =
+          res.componentsDownloaded.includes("runtime") ||
+          (res.installedState.components.runtime.version ===
+            offlineManifest.components.runtime.version &&
+            res.installedState.components.runtime.sha256 ===
+              offlineManifest.components.runtime.sha256);
+        onUpdateAlertPatch({
+          gameUpdate: false,
+          ...(runtimeUpdated ? { runtimeUpdate: false } : {}),
+        });
+      }
       await onEnhancedApplied(res);
       await Promise.all([
         refreshDirInspection(trimmedDir),
@@ -777,6 +802,7 @@ export const UpdatesView: React.FC<Props> = ({
       notify(msg, true);
     } finally {
       setApplyingOffline(false);
+      setCancelling(false);
     }
   };
 
@@ -1957,18 +1983,41 @@ export const UpdatesView: React.FC<Props> = ({
               {offlineInspect && (
                 <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 space-y-2.5">
                   <div className="flex flex-wrap items-center gap-2 text-[12px]">
-                    <Badge
-                      tone={offlineInspect.readyToApply ? "success" : "warn"}
-                    >
-                      {offlineInspect.readyToApply ? (
-                        <CheckCircle2 className="w-3 h-3" />
-                      ) : (
-                        <AlertTriangle className="w-3 h-3" />
-                      )}
-                      {offlineInspect.readyToApply
+                    {(() => {
+                      const tone: BadgeTone = offlineChannelBlock
+                        ? "danger"
+                        : offlineInspect.plan.pendingRecovery
+                        ? "warn"
+                        : offlineInspect.plan.mode === "up_to_date"
+                        ? "neutral"
+                        : offlineInspect.readyToApply
+                        ? "success"
+                        : "warn";
+                      const label = offlineChannelBlock
+                        ? t.updates.offlineIncompleteBadge
+                        : offlineInspect.plan.pendingRecovery
+                        ? t.updates.pendingRecoveryTitle
+                        : offlineInspect.plan.mode === "up_to_date"
+                        ? t.updates.modeUpToDate
+                        : offlineInspect.readyToApply
                         ? t.updates.offlineReadyBadge
-                        : t.updates.offlineIncompleteBadge}
-                    </Badge>
+                        : t.updates.offlineIncompleteBadge;
+                      const showCheck =
+                        !offlineChannelBlock &&
+                        !offlineInspect.plan.pendingRecovery &&
+                        (offlineInspect.plan.mode === "up_to_date" ||
+                          offlineInspect.readyToApply);
+                      return (
+                        <Badge tone={tone}>
+                          {showCheck ? (
+                            <CheckCircle2 className="w-3 h-3" />
+                          ) : (
+                            <AlertTriangle className="w-3 h-3" />
+                          )}
+                          {label}
+                        </Badge>
+                      );
+                    })()}
                     <Badge tone="neutral" className="font-mono">
                       {offlineInspect.manifest.tag}
                     </Badge>

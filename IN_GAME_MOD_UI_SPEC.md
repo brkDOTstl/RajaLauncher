@@ -1,6 +1,6 @@
 # In-Game MOD UI Extension Specification (Draft v1)
 
-> **Status**: Draft for D1/D2 review (approved to draft in `#general #684`).  
+> **Status**: Draft for D1/D2 review (approved to draft in `#general #684`).
 > **Companion spec**: [PLUGIN_UI_SPEC.md](PLUGIN_UI_SPEC.md) (v1 remains **unchanged** and fully backward-compatible).
 
 ---
