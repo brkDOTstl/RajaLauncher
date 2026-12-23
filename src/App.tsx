@@ -818,6 +818,13 @@ export default function App() {
             onUpdateAlertPatch={handleExternalUpdateAlertPatch}
             onEnhancedApplied={handleEnhancedApplied}
             onEnhancedRolledBack={handleEnhancedRolledBack}
+            savedMirrorBaseUrl={data?.updateMirrorBaseUrl ?? ""}
+            onMirrorBaseUrlSaved={(url) =>
+              setData((prev) =>
+                prev ? { ...prev, updateMirrorBaseUrl: url } : prev
+              )
+            }
+            onLauncherDataUpdated={(next) => setData(next)}
             onRuntimeUpdated={() =>
               activeInstance ? runScan(activeInstance.id) : Promise.resolve()
             }

@@ -12,7 +12,8 @@ import {
   GameInstance,
   GameScanResult,
   GameStateEvent,
-  InstalledEnhancedState,
+  type InstalledEnhancedState,
+  type InstanceUpdateChannel,
   IrAccountEntry,
   IrLoginTestResult,
   JavaRuntimeInfo,
@@ -22,6 +23,7 @@ import {
   LauncherUpdateCheckResult,
   LocalTableInfo,
   ModAgentConfig,
+  OfflineEnhancedInspectResult,
   PlayerConfigPayload,
   PlayerProfileSummary,
   PluginContextPayload,
@@ -782,6 +784,36 @@ export const api = {
     bindEnhancedCore?: boolean;
   }): Promise<EnhancedApplyResult> =>
     invoke<EnhancedApplyResult>("apply_enhanced_update_cmd", params),
+  setInstanceUpdateChannel: (
+    instanceId: string,
+    channel: InstanceUpdateChannel
+  ): Promise<LauncherData> =>
+    invoke<LauncherData>("set_instance_update_channel_cmd", {
+      instanceId,
+      channel,
+    }),
+  saveUpdateMirrorUrl: (mirrorBaseUrl: string | null): Promise<string | null> =>
+    isTauriEnv()
+      ? invoke<string | null>("save_update_mirror_url_cmd", { mirrorBaseUrl })
+      : Promise.resolve(mirrorBaseUrl?.trim() || null),
+  inspectOfflineEnhancedBundle: (
+    bundleDir: string,
+    gameDir: string
+  ): Promise<OfflineEnhancedInspectResult> =>
+    invoke<OfflineEnhancedInspectResult>("inspect_offline_enhanced_bundle_cmd", {
+      bundleDir,
+      gameDir,
+    }),
+  applyOfflineEnhancedBundle: (params: {
+    bundleDir: string;
+    gameDir: string;
+    allowInPlaceAdopt: boolean;
+    allowModifiedOverwrite: boolean;
+    customInstanceName: string | null;
+    targetInstanceId?: string | null;
+    bindEnhancedCore?: boolean;
+  }): Promise<EnhancedApplyResult> =>
+    invoke<EnhancedApplyResult>("apply_offline_enhanced_bundle_cmd", params),
   cancelUpdater: (): Promise<void> =>
     isTauriEnv() ? invoke<void>("cancel_updater_cmd") : Promise.resolve(),
   rollbackEnhancedUpdate: (gameDir: string): Promise<RollbackResult> =>

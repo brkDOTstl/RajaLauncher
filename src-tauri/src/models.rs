@@ -8,6 +8,8 @@ pub struct LauncherData {
     pub active_instance_id: Option<String>,
     pub instances: Vec<GameInstance>,
     pub global_custom_java_path: Option<String>,
+    #[serde(default)]
+    pub update_mirror_base_url: Option<String>,
 }
 
 impl Default for LauncherData {
@@ -17,6 +19,7 @@ impl Default for LauncherData {
             active_instance_id: None,
             instances: Vec::new(),
             global_custom_java_path: None,
+            update_mirror_base_url: None,
         }
     }
 }
@@ -27,6 +30,10 @@ fn default_wasapi_mode() -> String {
 
 fn default_gc_preset() -> String {
     "default".to_string()
+}
+
+fn default_update_channel() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +57,8 @@ pub struct GameInstance {
     pub audio_diagnostics: bool,
     #[serde(default = "default_gc_preset")]
     pub gc_preset: String,                 // "default" | "auto-zgc" | "zgc" | "g1-lowpause"
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,            // "auto" | "enhanced" | "enhanced_dev" | "unmanaged"
     pub mods: Vec<ModAgentConfig>,
     pub enabled_ir_paths: Vec<String>,     // relative paths to IR jars, e.g. "ir/bms_ir_ed_0.0.78.jar"
     pub extra_ir_dirs: Vec<String>,        // optional extra dirs like "ir-gbattle-test"
@@ -722,10 +731,20 @@ mod tests {
             active_instance_id: Some("inst-a".to_string()),
             instances: vec![inst_a, inst_b],
             global_custom_java_path: None,
+            update_mirror_base_url: Some("https://mirror.example.com".to_string()),
         };
 
         let raw = serde_json::to_string_pretty(&data).unwrap();
         let reloaded: LauncherData = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            reloaded.update_mirror_base_url.as_deref(),
+            Some("https://mirror.example.com")
+        );
+        let legacy: LauncherData = serde_json::from_str(
+            r#"{"language":null,"activeInstanceId":null,"instances":[],"globalCustomJavaPath":null}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.update_mirror_base_url, None);
         assert_eq!(reloaded.instances[0].wasapi_mode, "exclusive");
         assert!(reloaded.instances[0].windows_raw_keyboard);
         assert!(reloaded.instances[0].audio_diagnostics);

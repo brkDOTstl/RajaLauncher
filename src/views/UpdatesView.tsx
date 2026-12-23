@@ -38,6 +38,7 @@ import {
 } from "../updateFeed";
 import {
   hasEnhancedCoreOrDepsUpdate,
+  normalizeInstanceUpdateChannel,
   type BundledRuntimeStatusResult,
   type EnhancedApplyResult,
   type EnhancedManifest,
@@ -45,8 +46,11 @@ import {
   type EnhancedUpdatePlan,
   type GameInstance,
   type InstalledEnhancedState,
+  type InstanceUpdateChannel,
   type Language,
+  type LauncherData,
   type LauncherUpdateCheckResult,
+  type OfflineEnhancedInspectResult,
   type ReleaseFeedInfo,
   type StartupUpdateAlert,
   type UpdaterProgressEvent,
@@ -73,6 +77,9 @@ interface Props {
   onUpdateAlertPatch: (patch: Partial<StartupUpdateAlert>) => void;
   onEnhancedApplied: (result: EnhancedApplyResult) => Promise<void>;
   onEnhancedRolledBack: (gameDir: string) => Promise<void>;
+  savedMirrorBaseUrl: string;
+  onMirrorBaseUrlSaved: (url: string | null) => void;
+  onLauncherDataUpdated?: (data: LauncherData) => void;
   onRuntimeUpdated: () => Promise<void>;
   onGoToPlay?: () => void;
   notify: (msg: string, isError?: boolean) => void;
@@ -223,6 +230,9 @@ export const UpdatesView: React.FC<Props> = ({
   onUpdateAlertPatch,
   onEnhancedApplied,
   onEnhancedRolledBack,
+  savedMirrorBaseUrl,
+  onMirrorBaseUrlSaved,
+  onLauncherDataUpdated,
   onRuntimeUpdated,
   onGoToPlay,
   notify,
@@ -245,9 +255,24 @@ export const UpdatesView: React.FC<Props> = ({
   const [loadingDirInfo, setLoadingDirInfo] = useState(false);
 
   const [includePrerelease, setIncludePrerelease] = useState(false);
-  const [mirrorBaseUrl, setMirrorBaseUrl] = useState("");
+  const [mirrorBaseUrl, setMirrorBaseUrl] = useState(savedMirrorBaseUrl);
+  const [savingMirror, setSavingMirror] = useState(false);
+  const [savingChannel, setSavingChannel] = useState(false);
   const [customInstanceName, setCustomInstanceName] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const [offlineOpen, setOfflineOpen] = useState(false);
+  const [offlineBundleDir, setOfflineBundleDir] = useState("");
+  const [inspectingOffline, setInspectingOffline] = useState(false);
+  const [applyingOffline, setApplyingOffline] = useState(false);
+  const [offlineInspect, setOfflineInspect] =
+    useState<OfflineEnhancedInspectResult | null>(null);
+  const [offlineError, setOfflineError] = useState<string | null>(null);
+  const [offlineConfirmChecked, setOfflineConfirmChecked] = useState(false);
+
+  useEffect(() => {
+    setMirrorBaseUrl(savedMirrorBaseUrl);
+  }, [savedMirrorBaseUrl]);
 
   const [checkingEnhanced, setCheckingEnhanced] = useState(false);
   const [planningEnhanced, setPlanningEnhanced] = useState(false);
@@ -309,7 +334,9 @@ export const UpdatesView: React.FC<Props> = ({
     planningEnhanced ||
     applyingEnhanced ||
     rollingBack ||
-    recoveringTx;
+    recoveringTx ||
+    inspectingOffline ||
+    applyingOffline;
   const anyUpdaterBusy =
     enhancedBusy ||
     updatingLauncher ||
@@ -330,6 +357,9 @@ export const UpdatesView: React.FC<Props> = ({
       setConfirmGateChecked(false);
       setEnhancedPlan(null);
       setRollbackConfirmOpen(false);
+      setOfflineInspect(null);
+      setOfflineConfirmChecked(false);
+      setOfflineError(null);
     }
   }, [activeInstance?.gameDir]);
 
@@ -406,7 +436,104 @@ export const UpdatesView: React.FC<Props> = ({
     );
   }, [targetDir, activeInstance, allInstances]);
 
+  const sameDirInstances = useMemo(() => {
+    const normTarget = normalizeDirPath(targetDir);
+    if (!normTarget) return [] as GameInstance[];
+    const byId = new Map<string, GameInstance>();
+    for (const inst of allInstances) {
+      if (normalizeDirPath(inst.gameDir) === normTarget) {
+        byId.set(inst.id, inst);
+      }
+    }
+    if (
+      activeInstance &&
+      normalizeDirPath(activeInstance.gameDir) === normTarget
+    ) {
+      byId.set(activeInstance.id, activeInstance);
+    }
+    return Array.from(byId.values());
+  }, [targetDir, activeInstance, allInstances]);
+
   const targetPath = matchingInstance?.gameDir || targetDir.trim();
+  const instanceChannel = useMemo(
+    () => normalizeInstanceUpdateChannel(matchingInstance?.updateChannel),
+    [matchingInstance?.updateChannel]
+  );
+  const getChannelBlockMessage = useCallback(
+    (
+      manifestChannel?: string | null,
+      betaDirNeedsExplicit = false
+    ): string | null => {
+      const isEnhancedManifest =
+        !manifestChannel || manifestChannel.toLowerCase() === "enhanced";
+      // Check ALL registrations sharing this physical directory regardless of list order.
+      for (const inst of sameDirInstances) {
+        const ch = normalizeInstanceUpdateChannel(inst.updateChannel);
+        if (ch === "unmanaged") {
+          return t.updates.updateChannelBlockedUnmanaged;
+        }
+        if (ch === "enhanced_dev" && isEnhancedManifest) {
+          return t.updates.updateChannelBlockedDev;
+        }
+      }
+      if (betaDirNeedsExplicit && isEnhancedManifest) {
+        const allExplicitEnhanced =
+          sameDirInstances.length > 0 &&
+          sameDirInstances.every(
+            (inst) =>
+              normalizeInstanceUpdateChannel(inst.updateChannel) === "enhanced"
+          );
+        if (!allExplicitEnhanced) {
+          return t.updates.updateChannelBlockedBetaDir;
+        }
+      }
+      return null;
+    },
+    [sameDirInstances, t]
+  );
+  const onlineChannelBlock = useMemo(
+    () =>
+      getChannelBlockMessage(
+        enhancedCheck?.manifest.channel ?? "enhanced",
+        Boolean(enhancedPlan?.betaDirRequiresExplicitChannel)
+      ),
+    [
+      getChannelBlockMessage,
+      enhancedCheck?.manifest.channel,
+      enhancedPlan?.betaDirRequiresExplicitChannel,
+    ]
+  );
+  const offlineChannelBlock = useMemo(
+    () =>
+      getChannelBlockMessage(
+        offlineInspect?.manifest.channel ?? "enhanced",
+        Boolean(offlineInspect?.plan.betaDirRequiresExplicitChannel)
+      ),
+    [
+      getChannelBlockMessage,
+      offlineInspect?.manifest.channel,
+      offlineInspect?.plan.betaDirRequiresExplicitChannel,
+    ]
+  );
+  const handleUpdateChannelChange = async (next: InstanceUpdateChannel) => {
+    if (!matchingInstance) return;
+    setSavingChannel(true);
+    try {
+      const updated = await api.setInstanceUpdateChannel(
+        matchingInstance.id,
+        next
+      );
+      setAllInstances(updated.instances);
+      onLauncherDataUpdated?.(updated);
+      setConfirmGateChecked(false);
+      setOfflineConfirmChecked(false);
+      notify(t.updates.updateChannelSavedToast);
+    } catch (e) {
+      notify(formatUpdaterError(e, t), true);
+    } finally {
+      setSavingChannel(false);
+    }
+  };
   const targetCoreJarPath = useMemo(
     () => resolveTargetCoreJarPath(enhancedCheck?.manifest),
     [enhancedCheck?.manifest]
@@ -532,6 +659,126 @@ export const UpdatesView: React.FC<Props> = ({
   const trimmedMirror = mirrorBaseUrl.trim();
   const mirrorInvalid =
     trimmedMirror.length > 0 && !trimmedMirror.startsWith("https://");
+  const mirrorDirty = trimmedMirror !== savedMirrorBaseUrl.trim();
+
+  const handleSaveMirrorUrl = async (nextRaw: string | null) => {
+    const cleaned = nextRaw?.trim() || null;
+    if (cleaned && !cleaned.startsWith("https://")) {
+      notify(t.updates.mirrorInvalidHttps, true);
+      return;
+    }
+    setSavingMirror(true);
+    try {
+      const saved = await api.saveUpdateMirrorUrl(cleaned);
+      setMirrorBaseUrl(saved ?? "");
+      onMirrorBaseUrlSaved(saved);
+      notify(saved ? t.updates.mirrorSavedToast : t.updates.mirrorClearedToast);
+    } catch (e) {
+      notify(formatUpdaterError(e, t), true);
+    } finally {
+      setSavingMirror(false);
+    }
+  };
+
+  const runOfflineInspect = async (bundleDir: string) => {
+    const trimmedBundle = bundleDir.trim();
+    const trimmedTarget = targetDir.trim();
+    if (!trimmedTarget) {
+      setOfflineInspect(null);
+      setOfflineError(t.updates.offlineTargetDirRequired);
+      return;
+    }
+    if (!trimmedBundle) {
+      setOfflineInspect(null);
+      setOfflineError(null);
+      return;
+    }
+    setInspectingOffline(true);
+    setOfflineError(null);
+    setOfflineConfirmChecked(false);
+    try {
+      const res = await api.inspectOfflineEnhancedBundle(
+        trimmedBundle,
+        trimmedTarget
+      );
+      setOfflineInspect(res);
+    } catch (e) {
+      setOfflineInspect(null);
+      setOfflineError(formatUpdaterError(e, t));
+    } finally {
+      setInspectingOffline(false);
+    }
+  };
+
+  const handleChooseOfflineDir = async () => {
+    const selected = await openDialog({
+      directory: true,
+      multiple: false,
+      title: t.updates.offlineDirLabel,
+    });
+    if (typeof selected === "string" && selected.trim()) {
+      setOfflineBundleDir(selected);
+      await runOfflineInspect(selected);
+    }
+  };
+
+  const offlineNeedsConfirmGate = Boolean(
+    offlineInspect &&
+      (offlineInspect.plan.conflicts.length > 0 ||
+        offlineInspect.plan.mode === "first_adoption_needs_confirm")
+  );
+  const canApplyOffline = Boolean(
+    !anyUpdaterBusy &&
+      !gameRunning &&
+      !offlineChannelBlock &&
+      targetPath &&
+      offlineBundleDir.trim() &&
+      offlineInspect &&
+      offlineInspect.readyToApply &&
+      !offlineInspect.plan.pendingRecovery &&
+      offlineInspect.plan.mode !== "up_to_date" &&
+      (!offlineNeedsConfirmGate || offlineConfirmChecked)
+  );
+
+  const handleApplyOffline = async () => {
+    if (!offlineInspect || !canApplyOffline) return;
+    const trimmedDir = targetPath;
+    const trimmedBundle = offlineBundleDir.trim();
+    setApplyingOffline(true);
+    setOfflineError(null);
+    onClearEnhancedProgress();
+    try {
+      const res = await api.applyOfflineEnhancedBundle({
+        bundleDir: trimmedBundle,
+        gameDir: trimmedDir,
+        allowInPlaceAdopt:
+          offlineInspect.plan.mode === "first_adoption_needs_confirm" &&
+          offlineConfirmChecked,
+        allowModifiedOverwrite:
+          offlineInspect.plan.mode === "upgrade" &&
+          offlineInspect.plan.conflicts.length > 0 &&
+          offlineConfirmChecked,
+        customInstanceName: customInstanceName.trim() || null,
+        targetInstanceId: matchingInstance?.id ?? null,
+        bindEnhancedCore: matchingInstance ? bindEnhancedCore : false,
+      });
+      setLastApplyResult(res);
+      setOfflineConfirmChecked(false);
+      setOfflineInspect(null);
+      await onEnhancedApplied(res);
+      await Promise.all([
+        refreshDirInspection(trimmedDir),
+        refreshInstancesList(),
+      ]);
+      notify(`${t.updates.offlineAppliedToast}: ${res.appliedTag} (#${res.appliedBuildId})`);
+    } catch (e) {
+      const msg = formatUpdaterError(e, t);
+      setOfflineError(msg);
+      notify(msg, true);
+    } finally {
+      setApplyingOffline(false);
+    }
+  };
 
   const needsConfirmGate = useMemo(() => {
     if (!enhancedPlan) return false;
@@ -558,6 +805,7 @@ export const UpdatesView: React.FC<Props> = ({
     if (enhancedPlan.launcherTooOld || enhancedPlan.downgradeBlocked) {
       return false;
     }
+    if (onlineChannelBlock) return false;
     if (enhancedPlan.pendingRecovery || enhancedPlan.mode === "up_to_date") return false;
     if (mirrorInvalid) return false;
     if (needsConfirmGate && !confirmGateChecked) return false;
@@ -575,6 +823,7 @@ export const UpdatesView: React.FC<Props> = ({
     anyUpdaterBusy,
     enhancedCheck,
     enhancedPlan,
+    onlineChannelBlock,
     mirrorInvalid,
     needsConfirmGate,
     confirmGateChecked,
@@ -1049,6 +1298,9 @@ export const UpdatesView: React.FC<Props> = ({
                   setEnhancedPlan(null);
                   setConfirmGateChecked(false);
                   setRollbackConfirmOpen(false);
+                  setOfflineInspect(null);
+                  setOfflineConfirmChecked(false);
+                  setOfflineError(null);
                 }}
                 placeholder={t.updates.targetDirPlaceholder}
                 className="fluent-input flex-1 min-w-[240px] h-9 px-3 text-[12px] font-mono disabled:opacity-60"
@@ -1131,7 +1383,45 @@ export const UpdatesView: React.FC<Props> = ({
                   {t.updates.unmanagedDir}
                 </div>
               )}
+
+              {matchingInstance && (
+                <div className="mt-2.5 pt-2.5 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <span className="text-[var(--text-secondary)] font-medium">
+                    {t.updates.updateChannelLabel}
+                  </span>
+                  <select
+                    aria-label={t.updates.updateChannelLabel}
+                    value={instanceChannel}
+                    disabled={anyUpdaterBusy || savingChannel || gameRunning}
+                    onChange={(e) =>
+                      void handleUpdateChannelChange(
+                        e.target.value as InstanceUpdateChannel
+                      )
+                    }
+                    className="fluent-input h-8 px-2.5 rounded-[6px] text-[12px] min-w-[220px] disabled:opacity-50"
+                  >
+                    <option value="auto">{t.updates.updateChannelAuto}</option>
+                    <option value="enhanced">
+                      {t.updates.updateChannelEnhanced}
+                    </option>
+                    <option value="enhanced_dev">
+                      {t.updates.updateChannelEnhancedDev}
+                    </option>
+                    <option value="unmanaged">
+                      {t.updates.updateChannelUnmanaged}
+                    </option>
+                  </select>
+                </div>
+              )}
             </div>
+
+            {/* Instance update channel protection block */}
+            {onlineChannelBlock && (
+              <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3.5 py-2.5 text-[12px] flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>{onlineChannelBlock}</span>
+              </div>
+            )}
 
             {/* Game running block warning */}
             {gameRunning && (
@@ -1485,6 +1775,18 @@ export const UpdatesView: React.FC<Props> = ({
                   )}
 
                   {/* Conflict / First-Time Adoption Gate */}
+                  {enhancedPlan.looksLikeBetaOrCustomDir && (
+                    <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3.5 py-2.5 space-y-1 text-[12px]">
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <ShieldAlert className="w-4 h-4 shrink-0" />
+                        <span>{t.updates.betaOrCustomDirWarnTitle}</span>
+                      </div>
+                      <p className="leading-relaxed opacity-90">
+                        {t.updates.betaOrCustomDirWarnDesc}
+                      </p>
+                    </div>
+                  )}
+
                   {needsConfirmGate && (
                     <div className="rounded-[8px] border border-[var(--warn-border)] bg-[var(--warn-bg)]/70 p-3.5 space-y-3">
                       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1593,6 +1895,226 @@ export const UpdatesView: React.FC<Props> = ({
               )}
             </div>
           )}
+
+          <ExpanderCard
+            icon={<PackageCheck className="w-4 h-4" />}
+            title={t.updates.offlineTitle}
+            subtitle={t.updates.offlineSubtitle}
+            open={offlineOpen}
+            onToggle={() => setOfflineOpen((v) => !v)}
+          >
+            <div className="space-y-3">
+              <p className="text-[11.5px] text-[var(--text-secondary)] leading-relaxed">
+                {t.updates.offlineHint}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={offlineBundleDir}
+                  disabled={anyUpdaterBusy}
+                  onChange={(e) => {
+                    setOfflineBundleDir(e.target.value);
+                    setOfflineInspect(null);
+                    setOfflineError(null);
+                    setOfflineConfirmChecked(false);
+                  }}
+                  placeholder={t.updates.offlineDirPlaceholder}
+                  className="fluent-input flex-1 min-w-[220px] h-8 px-2.5 text-[12px] font-mono disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  disabled={anyUpdaterBusy}
+                  onClick={handleChooseOfflineDir}
+                  className="fluent-btn-secondary h-8 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-40"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
+                  {t.updates.offlineChooseBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={anyUpdaterBusy || !offlineBundleDir.trim()}
+                  onClick={() => void runOfflineInspect(offlineBundleDir)}
+                  className="fluent-btn-secondary h-8 px-3 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 shrink-0 disabled:opacity-40"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${
+                      inspectingOffline ? "animate-spin" : ""
+                    }`}
+                  />
+                  {inspectingOffline
+                    ? t.updates.offlineInspecting
+                    : t.updates.offlineInspectBtn}
+                </button>
+              </div>
+
+              {offlineError && (
+                <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-2 text-[12px]">
+                  {offlineError}
+                </div>
+              )}
+
+              {offlineInspect && (
+                <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <Badge
+                      tone={offlineInspect.readyToApply ? "success" : "warn"}
+                    >
+                      {offlineInspect.readyToApply ? (
+                        <CheckCircle2 className="w-3 h-3" />
+                      ) : (
+                        <AlertTriangle className="w-3 h-3" />
+                      )}
+                      {offlineInspect.readyToApply
+                        ? t.updates.offlineReadyBadge
+                        : t.updates.offlineIncompleteBadge}
+                    </Badge>
+                    <Badge tone="neutral" className="font-mono">
+                      {offlineInspect.manifest.tag}
+                    </Badge>
+                    <Badge tone="neutral">
+                      #{offlineInspect.manifest.buildId}
+                    </Badge>
+                    {offlineInspect.sha256sumsPresent && (
+                      <Badge tone="neutral">
+                        {t.updates.offlineShaSumsFound}
+                      </Badge>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                    {offlineInspect.components.map((comp) => {
+                      const tone: BadgeTone = !comp.required
+                        ? "neutral"
+                        : comp.found && comp.sizeMatches
+                        ? "success"
+                        : "danger";
+                      const statusText = !comp.required
+                        ? t.updates.offlineCachedTag
+                        : !comp.found
+                        ? t.updates.offlineMissingTag
+                        : !comp.sizeMatches
+                        ? t.updates.offlineSizeMismatchTag
+                        : t.updates.offlineFoundTag;
+                      return (
+                        <div
+                          key={comp.name}
+                          className="rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-2.5 py-2 space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium uppercase text-[var(--text-primary)]">
+                              {comp.name}
+                            </span>
+                            <Badge tone={tone}>
+                              {comp.required
+                                ? `${t.updates.offlineRequiredTag} · ${statusText}`
+                                : statusText}
+                            </Badge>
+                          </div>
+                          <div className="font-mono text-[10.5px] text-[var(--text-tertiary)] truncate" title={comp.asset}>
+                            {comp.asset} · {formatBytes(comp.expectedSize)}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {offlineInspect.missingOrMismatched.length > 0 && (
+                    <div className="text-[11px] text-[var(--danger-text)] space-y-0.5">
+                      {offlineInspect.missingOrMismatched.map((m) => (
+                        <div key={m}>{m}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {offlineChannelBlock && (
+                    <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-2 text-[11.5px] flex items-center gap-2">
+                      <ShieldAlert className="w-4 h-4 shrink-0" />
+                      <span>{offlineChannelBlock}</span>
+                    </div>
+                  )}
+                  {offlineInspect.plan.looksLikeBetaOrCustomDir && (
+                    <div className="rounded-[8px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] px-3 py-2 text-[11.5px] space-y-0.5">
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t.updates.betaOrCustomDirWarnTitle}</span>
+                      </div>
+                      <p className="opacity-90">
+                        {t.updates.betaOrCustomDirWarnDesc}
+                      </p>
+                    </div>
+                  )}
+                  {offlineInspect.plan.pendingRecovery && (
+                    <div className="text-[11px] text-[var(--warn-text)]">
+                      {t.updates.pendingRecoveryDesc}
+                    </div>
+                  )}
+                  {offlineInspect.plan.launcherTooOld && (
+                    <div className="text-[11px] text-[var(--danger-text)]">
+                      {t.updates.launcherTooOldWarn}
+                    </div>
+                  )}
+                  {offlineInspect.plan.downgradeBlocked && (
+                    <div className="text-[11px] text-[var(--danger-text)]">
+                      {t.updates.downgradeBlockedWarn}
+                    </div>
+                  )}
+
+                  {offlineNeedsConfirmGate && (
+                    <label className="flex items-start gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={offlineConfirmChecked}
+                        disabled={anyUpdaterBusy}
+                        onChange={(e) =>
+                          setOfflineConfirmChecked(e.target.checked)
+                        }
+                      />
+                      <span>{t.updates.offlineConfirmLabel}</span>
+                    </label>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={!canApplyOffline}
+                      onClick={handleApplyOffline}
+                      className="fluent-btn-primary h-8 px-3.5 rounded-[6px] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-40"
+                    >
+                      {applyingOffline ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <DownloadCloud className="w-3.5 h-3.5" />
+                      )}
+                      {applyingOffline
+                        ? t.updates.offlineApplying
+                        : t.updates.offlineApplyBtn}
+                    </button>
+                    {applyingOffline && (
+                      <button
+                        type="button"
+                        disabled={cancelling}
+                        onClick={handleCancelUpdater}
+                        className="h-8 px-3 rounded-[6px] border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-[12px] font-medium flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        {cancelling
+                          ? t.updates.cancelling
+                          : t.updates.cancelAction}
+                      </button>
+                    )}
+                  </div>
+
+                  <ProgressPanel
+                    progress={enhancedProgress}
+                    stageLabel={t.updates.progressStage}
+                    active={applyingOffline}
+                  />
+                </div>
+              )}
+            </div>
+          </ExpanderCard>
 
         </section>
 
@@ -1958,13 +2480,41 @@ export const UpdatesView: React.FC<Props> = ({
               <label className="text-[12px] font-medium text-[var(--text-primary)]">
                 {t.updates.mirrorUrlLabel}
               </label>
-              <input
-                type="url"
-                disabled={anyUpdaterBusy} value={mirrorBaseUrl}
-                onChange={(e) => setMirrorBaseUrl(e.target.value)}
-                placeholder={t.updates.mirrorUrlPlaceholder}
-                className="fluent-input w-full h-8 px-2.5 text-[12px] font-mono"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="url"
+                  disabled={anyUpdaterBusy || savingMirror}
+                  value={mirrorBaseUrl}
+                  onChange={(e) => setMirrorBaseUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !mirrorInvalid && mirrorDirty) {
+                      void handleSaveMirrorUrl(mirrorBaseUrl);
+                    }
+                  }}
+                  placeholder={t.updates.mirrorUrlPlaceholder}
+                  className="fluent-input flex-1 min-w-[220px] h-8 px-2.5 text-[12px] font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={anyUpdaterBusy || savingMirror || mirrorInvalid || !mirrorDirty}
+                  onClick={() => void handleSaveMirrorUrl(mirrorBaseUrl)}
+                  className="fluent-btn-secondary h-8 px-3 rounded-[6px] text-[12px] font-medium disabled:opacity-40"
+                >
+                  {savingMirror ? t.updates.mirrorSaving : t.updates.mirrorSaveBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    anyUpdaterBusy ||
+                    savingMirror ||
+                    (!mirrorBaseUrl.trim() && !savedMirrorBaseUrl.trim())
+                  }
+                  onClick={() => void handleSaveMirrorUrl(null)}
+                  className="fluent-btn-secondary h-8 px-3 rounded-[6px] text-[12px] font-medium disabled:opacity-40"
+                >
+                  {t.updates.mirrorClearBtn}
+                </button>
+              </div>
               {mirrorInvalid ? (
                 <p className="text-[11px] text-[var(--danger-text)]">
                   {t.updates.mirrorInvalidHttps}

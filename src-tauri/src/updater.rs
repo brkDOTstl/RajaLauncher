@@ -27,6 +27,10 @@ pub const ENHANCED_REPO: &str = "brkDOTstl/beatoraja";
 pub const LAUNCHER_REPO: &str = "brkDOTstl/RajaLauncher";
 pub const ENHANCED_CHANNEL: &str = "enhanced";
 pub const LAUNCHER_CHANNEL: &str = "stable";
+pub const INSTANCE_CHANNEL_AUTO: &str = "auto";
+pub const INSTANCE_CHANNEL_ENHANCED: &str = "enhanced";
+pub const INSTANCE_CHANNEL_ENHANCED_DEV: &str = "enhanced_dev";
+pub const INSTANCE_CHANNEL_UNMANAGED: &str = "unmanaged";
 pub const PLATFORM_WIN_X64: &str = "windows-x64";
 pub const ENHANCED_TAG_PREFIX: &str = "enhanced-v";
 pub const LAUNCHER_TAG_PREFIX: &str = "v";
@@ -419,6 +423,10 @@ pub struct EnhancedUpdatePlan {
     pub preserved_legacy_cores: Vec<String>,
     pub ensure_dirs: Vec<String>,
     pub pending_recovery: bool,
+    #[serde(default)]
+    pub looks_like_beta_or_custom_dir: bool,
+    #[serde(default)]
+    pub beta_dir_requires_explicit_channel: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1134,7 +1142,7 @@ pub fn validate_official_url(raw_url: &str, allow_test_http: bool) -> Result<req
     Ok(parsed)
 }
 
-fn validate_mirror_base_url(raw: &str, allow_test_http: bool) -> Result<reqwest::Url, String> {
+pub fn validate_mirror_base_url(raw: &str, allow_test_http: bool) -> Result<reqwest::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Mirror URL cannot be empty".to_string());
@@ -3056,6 +3064,129 @@ fn component_pair<'a>(
     }
 }
 
+fn normalize_dir_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+pub fn normalize_instance_update_channel(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | INSTANCE_CHANNEL_AUTO => Ok(INSTANCE_CHANNEL_AUTO),
+        INSTANCE_CHANNEL_ENHANCED => Ok(INSTANCE_CHANNEL_ENHANCED),
+        INSTANCE_CHANNEL_ENHANCED_DEV => Ok(INSTANCE_CHANNEL_ENHANCED_DEV),
+        INSTANCE_CHANNEL_UNMANAGED => Ok(INSTANCE_CHANNEL_UNMANAGED),
+        other => Err(format!(
+            "Unsupported instance update channel '{}'. Allowed values: auto, enhanced, enhanced_dev, unmanaged.",
+            other
+        )),
+    }
+}
+
+pub fn check_instance_channel_block(instance_channel: &str, manifest_channel: &str) -> Option<String> {
+    match instance_channel.trim().to_ascii_lowercase().as_str() {
+        "" | INSTANCE_CHANNEL_AUTO | INSTANCE_CHANNEL_ENHANCED => None,
+        INSTANCE_CHANNEL_ENHANCED_DEV => {
+            if manifest_channel.eq_ignore_ascii_case(ENHANCED_CHANNEL) {
+                Some(
+                    "INSTANCE_CHANNEL_MISMATCH: This instance is pinned to Beta / Enhanced_dev and cannot be overwritten by Enhanced stable releases."
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        INSTANCE_CHANNEL_UNMANAGED => Some(
+            "INSTANCE_CHANNEL_UNMANAGED: This instance is marked Unmanaged (locked) and cannot be modified by the Enhanced updater."
+                .to_string(),
+        ),
+        other => Some(format!(
+            "INSTANCE_CHANNEL_UNKNOWN: Unsupported instance update channel '{}'. Update blocked to protect this directory.",
+            other
+        )),
+    }
+}
+
+fn dir_has_any_entry(game_dir: &Path) -> bool {
+    fs::read_dir(game_dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
+}
+
+pub fn ensure_instance_channel_allows_apply(
+    launcher_data: &LauncherData,
+    game_dir: &Path,
+    target_instance_id: Option<&str>,
+    manifest_channel: &str,
+) -> Result<(), String> {
+    let target_key = normalize_dir_key(game_dir);
+    if target_key.is_empty() {
+        return Ok(());
+    }
+    let dir_instances: Vec<&GameInstance> = launcher_data
+        .instances
+        .iter()
+        .filter(|i| normalize_dir_key(Path::new(&i.game_dir)) == target_key)
+        .collect();
+
+    // 1. Directory-wide protection: every instance registered on this physical directory
+    //    must allow the manifest channel, regardless of target_instance_id or list order.
+    for inst in &dir_instances {
+        if let Some(reason) = check_instance_channel_block(&inst.update_channel, manifest_channel) {
+            return Err(reason);
+        }
+    }
+
+    // 2. Existing Beta / dev directories default to protected when applying Enhanced stable:
+    //    legacy JSON defaults to "auto", so require explicit opt-in to "enhanced" on all entries
+    //    for that physical directory (and refuse unregistered non-empty Beta/dev directories).
+    if manifest_channel.eq_ignore_ascii_case(ENHANCED_CHANNEL)
+        && dir_name_looks_like_beta_or_dev(game_dir)
+        && dir_has_any_entry(game_dir)
+    {
+        let trimmed_tid = target_instance_id.map(str::trim).filter(|s| !s.is_empty());
+        let target_is_explicit_enhanced = trimmed_tid
+            .and_then(|tid| dir_instances.iter().find(|i| i.id == tid))
+            .map(|i| {
+                i.update_channel
+                    .trim()
+                    .eq_ignore_ascii_case(INSTANCE_CHANNEL_ENHANCED)
+            })
+            .unwrap_or(false);
+        let all_registered_explicit_enhanced = !dir_instances.is_empty()
+            && dir_instances.iter().all(|i| {
+                i.update_channel
+                    .trim()
+                    .eq_ignore_ascii_case(INSTANCE_CHANNEL_ENHANCED)
+            });
+        let allowed = if dir_instances.is_empty() {
+            false
+        } else if trimmed_tid.is_some() {
+            target_is_explicit_enhanced && all_registered_explicit_enhanced
+        } else {
+            all_registered_explicit_enhanced
+        };
+        if !allowed {
+            return Err(
+                "INSTANCE_CHANNEL_BETA_DIR_PROTECTED: Existing Beta / dev directory is protected by default. Switch all instance entries for this folder to Enhanced Stable explicitly before applying Enhanced stable updates."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn dir_name_looks_like_beta_or_dev(game_dir: &Path) -> bool {
+    let Some(name) = game_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("beta") || lower.contains("enhanced_dev") || lower.contains("enhanced-dev")
+}
+
 pub fn plan_enhanced_install_or_update(
     game_dir: &Path,
     manifest: &EnhancedManifest,
@@ -3303,6 +3434,12 @@ pub fn plan_enhanced_install_or_update(
         }
     }
 
+    let beta_dir_requires_explicit_channel = manifest.channel.eq_ignore_ascii_case(ENHANCED_CHANNEL)
+        && dir_name_looks_like_beta_or_dev(game_dir)
+        && dir_has_any_entry(game_dir);
+    let looks_like_beta_or_custom_dir = installed_state.is_none()
+        && (mode == "first_adoption_needs_confirm" || dir_name_looks_like_beta_or_dev(game_dir));
+
     Ok(EnhancedUpdatePlan {
         mode,
         target_build_id: manifest.build_id,
@@ -3324,6 +3461,8 @@ pub fn plan_enhanced_install_or_update(
         preserved_legacy_cores,
         ensure_dirs,
         pending_recovery,
+        looks_like_beta_or_custom_dir,
+        beta_dir_requires_explicit_channel,
     })
 }
 
@@ -3782,6 +3921,306 @@ where
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineBundleComponentStatus {
+    pub name: String,
+    pub asset: String,
+    pub expected_size: u64,
+    pub required: bool,
+    pub found: bool,
+    pub size_matches: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineEnhancedInspectResult {
+    pub bundle_dir: String,
+    pub manifest: EnhancedManifest,
+    pub plan: EnhancedUpdatePlan,
+    pub components: Vec<OfflineBundleComponentStatus>,
+    pub sha256sums_present: bool,
+    pub ready_to_apply: bool,
+    pub missing_or_mismatched: Vec<String>,
+}
+
+enum ZipSource<'a> {
+    Remote {
+        asset_urls: &'a EnhancedAssetUrls,
+        mirror_base_url: Option<&'a str>,
+        allow_test_http: bool,
+    },
+    LocalDir(&'a Path),
+}
+
+fn validate_single_asset_name(asset: &str) -> Result<String, String> {
+    let clean = validate_rel_path(asset)?;
+    if clean.contains('/') {
+        return Err(format!("Asset name must not contain directory separators: {}", asset));
+    }
+    Ok(clean)
+}
+
+pub fn read_offline_manifest(bundle_dir: &Path) -> Result<EnhancedManifest, String> {
+    let dir_meta = fs::symlink_metadata(bundle_dir)
+        .map_err(|e| format!("Bundle folder not accessible {}: {}", bundle_dir.display(), e))?;
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return Err(format!("Bundle path must be a regular directory: {}", bundle_dir.display()));
+    }
+    let manifest_path = bundle_dir.join(ENHANCED_MANIFEST_ASSET);
+    let meta = match fs::symlink_metadata(&manifest_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let has_sums = bundle_dir.join("SHA256SUMS.txt").is_file();
+            return Err(if has_sums {
+                "Found SHA256SUMS.txt, but enhanced-manifest.json is missing. Download enhanced-manifest.json from the same GitHub Release into this folder for safe offline verification, conflict checks, and rollback.".to_string()
+            } else {
+                format!(
+                    "Missing {} in bundle folder: {}",
+                    ENHANCED_MANIFEST_ASSET,
+                    bundle_dir.display()
+                )
+            });
+        }
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting {}: {}",
+                manifest_path.display(),
+                e
+            ));
+        }
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(format!(
+            "Manifest path must be a regular non-symlink file: {}",
+            manifest_path.display()
+        ));
+    }
+    if meta.len() > MAX_MANIFEST_BYTES as u64 {
+        return Err(format!(
+            "Offline manifest exceeds {} byte limit",
+            MAX_MANIFEST_BYTES
+        ));
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed reading {}: {}", manifest_path.display(), e))?;
+    let manifest: EnhancedManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid {}: {}", ENHANCED_MANIFEST_ASSET, e))?;
+    validate_enhanced_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+fn copy_verified_local_file<F>(
+    src: &Path,
+    dest: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel_flag: &AtomicBool,
+    scope: &str,
+    stage_label: &str,
+    base_bytes: u64,
+    total_all_bytes: u64,
+    progress_cb: &F,
+) -> Result<(), String>
+where
+    F: Fn(&UpdaterProgressEvent),
+{
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("Missing local package {}: {}", src.display(), e))?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(format!(
+            "Local package must be a regular non-symlink file: {}",
+            src.display()
+        ));
+    }
+    if meta.len() != expected_size {
+        return Err(format!(
+            "Local package size mismatch for {}: expected {} bytes, got {}",
+            src.display(),
+            expected_size,
+            meta.len()
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating staging dir {}: {}", parent.display(), e))?;
+    }
+    let mut reader = File::open(src)
+        .map_err(|e| format!("Failed opening local package {}: {}", src.display(), e))?;
+    let out_file = File::create(dest)
+        .map_err(|e| format!("Failed creating staged package {}: {}", dest.display(), e))?;
+    let mut writer = BufWriter::new(out_file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut copied: u64 = 0;
+
+    loop {
+        if cancel_flag.load(AtomicOrdering::SeqCst) {
+            drop(writer);
+            let _ = fs::remove_file(dest);
+            emit_progress(
+                progress_cb,
+                scope,
+                "cancelled",
+                "Update cancelled",
+                base_bytes + copied,
+                total_all_bytes,
+            );
+            return Err("Update cancelled by user".to_string());
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading local package {}: {}", src.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > expected_size {
+            drop(writer);
+            let _ = fs::remove_file(dest);
+            return Err(format!(
+                "Local package exceeded declared size {} bytes for {}",
+                expected_size,
+                src.display()
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Failed writing {}: {}", dest.display(), e))?;
+        hasher.update(&buf[..n]);
+        emit_progress(
+            progress_cb,
+            scope,
+            "verifying",
+            stage_label,
+            base_bytes + copied,
+            total_all_bytes,
+        );
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("Failed flushing {}: {}", dest.display(), e))?;
+    drop(writer);
+
+    if copied != expected_size {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "Local package size mismatch for {}: expected {} bytes, got {}",
+            src.display(),
+            expected_size,
+            copied
+        ));
+    }
+    let actual_sha: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+    if actual_sha != expected_sha256 {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "SHA-256 mismatch for local package {}: expected {}, got {}",
+            src.display(),
+            expected_sha256,
+            actual_sha
+        ));
+    }
+    Ok(())
+}
+
+pub fn inspect_offline_enhanced_bundle(
+    bundle_dir: &Path,
+    game_dir: &Path,
+) -> Result<OfflineEnhancedInspectResult, String> {
+    let manifest = read_offline_manifest(bundle_dir)?;
+    let plan = plan_enhanced_install_or_update(game_dir, &manifest)?;
+    let required_set: HashSet<&str> = plan
+        .components_to_download
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut components = Vec::with_capacity(3);
+    let mut missing_or_mismatched = Vec::new();
+
+    for comp_name in ["core", "deps", "runtime"] {
+        let (comp, _) = component_pair(comp_name, &manifest, None);
+        let required = required_set.contains(comp_name);
+        let clean_asset = validate_single_asset_name(&comp.asset)?;
+        let asset_path = bundle_dir.join(&clean_asset);
+        let (found, size_matches) = match fs::symlink_metadata(&asset_path) {
+            Ok(meta) if !is_symlink_or_reparse(&meta) && meta.is_file() => {
+                (true, meta.len() == comp.size)
+            }
+            _ => (false, false),
+        };
+        if required && (!found || !size_matches) {
+            missing_or_mismatched.push(if !found {
+                format!("Missing {}: {}", comp_name, clean_asset)
+            } else {
+                format!("Size mismatch {}: {}", comp_name, clean_asset)
+            });
+        }
+        components.push(OfflineBundleComponentStatus {
+            name: comp_name.to_string(),
+            asset: clean_asset,
+            expected_size: comp.size,
+            required,
+            found,
+            size_matches,
+        });
+    }
+
+    let sha256sums_present = bundle_dir.join("SHA256SUMS.txt").is_file();
+    let ready_to_apply =
+        !plan.launcher_too_old && !plan.downgrade_blocked && missing_or_mismatched.is_empty();
+
+    Ok(OfflineEnhancedInspectResult {
+        bundle_dir: bundle_dir.to_string_lossy().to_string(),
+        manifest,
+        plan,
+        components,
+        sha256sums_present,
+        ready_to_apply,
+        missing_or_mismatched,
+    })
+}
+
+pub async fn apply_offline_enhanced_bundle_with_process_check<F, G>(
+    bundle_dir: &Path,
+    game_dir: &Path,
+    opts: ApplyEnhancedOptions,
+    cancel_flag: &AtomicBool,
+    is_game_running: G,
+    launcher_data: &mut LauncherData,
+    progress_cb: F,
+) -> Result<EnhancedApplyResult, String>
+where
+    F: Fn(&UpdaterProgressEvent),
+    G: Fn() -> bool,
+{
+    let manifest = read_offline_manifest(bundle_dir)?;
+    ensure_instance_channel_allows_apply(
+        launcher_data,
+        game_dir,
+        opts.target_instance_id.as_deref(),
+        &manifest.channel,
+    )?;
+    let inspected = inspect_offline_enhanced_bundle(bundle_dir, game_dir)?;
+    if !inspected.missing_or_mismatched.is_empty() {
+        return Err(format!(
+            "Offline bundle incomplete: {}",
+            inspected.missing_or_mismatched.join("; ")
+        ));
+    }
+    apply_enhanced_from_zip_source(
+        game_dir,
+        &inspected.manifest,
+        ZipSource::LocalDir(bundle_dir),
+        opts,
+        cancel_flag,
+        is_game_running,
+        launcher_data,
+        progress_cb,
+    )
+    .await
+}
+
 pub async fn apply_enhanced_install_or_update_with_process_check<F, G>(
     game_dir: &Path,
     manifest: &EnhancedManifest,
@@ -3797,6 +4236,38 @@ where
     F: Fn(&UpdaterProgressEvent),
     G: Fn() -> bool,
 {
+    let mirror_copy = opts.mirror_base_url.clone();
+    apply_enhanced_from_zip_source(
+        game_dir,
+        manifest,
+        ZipSource::Remote {
+            asset_urls,
+            mirror_base_url: mirror_copy.as_deref(),
+            allow_test_http: endpoints.allows_test_http(),
+        },
+        opts,
+        cancel_flag,
+        is_game_running,
+        launcher_data,
+        progress_cb,
+    )
+    .await
+}
+
+async fn apply_enhanced_from_zip_source<F, G>(
+    game_dir: &Path,
+    manifest: &EnhancedManifest,
+    zip_source: ZipSource<'_>,
+    opts: ApplyEnhancedOptions,
+    cancel_flag: &AtomicBool,
+    is_game_running: G,
+    launcher_data: &mut LauncherData,
+    progress_cb: F,
+) -> Result<EnhancedApplyResult, String>
+where
+    F: Fn(&UpdaterProgressEvent),
+    G: Fn() -> bool,
+{
     if is_game_running() {
         return Err("Cannot update while game is running. Stop the game first.".to_string());
     }
@@ -3805,11 +4276,22 @@ where
     }
 
     validate_enhanced_manifest(manifest)?;
-    let allow_test_http = endpoints.allows_test_http();
-
-    validate_official_url(&asset_urls.core, allow_test_http)?;
-    validate_official_url(&asset_urls.deps, allow_test_http)?;
-    validate_official_url(&asset_urls.runtime, allow_test_http)?;
+    ensure_instance_channel_allows_apply(
+        launcher_data,
+        game_dir,
+        opts.target_instance_id.as_deref(),
+        &manifest.channel,
+    )?;
+    if let ZipSource::Remote {
+        asset_urls,
+        allow_test_http,
+        ..
+    } = zip_source
+    {
+        validate_official_url(&asset_urls.core, allow_test_http)?;
+        validate_official_url(&asset_urls.deps, allow_test_http)?;
+        validate_official_url(&asset_urls.runtime, allow_test_http)?;
+    }
 
     fs::create_dir_all(game_dir)
         .map_err(|e| format!("Failed creating game directory {}: {}", game_dir.display(), e))?;
@@ -3952,53 +4434,74 @@ where
         cleanup_empty_updater_dirs(game_dir);
     };
 
-    // 1. Download & verify component ZIPs
+    // 1. Obtain & verify component ZIPs (remote download or local offline bundle)
     let total_bytes = plan.total_download_bytes;
     let mut downloaded_so_far: u64 = 0;
 
     for comp_name in &plan.components_to_download {
         let (comp, _) = component_pair(comp_name, manifest, previous_state.as_ref());
-        let official_url = match comp_name.as_str() {
-            "core" => &asset_urls.core,
-            "deps" => &asset_urls.deps,
-            _ => &asset_urls.runtime,
-        };
-        let (fetch_url, extra_host) = match rewrite_asset_url_with_mirror(
-            official_url,
-            opts.mirror_base_url.as_deref(),
-            allow_test_http,
-        ) {
-            Ok(v) => v,
+        let clean_asset = match validate_single_asset_name(&comp.asset) {
+            Ok(a) => a,
             Err(e) => {
                 cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
                 return Err(e);
             }
         };
-        let client = match build_http_client(300, extra_host, allow_test_http) {
-            Ok(c) => c,
-            Err(e) => {
-                cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
-                return Err(e);
+        let zip_dest = download_dir.join(&clean_asset);
+        let acquire_res = match zip_source {
+            ZipSource::Remote {
+                asset_urls,
+                mirror_base_url,
+                allow_test_http,
+            } => {
+                let official_url = match comp_name.as_str() {
+                    "core" => &asset_urls.core,
+                    "deps" => &asset_urls.deps,
+                    _ => &asset_urls.runtime,
+                };
+                match rewrite_asset_url_with_mirror(official_url, mirror_base_url, allow_test_http)
+                    .and_then(|(fetch_url, extra_host)| {
+                        build_http_client(300, extra_host, allow_test_http)
+                            .map(|client| (fetch_url, client))
+                    }) {
+                    Ok((fetch_url, client)) => {
+                        let stage_msg = format!("Downloading {} ({})", comp_name, clean_asset);
+                        download_verified_file(
+                            &client,
+                            &fetch_url,
+                            &zip_dest,
+                            comp.size,
+                            &comp.sha256,
+                            cancel_flag,
+                            "enhanced",
+                            &stage_msg,
+                            downloaded_so_far,
+                            total_bytes,
+                            &progress_cb,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            ZipSource::LocalDir(bundle_dir) => {
+                let local_src = bundle_dir.join(&clean_asset);
+                let stage_msg = format!("Verifying local {} ({})", comp_name, clean_asset);
+                copy_verified_local_file(
+                    &local_src,
+                    &zip_dest,
+                    comp.size,
+                    &comp.sha256,
+                    cancel_flag,
+                    "enhanced",
+                    &stage_msg,
+                    downloaded_so_far,
+                    total_bytes,
+                    &progress_cb,
+                )
             }
         };
-
-        let zip_dest = download_dir.join(&comp.asset);
-        let stage_msg = format!("Downloading {} ({})", comp_name, comp.asset);
-        if let Err(e) = download_verified_file(
-            &client,
-            &fetch_url,
-            &zip_dest,
-            comp.size,
-            &comp.sha256,
-            cancel_flag,
-            "enhanced",
-            &stage_msg,
-            downloaded_so_far,
-            total_bytes,
-            &progress_cb,
-        )
-        .await
-        {
+        if let Err(e) = acquire_res {
             cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
             return Err(e);
         }
@@ -4008,7 +4511,7 @@ where
             &progress_cb,
             "enhanced",
             "extracting",
-            format!("Verifying and extracting {}", comp.asset),
+            format!("Verifying and extracting {}", clean_asset),
             downloaded_so_far,
             total_bytes,
         );
@@ -4299,6 +4802,13 @@ pub fn upsert_enhanced_instance(
             {
                 if bind_enhanced_core {
                     targeted.selected_core_jar = Some(core_jar.to_string());
+                }
+                if targeted.update_channel.trim().is_empty()
+                    || targeted
+                        .update_channel
+                        .eq_ignore_ascii_case(INSTANCE_CHANNEL_AUTO)
+                {
+                    targeted.update_channel = INSTANCE_CHANNEL_ENHANCED.to_string();
                 }
                 storage::merge_discovered_mods(targeted);
                 let cloned = targeted.clone();
@@ -7442,6 +7952,7 @@ mod tests {
             windows_raw_keyboard: true,
             audio_diagnostics: false,
             gc_preset: "default".to_string(),
+            update_channel: "auto".to_string(),
             mods: vec![],
             enabled_ir_paths: vec![],
             extra_ir_dirs: vec![],
@@ -7453,6 +7964,7 @@ mod tests {
             active_instance_id: Some("ed-inst-1".to_string()),
             instances: vec![ed_inst],
             global_custom_java_path: None,
+            update_mirror_base_url: None,
         };
 
         // 1. Default update in shared dir preserves ED + custom Java
@@ -11309,5 +11821,389 @@ fn main() {
             stop_mock_server(&base, srv);
             let _ = fs::remove_dir_all(&tmp);
         });
+    }
+
+    #[test]
+    fn offline_bundle_fresh_install_core_only_upgrade_rollback_and_tamper_guards() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!("raja-offline-7d-{}", Uuid::new_v4()));
+            let bundle_v1 = tmp.join("bundle-v1");
+            let bundle_v2 = tmp.join("bundle-v2");
+            let bundle_no_manifest = tmp.join("bundle-no-manifest");
+            let game_dir = tmp.join("game");
+            fs::create_dir_all(&bundle_v1).unwrap();
+            fs::create_dir_all(&bundle_v2).unwrap();
+            fs::create_dir_all(&bundle_no_manifest).unwrap();
+
+            // Missing enhanced-manifest.json with SHA256SUMS.txt yields clear guidance
+            fs::write(bundle_no_manifest.join("SHA256SUMS.txt"), "deadbeef  core.zip\n").unwrap();
+            let missing_err = inspect_offline_enhanced_bundle(&bundle_no_manifest, &game_dir)
+                .unwrap_err();
+            assert!(missing_err.contains("enhanced-manifest.json"));
+            assert!(missing_err.contains("SHA256SUMS.txt"));
+
+            // Synthetic v1 release with core, deps (+seed), runtime
+            let (m1, urls1, routes1) = build_synthetic_release_routes(
+                "http://127.0.0.1:1",
+                "enhanced-v0.9.0-build.1",
+                1,
+                "0.9.0",
+                &[("lib/beatoraja-0.9.0.jar", b"core-v1-bytes")],
+                &[("skin/default/play.lua", b"-- seed v1")],
+                &[("lib/dep-a.jar", b"dep-a-v1")],
+                &[("runtime/bin/java.exe", b"rt-v1")],
+                vec!["player".to_string()],
+                "1",
+                "1",
+                "1",
+            );
+            let write_route = |dir: &Path, url: &str, name: &str, routes: &HashMap<String, (u16, String, Vec<u8>)>| {
+                let path = url.strip_prefix("http://127.0.0.1:1").unwrap();
+                fs::write(dir.join(name), &routes[path].2).unwrap();
+            };
+            write_json_atomic(&bundle_v1.join(ENHANCED_MANIFEST_ASSET), &m1).unwrap();
+            write_route(&bundle_v1, &urls1.core, &m1.components.core.asset, &routes1);
+            write_route(&bundle_v1, &urls1.deps, &m1.components.deps.asset, &routes1);
+            write_route(&bundle_v1, &urls1.runtime, &m1.components.runtime.asset, &routes1);
+
+            let inspected_v1 = inspect_offline_enhanced_bundle(&bundle_v1, &game_dir).unwrap();
+            assert!(inspected_v1.ready_to_apply);
+            assert_eq!(inspected_v1.plan.mode, "fresh_install");
+            assert_eq!(inspected_v1.components.iter().filter(|c| c.required).count(), 3);
+
+            let mut launcher_data = LauncherData::default();
+            let cancel = AtomicBool::new(false);
+            let res_v1 = apply_offline_enhanced_bundle_with_process_check(
+                &bundle_v1,
+                &game_dir,
+                ApplyEnhancedOptions::default(),
+                &cancel,
+                || false,
+                &mut launcher_data,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(res_v1.applied_build_id, 1);
+            assert_eq!(fs::read(game_dir.join("lib/beatoraja-0.9.0.jar")).unwrap(), b"core-v1-bytes");
+            assert_eq!(fs::read_to_string(game_dir.join("skin/default/play.lua")).unwrap(), "-- seed v1");
+            assert!(game_dir.join("player").is_dir());
+
+            // Simulate user seed edit (must survive offline upgrade!)
+            fs::write(game_dir.join("skin/default/play.lua"), "-- user edit").unwrap();
+
+            // Synthetic v2 release where only core changed; put ONLY core.zip in bundle_v2
+            let (m2, urls2, routes2) = build_synthetic_release_routes(
+                "http://127.0.0.1:1",
+                "enhanced-v0.9.0-build.2",
+                2,
+                "0.9.0",
+                &[("lib/beatoraja-0.9.0.jar", b"core-v2-bytes")],
+                &[("skin/default/play.lua", b"-- seed v1")],
+                &[("lib/dep-a.jar", b"dep-a-v1")],
+                &[("runtime/bin/java.exe", b"rt-v1")],
+                vec!["player".to_string()],
+                "2",
+                "1",
+                "1",
+            );
+            write_json_atomic(&bundle_v2.join(ENHANCED_MANIFEST_ASSET), &m2).unwrap();
+            write_route(&bundle_v2, &urls2.core, &m2.components.core.asset, &routes2);
+
+            let inspected_v2 = inspect_offline_enhanced_bundle(&bundle_v2, &game_dir).unwrap();
+            assert!(inspected_v2.ready_to_apply);
+            assert_eq!(inspected_v2.plan.mode, "upgrade");
+            assert_eq!(inspected_v2.plan.components_to_download, vec!["core"]);
+
+            // Tampered core ZIP (same size, wrong byte) fails closed without touching v1
+            let core_v2_path = bundle_v2.join(&m2.components.core.asset);
+            let orig_v2 = fs::read(&core_v2_path).unwrap();
+            let mut tampered = orig_v2.clone();
+            tampered[0] ^= 0xFF;
+            fs::write(&core_v2_path, &tampered).unwrap();
+            let tamper_err = apply_offline_enhanced_bundle_with_process_check(
+                &bundle_v2,
+                &game_dir,
+                ApplyEnhancedOptions::default(),
+                &cancel,
+                || false,
+                &mut launcher_data,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(tamper_err.contains("SHA-256 mismatch"));
+            assert_eq!(fs::read(game_dir.join("lib/beatoraja-0.9.0.jar")).unwrap(), b"core-v1-bytes");
+            assert!(!game_dir.join(TX_FILE).exists());
+
+            // Restore valid core v2 -> upgrade succeeds, preserves user config, rollback restores v1
+            fs::write(&core_v2_path, &orig_v2).unwrap();
+            let res_v2 = apply_offline_enhanced_bundle_with_process_check(
+                &bundle_v2,
+                &game_dir,
+                ApplyEnhancedOptions::default(),
+                &cancel,
+                || false,
+                &mut launcher_data,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(res_v2.applied_build_id, 2);
+            assert_eq!(res_v2.components_downloaded, vec!["core"]);
+            assert_eq!(fs::read(game_dir.join("lib/beatoraja-0.9.0.jar")).unwrap(), b"core-v2-bytes");
+            assert_eq!(fs::read_to_string(game_dir.join("skin/default/play.lua")).unwrap(), "-- user edit");
+
+            let rb = rollback_last_enhanced_update(&game_dir).unwrap();
+            assert_eq!(rb.restored_build_id, Some(1));
+            assert_eq!(fs::read(game_dir.join("lib/beatoraja-0.9.0.jar")).unwrap(), b"core-v1-bytes");
+
+            let _ = fs::remove_dir_all(&tmp);
+        });
+    }
+
+    #[test]
+    fn instance_update_channel_blocks_beta_and_unmanaged_and_flags_beta_dir() {
+        assert_eq!(normalize_instance_update_channel("AUTO").unwrap(), "auto");
+        assert_eq!(normalize_instance_update_channel("enhanced_dev").unwrap(), "enhanced_dev");
+        assert_eq!(normalize_instance_update_channel("unmanaged").unwrap(), "unmanaged");
+        assert!(normalize_instance_update_channel("nightly").is_err());
+
+        assert!(check_instance_channel_block("auto", ENHANCED_CHANNEL).is_none());
+        assert!(check_instance_channel_block("enhanced", ENHANCED_CHANNEL).is_none());
+        assert!(check_instance_channel_block("enhanced_dev", ENHANCED_CHANNEL)
+            .unwrap()
+            .contains("INSTANCE_CHANNEL_MISMATCH"));
+        assert!(check_instance_channel_block("enhanced_dev", "enhanced_dev").is_none());
+        assert!(check_instance_channel_block("unmanaged", ENHANCED_CHANNEL)
+            .unwrap()
+            .contains("INSTANCE_CHANNEL_UNMANAGED"));
+        assert!(check_instance_channel_block("unmanaged", "enhanced_dev")
+            .unwrap()
+            .contains("INSTANCE_CHANNEL_UNMANAGED"));
+        assert!(check_instance_channel_block("unknown_chan", ENHANCED_CHANNEL)
+            .unwrap()
+            .contains("INSTANCE_CHANNEL_UNKNOWN"));
+
+        assert!(dir_name_looks_like_beta_or_dev(Path::new(r"D:\Games\Beatoraja_Desout_Beta")));
+        assert!(dir_name_looks_like_beta_or_dev(Path::new(r"D:\Games\beatoraja-enhanced-dev")));
+        assert!(!dir_name_looks_like_beta_or_dev(Path::new(r"D:\Games\Beatoraja_Desout")));
+
+        // Legacy JSON omitting updateChannel defaults to "auto"
+        let legacy_json = r#"{
+            "id": "legacy-1",
+            "name": "Legacy",
+            "gameDir": "D:\\Games\\Beatoraja_Desout_Beta",
+            "selectedCoreJar": "lib/beatoraja-0.9.0.jar",
+            "runtimeMode": "bundled",
+            "customJavaPath": null,
+            "jvmMaxMemMb": 4096,
+            "jvmExtraArgs": "",
+            "processPriority": "normal",
+            "protectConfig": true,
+            "mods": [],
+            "enabledIrPaths": [],
+            "extraIrDirs": [],
+            "presets": [],
+            "activePresetId": null
+        }"#;
+        let mut legacy_inst: GameInstance = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_inst.update_channel, "auto");
+
+        // Block enforcement before any disk mutation
+        let tmp = std::env::temp_dir().join(format!("raja-chan-guard-{}", Uuid::new_v4()));
+        let beta_dir = tmp.join("Beatoraja_Desout_Beta");
+        fs::create_dir_all(beta_dir.join("lib")).unwrap();
+        fs::write(beta_dir.join("lib/beatoraja-0.9.0.jar"), b"beta-core-bytes").unwrap();
+        let manifest = build_synthetic_release_routes(
+            "http://127.0.0.1:1",
+            "enhanced-v0.9.0-build.10",
+            10,
+            "0.9.0",
+            &[("lib/beatoraja-0.9.0.jar", b"stable-core-bytes")],
+            &[],
+            &[("lib/dep-a.jar", b"dep-a-v1")],
+            &[("runtime/bin/java.exe", b"rt-v1")],
+            vec!["player".to_string()],
+            "1",
+            "1",
+            "1",
+        )
+        .0;
+
+        // "auto" on Beatoraja_Desout_Beta flags looks_like_beta_or_custom_dir AND beta_dir_requires_explicit_channel
+        let plan = plan_enhanced_install_or_update(&beta_dir, &manifest).unwrap();
+        assert_eq!(plan.mode, "first_adoption_needs_confirm");
+        assert!(plan.looks_like_beta_or_custom_dir);
+        assert!(plan.beta_dir_requires_explicit_channel);
+
+        // Legacy JSON defaulting to "auto" on an existing Beta dir MUST be blocked before overwrite
+        legacy_inst.game_dir = beta_dir.to_string_lossy().to_string();
+        let legacy_data = LauncherData {
+            language: None,
+            active_instance_id: Some("legacy-1".to_string()),
+            instances: vec![legacy_inst.clone()],
+            global_custom_java_path: None,
+            update_mirror_base_url: None,
+        };
+        assert!(
+            ensure_instance_channel_allows_apply(&legacy_data, &beta_dir, Some("legacy-1"), ENHANCED_CHANNEL)
+                .unwrap_err()
+                .contains("INSTANCE_CHANNEL_BETA_DIR_PROTECTED")
+        );
+        // Unregistered non-empty Beta dir MUST also be blocked
+        let empty_reg_data = LauncherData {
+            language: None,
+            active_instance_id: None,
+            instances: vec![],
+            global_custom_java_path: None,
+            update_mirror_base_url: None,
+        };
+        assert!(
+            ensure_instance_channel_allows_apply(&empty_reg_data, &beta_dir, None, ENHANCED_CHANNEL)
+                .unwrap_err()
+                .contains("INSTANCE_CHANNEL_BETA_DIR_PROTECTED")
+        );
+
+        // Dual-instance same physical directory: BOTH orders MUST enforce sibling protection!
+        legacy_inst.update_channel = "enhanced_dev".to_string();
+        let mut enh_inst = legacy_inst.clone();
+        enh_inst.id = "enh-1".to_string();
+        enh_inst.update_channel = "enhanced".to_string();
+        let data_beta_first = LauncherData {
+            language: None,
+            active_instance_id: Some("enh-1".to_string()),
+            instances: vec![legacy_inst.clone(), enh_inst.clone()],
+            global_custom_java_path: None,
+            update_mirror_base_url: None,
+        };
+        let data_enh_first = LauncherData {
+            language: None,
+            active_instance_id: Some("enh-1".to_string()),
+            instances: vec![enh_inst.clone(), legacy_inst.clone()],
+            global_custom_java_path: None,
+            update_mirror_base_url: None,
+        };
+        for d in [&data_beta_first, &data_enh_first] {
+            assert!(ensure_instance_channel_allows_apply(d, &beta_dir, Some("legacy-1"), ENHANCED_CHANNEL)
+                .unwrap_err()
+                .contains("INSTANCE_CHANNEL_MISMATCH"));
+            assert!(ensure_instance_channel_allows_apply(d, &beta_dir, Some("enh-1"), ENHANCED_CHANNEL)
+                .unwrap_err()
+                .contains("INSTANCE_CHANNEL_MISMATCH"));
+            assert!(ensure_instance_channel_allows_apply(d, &beta_dir, None, ENHANCED_CHANNEL)
+                .unwrap_err()
+                .contains("INSTANCE_CHANNEL_MISMATCH"));
+        }
+
+        // Dual-instance unmanaged on normal directory: BOTH orders blocked!
+        let normal_dir = tmp.join("Beatoraja_Desout");
+        fs::create_dir_all(&normal_dir).unwrap();
+        let mut unm_norm = legacy_inst.clone();
+        unm_norm.game_dir = normal_dir.to_string_lossy().to_string();
+        unm_norm.update_channel = "unmanaged".to_string();
+        let mut enh_norm = enh_inst.clone();
+        enh_norm.game_dir = normal_dir.to_string_lossy().to_string();
+        for pair in [vec![unm_norm.clone(), enh_norm.clone()], vec![enh_norm.clone(), unm_norm.clone()]] {
+            let d = LauncherData {
+                language: None,
+                active_instance_id: Some("enh-1".to_string()),
+                instances: pair,
+                global_custom_java_path: None,
+                update_mirror_base_url: None,
+            };
+            assert!(ensure_instance_channel_allows_apply(&d, &normal_dir, Some("enh-1"), ENHANCED_CHANNEL)
+                .unwrap_err()
+                .contains("INSTANCE_CHANNEL_UNMANAGED"));
+        }
+
+        // Dual-instance [auto, enhanced] and [enhanced, auto] on Beta dir: BOTH orders blocked until all entries are explicit enhanced
+        let mut auto_beta = legacy_inst.clone();
+        auto_beta.update_channel = "auto".to_string();
+        for pair in [vec![auto_beta.clone(), enh_inst.clone()], vec![enh_inst.clone(), auto_beta.clone()]] {
+            let d = LauncherData {
+                language: None,
+                active_instance_id: Some("enh-1".to_string()),
+                instances: pair,
+                global_custom_java_path: None,
+                update_mirror_base_url: None,
+            };
+            assert!(ensure_instance_channel_allows_apply(&d, &beta_dir, Some("enh-1"), ENHANCED_CHANNEL)
+                .unwrap_err()
+                .contains("INSTANCE_CHANNEL_BETA_DIR_PROTECTED"));
+        }
+
+        // Explicitly switching all entries on Beta dir to "enhanced" unlocks apply
+        let mut explicit_beta = legacy_inst.clone();
+        explicit_beta.update_channel = "enhanced".to_string();
+        let all_enh_data = LauncherData {
+            language: None,
+            active_instance_id: Some("enh-1".to_string()),
+            instances: vec![explicit_beta, enh_inst.clone()],
+            global_custom_java_path: None,
+            update_mirror_base_url: None,
+        };
+        assert!(ensure_instance_channel_allows_apply(&all_enh_data, &beta_dir, Some("enh-1"), ENHANCED_CHANNEL).is_ok());
+
+        // Offline apply also blocks legacy "auto" on Beta dir and dual-instance enhanced_dev before touching disk
+        let bundle_dir = tmp.join("bundle");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        write_json_atomic(&bundle_dir.join(ENHANCED_MANIFEST_ASSET), &manifest).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut legacy_mut = legacy_data.clone();
+        let legacy_offline_err = rt
+            .block_on(apply_offline_enhanced_bundle_with_process_check(
+                &bundle_dir,
+                &beta_dir,
+                ApplyEnhancedOptions {
+                    allow_in_place_adopt: true,
+                    allow_modified_overwrite: true,
+                    target_instance_id: Some("legacy-1".to_string()),
+                    ..Default::default()
+                },
+                &cancel,
+                || false,
+                &mut legacy_mut,
+                |_| {},
+            ))
+            .unwrap_err();
+        assert!(legacy_offline_err.contains("INSTANCE_CHANNEL_BETA_DIR_PROTECTED"));
+        assert_eq!(fs::read(beta_dir.join("lib/beatoraja-0.9.0.jar")).unwrap(), b"beta-core-bytes");
+
+        let mut data_mut = data_beta_first.clone();
+        let offline_err = rt
+            .block_on(apply_offline_enhanced_bundle_with_process_check(
+                &bundle_dir,
+                &beta_dir,
+                ApplyEnhancedOptions {
+                    allow_in_place_adopt: true,
+                    allow_modified_overwrite: true,
+                    target_instance_id: Some("enh-1".to_string()),
+                    ..Default::default()
+                },
+                &cancel,
+                || false,
+                &mut data_mut,
+                |_| {},
+            ))
+            .unwrap_err();
+        assert!(offline_err.contains("INSTANCE_CHANNEL_MISMATCH"));
+        assert_eq!(fs::read(beta_dir.join("lib/beatoraja-0.9.0.jar")).unwrap(), b"beta-core-bytes");
+
+        // upsert_enhanced_instance must never overwrite explicit enhanced_dev / unmanaged
+        let mut dev_data = data_beta_first.clone();
+        let kept_dev = upsert_enhanced_instance(
+            &mut dev_data,
+            &beta_dir,
+            None,
+            "lib/beatoraja-0.9.0.jar",
+            Some("legacy-1"),
+            false,
+        );
+        assert_eq!(kept_dev.update_channel, "enhanced_dev");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

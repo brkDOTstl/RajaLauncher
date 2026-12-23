@@ -1109,6 +1109,7 @@ mod tests {
             windows_raw_keyboard: false,
             audio_diagnostics: false,
             gc_preset: "default".to_string(),
+            update_channel: "auto".to_string(),
             mods,
             enabled_ir_paths: vec![],
             extra_ir_dirs: vec![],

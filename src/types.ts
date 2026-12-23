@@ -8,6 +8,22 @@ export function normalizeWasapiMode(mode?: WasapiMode): WasapiMode {
 
 export type GcPreset = "default" | "auto-zgc" | "zgc" | "g1-lowpause";
 
+export type InstanceUpdateChannel =
+  | "auto"
+  | "enhanced"
+  | "enhanced_dev"
+  | "unmanaged";
+
+export function normalizeInstanceUpdateChannel(
+  channel?: string | null
+): InstanceUpdateChannel {
+  const lower = (channel ?? "").trim().toLowerCase();
+  if (lower === "enhanced" || lower === "enhanced_dev" || lower === "unmanaged") {
+    return lower;
+  }
+  return "auto";
+}
+
 export function normalizeGcPreset(preset?: GcPreset | string): GcPreset {
   return preset === "auto-zgc" || preset === "zgc" || preset === "g1-lowpause"
     ? preset
@@ -149,6 +165,7 @@ export interface LauncherData {
   activeInstanceId: string | null;
   instances: GameInstance[];
   globalCustomJavaPath: string | null;
+  updateMirrorBaseUrl?: string | null;
 }
 
 export interface GameInstance {
@@ -163,6 +180,7 @@ export interface GameInstance {
   processPriority: "normal" | "above_normal" | "high";
   protectConfig: boolean;
   gcPreset?: GcPreset;
+  updateChannel?: InstanceUpdateChannel;
   wasapiMode?: WasapiMode;
   windowsRawKeyboard?: boolean;
   audioDiagnostics?: boolean;
@@ -861,6 +879,8 @@ export interface EnhancedUpdatePlan {
   preservedLegacyCores: string[];
   ensureDirs: string[];
   pendingRecovery: boolean;
+  looksLikeBetaOrCustomDir?: boolean;
+  betaDirRequiresExplicitChannel?: boolean;
 }
 
 export interface EnhancedApplyResult {
@@ -936,6 +956,25 @@ export interface StandaloneRuntimeInstallResult {
   playIncompatibilityReason: string | null;
   compatibleWithConfig: boolean;
   configIncompatibilityReason: string | null;
+}
+
+export interface OfflineBundleComponentStatus {
+  name: string;
+  asset: string;
+  expectedSize: number;
+  required: boolean;
+  found: boolean;
+  sizeMatches: boolean;
+}
+
+export interface OfflineEnhancedInspectResult {
+  bundleDir: string;
+  manifest: EnhancedManifest;
+  plan: EnhancedUpdatePlan;
+  components: OfflineBundleComponentStatus[];
+  sha256sumsPresent: boolean;
+  readyToApply: boolean;
+  missingOrMismatched: string[];
 }
 
 export interface StartupUpdateAlert {

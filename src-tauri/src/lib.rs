@@ -1032,6 +1032,12 @@ async fn apply_enhanced_update_cmd(
         .lock()
         .map_err(|_| "State lock error".to_string())?
         .clone();
+    updater::ensure_instance_channel_allows_apply(
+        &launcher_data_copy,
+        Path::new(&game_dir),
+        target_instance_id.as_deref(),
+        &manifest.channel,
+    )?;
 
     let cancel_token = state.updater_cancel.clone();
     cancel_token.store(false, Ordering::SeqCst);
@@ -1065,6 +1071,121 @@ async fn apply_enhanced_update_cmd(
     )
     .await?;
 
+    let mut guard = state.data.lock().map_err(|_| "State lock error")?;
+    let updated_inst = updater::upsert_enhanced_instance(
+        &mut guard,
+        Path::new(&game_dir),
+        custom_instance_name,
+        &core_jar,
+        target_instance_id.as_deref(),
+        bind_core,
+    );
+    storage::save_launcher_data(&guard)?;
+    result.instance = updated_inst;
+    result.launcher_data = guard.clone();
+    Ok(result)
+}
+
+#[tauri::command]
+fn set_instance_update_channel_cmd(
+    state: State<AppState>,
+    instance_id: String,
+    channel: String,
+) -> Result<LauncherData, String> {
+    let normalized = updater::normalize_instance_update_channel(&channel)?;
+    let mut guard = state.data.lock().map_err(|_| "State lock error".to_string())?;
+    let Some(inst) = guard.instances.iter_mut().find(|i| i.id == instance_id) else {
+        return Err(format!("Instance '{}' not found", instance_id));
+    };
+    inst.update_channel = normalized.to_string();
+    storage::save_launcher_data(&guard)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn save_update_mirror_url_cmd(
+    state: State<AppState>,
+    mirror_base_url: Option<String>,
+) -> Result<Option<String>, String> {
+    let cleaned = match mirror_base_url.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => {
+            updater::validate_mirror_base_url(raw, false)?;
+            Some(raw.to_string())
+        }
+    };
+    let mut guard = state.data.lock().map_err(|_| "State lock error".to_string())?;
+    guard.update_mirror_base_url = cleaned.clone();
+    storage::save_launcher_data(&guard)?;
+    Ok(cleaned)
+}
+
+#[tauri::command]
+fn inspect_offline_enhanced_bundle_cmd(
+    bundle_dir: String,
+    game_dir: String,
+) -> Result<updater::OfflineEnhancedInspectResult, String> {
+    updater::inspect_offline_enhanced_bundle(Path::new(&bundle_dir), Path::new(&game_dir))
+}
+
+#[tauri::command]
+async fn apply_offline_enhanced_bundle_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bundle_dir: String,
+    game_dir: String,
+    allow_in_place_adopt: bool,
+    allow_modified_overwrite: bool,
+    custom_instance_name: Option<String>,
+    target_instance_id: Option<String>,
+    bind_enhanced_core: Option<bool>,
+) -> Result<updater::EnhancedApplyResult, String> {
+    let _upd_guard = acquire_updater_lock(&state.updater_busy, &state.proc_state)?;
+    let bind_core = bind_enhanced_core.unwrap_or(false);
+    let offline_manifest = updater::read_offline_manifest(Path::new(&bundle_dir))?;
+    let mut launcher_data_copy = state
+        .data
+        .lock()
+        .map_err(|_| "State lock error".to_string())?
+        .clone();
+    updater::ensure_instance_channel_allows_apply(
+        &launcher_data_copy,
+        Path::new(&game_dir),
+        target_instance_id.as_deref(),
+        &offline_manifest.channel,
+    )?;
+
+    let cancel_token = state.updater_cancel.clone();
+    cancel_token.store(false, Ordering::SeqCst);
+
+    let proc_state_for_check = state.proc_state.clone();
+    let app_for_events = app.clone();
+    let mut result = updater::apply_offline_enhanced_bundle_with_process_check(
+        Path::new(&bundle_dir),
+        Path::new(&game_dir),
+        updater::ApplyEnhancedOptions {
+            allow_in_place_adopt,
+            allow_modified_overwrite,
+            mirror_base_url: None,
+            custom_instance_name: custom_instance_name.clone(),
+            target_instance_id: target_instance_id.clone(),
+            bind_enhanced_core: bind_core,
+        },
+        &cancel_token,
+        move || {
+            proc_state_for_check
+                .lock()
+                .map(|p| p.pid.is_some())
+                .unwrap_or(false)
+        },
+        &mut launcher_data_copy,
+        move |evt| {
+            let _ = app_for_events.emit("updater-progress", evt.clone());
+        },
+    )
+    .await?;
+
+    let core_jar = offline_manifest.resolved_core_jar_path();
     let mut guard = state.data.lock().map_err(|_| "State lock error")?;
     let updated_inst = updater::upsert_enhanced_instance(
         &mut guard,
@@ -1252,6 +1373,10 @@ pub fn run() {
             install_bundled_runtime_cmd,
             plan_enhanced_update_cmd,
             apply_enhanced_update_cmd,
+            set_instance_update_channel_cmd,
+            save_update_mirror_url_cmd,
+            inspect_offline_enhanced_bundle_cmd,
+            apply_offline_enhanced_bundle_cmd,
             cancel_updater_cmd,
             rollback_enhanced_update_cmd,
             recover_enhanced_transaction_cmd,

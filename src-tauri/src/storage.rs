@@ -110,6 +110,7 @@ fn build_instance_with_overrides(
         windows_raw_keyboard: false,
         audio_diagnostics: false,
         gc_preset: "auto-zgc".to_string(),
+        update_channel: "auto".to_string(),
         mods: scan.discovered_mods,
         enabled_ir_paths,
         extra_ir_dirs: Vec::new(),
@@ -134,12 +135,14 @@ pub fn build_enhanced_instance_from_dir(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("lib/beatoraja-0.9.0.jar");
-    build_instance_with_overrides(
+    let mut inst = build_instance_with_overrides(
         game_dir,
         custom_name,
         Some(jar.to_string()),
         Some("bundled".to_string()),
-    )
+    );
+    inst.update_channel = "enhanced".to_string();
+    inst
 }
 
 /// Reconciles `LauncherData` when the executable sits inside a relocatable/embedded game directory:
@@ -285,6 +288,7 @@ mod tests {
             windows_raw_keyboard: false,
             audio_diagnostics: false,
             gc_preset: "default".to_string(),
+            update_channel: "auto".to_string(),
             mods: vec![
                 ModAgentConfig {
                     id: "auto:mod/deleted.jar".to_string(),
@@ -372,6 +376,7 @@ mod tests {
             windows_raw_keyboard: false,
             audio_diagnostics: false,
             gc_preset: "default".to_string(),
+            update_channel: "auto".to_string(),
             mods: vec![ModAgentConfig {
                 id: "auto:mod/alpha/alpha-agent.jar".to_string(),
                 name: "alpha-agent".to_string(),
@@ -456,6 +461,7 @@ mod tests {
                 windows_raw_keyboard: false,
                 audio_diagnostics: false,
                 gc_preset: "default".to_string(),
+                update_channel: "auto".to_string(),
                 mods: vec![],
                 enabled_ir_paths: vec![],
                 extra_ir_dirs: vec![],
@@ -463,6 +469,7 @@ mod tests {
                 active_preset_id: None,
             }],
             global_custom_java_path: None,
+            update_mirror_base_url: None,
         };
 
         let changed = reconcile_embedded_instance(&mut data, &moved_dir);
@@ -531,6 +538,7 @@ mod tests {
                 windows_raw_keyboard: false,
                 audio_diagnostics: false,
                 gc_preset: "default".to_string(),
+                update_channel: "auto".to_string(),
                 mods: vec![],
                 enabled_ir_paths: vec![],
                 extra_ir_dirs: vec![],
@@ -538,6 +546,7 @@ mod tests {
                 active_preset_id: None,
             }],
             global_custom_java_path: None,
+            update_mirror_base_url: None,
         };
 
         let changed = reconcile_embedded_instance(&mut data, &moved_dir);
