@@ -16,7 +16,7 @@ import {
   PageHeader,
   ToggleSwitch,
 } from "../components/ui";
-import { ModUpdatesPanel } from "../components/ModUpdatesPanel";
+import { ModUpdatesPanel, localized } from "../components/ModUpdatesPanel";
 import type { Translations } from "../i18n";
 import type {
   GameInstance,
@@ -43,6 +43,10 @@ function loadKindBadge(kind?: string): string {
   return "Agent";
 }
 
+function normalizeJarKey(jarPath: string): string {
+  return jarPath.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+}
+
 export const ModsView: React.FC<Props> = ({
   t,
   language,
@@ -57,12 +61,16 @@ export const ModsView: React.FC<Props> = ({
   const [section, setSection] = useState<"installed" | "updates">("installed");
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const pluginUiByModId = useMemo(() => {
-    const map = new Map<string, PluginUiDescriptor>();
+  const { pluginUiByModId, pluginUiByJarPath } = useMemo(() => {
+    const byId = new Map<string, PluginUiDescriptor>();
+    const byJar = new Map<string, PluginUiDescriptor>();
     for (const p of pluginUis) {
-      map.set(p.modId, p);
+      byId.set(p.modId, p);
+      if (p.jarPath) {
+        byJar.set(normalizeJarKey(p.jarPath), p);
+      }
     }
-    return map;
+    return { pluginUiByModId: byId, pluginUiByJarPath: byJar };
   }, [pluginUis]);
 
   const toggleMod = async (mod: ModAgentConfig) => {
@@ -183,7 +191,11 @@ export const ModsView: React.FC<Props> = ({
           ) : (
             <div className="space-y-2.5">
               {instance.mods.map((mod) => {
-                const pluginUi = pluginUiByModId.get(mod.id);
+                const pluginUi =
+                  pluginUiByModId.get(mod.id) ??
+                  pluginUiByJarPath.get(normalizeJarKey(mod.jarPath));
+                const displayName = localized(pluginUi?.name, language, mod.name);
+                const displayVersion = mod.version || pluginUi?.version || null;
                 const isSpi = mod.loadKind === "host-mod-spi";
                 return (
                   <ExpanderCard
@@ -201,10 +213,10 @@ export const ModsView: React.FC<Props> = ({
                     }
                     title={
                       <>
-                        <span>{mod.name}</span>
-                        {mod.version && (
+                        <span>{displayName}</span>
+                        {displayVersion && (
                           <Badge tone="neutral" className="font-mono">
-                            {mod.version}
+                            {displayVersion}
                           </Badge>
                         )}
                         <Badge tone={isSpi ? "success" : "neutral"}>
@@ -240,7 +252,7 @@ export const ModsView: React.FC<Props> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onOpenPluginUi(mod.id);
+                              onOpenPluginUi(pluginUi.modId);
                             }}
                             className="fluent-btn-secondary h-7 px-2.5 rounded-[6px] text-[11px] font-medium flex items-center gap-1.5 text-[var(--accent-text)]"
                           >
@@ -251,7 +263,7 @@ export const ModsView: React.FC<Props> = ({
                         <ToggleSwitch
                           checked={mod.enabled}
                           onChange={() => toggleMod(mod)}
-                          label={mod.name}
+                          label={displayName}
                         />
                         <button
                           type="button"

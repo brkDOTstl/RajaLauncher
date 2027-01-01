@@ -29,7 +29,7 @@ interface Props {
   onBusyChange?: (busy: boolean) => void;
 }
 
-function localized(
+export function localized(
   map: Record<string, string> | undefined,
   lang: Language,
   fallback: string
