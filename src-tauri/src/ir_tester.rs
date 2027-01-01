@@ -52,6 +52,9 @@ pub fn test_ir_login(
 
     let mut cmd = Command::new(java_exe);
     cmd.current_dir(game_dir)
+        .arg("-Dfile.encoding=UTF-8")
+        .arg("-Dstdout.encoding=UTF-8")
+        .arg("-Dstderr.encoding=UTF-8")
         .arg("-cp")
         .arg(&classpath)
         .arg("IrLoginProbe")
