@@ -12,6 +12,7 @@ import {
   History,
   Loader2,
   PackageCheck,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Settings2,
@@ -29,6 +30,7 @@ import {
   ToggleSwitch,
   type BadgeTone,
 } from "../components/ui";
+import { ModUpdatesPanel } from "../components/ModUpdatesPanel";
 import { launcherCopy } from "../i18n/launcher";
 import type { Translations } from "../i18n";
 import {
@@ -56,7 +58,7 @@ import {
   type UpdaterProgressEvent,
 } from "../types";
 
-export type UpdatesSection = "game" | "launcher" | "runtime";
+export type UpdatesSection = "game" | "launcher" | "runtime" | "mods";
 
 interface Props {
   language: Language;
@@ -1274,6 +1276,10 @@ export const UpdatesView: React.FC<Props> = ({
             {updateAlert.runtimeUpdate && (
               <span className="tab-alert is-warn" title={t.updates.alertTabAvailable} aria-label={t.updates.alertTabAvailable} role="status">!</span>
             )}
+          </button>
+          <button type="button" onClick={() => onSectionChange("mods")} disabled={anyUpdaterBusy}
+            aria-pressed={section === "mods"}>
+            <Puzzle size={16}/>{c.modUpdate}
           </button>
         </div>
 
@@ -2613,6 +2619,27 @@ export const UpdatesView: React.FC<Props> = ({
             </div>
           </div>
         </ExpanderCard>
+
+        {/* =====================================================================
+            SECTION D: Multi-Source MOD Updates (shared with Mod / Agent view)
+           ===================================================================== */}
+        <section hidden={section !== "mods"} className="space-y-3 pb-4">
+          {activeInstance ? (
+            <ModUpdatesPanel
+              key={activeInstance.id}
+              t={t}
+              language={language}
+              instance={activeInstance}
+              gameRunning={gameRunning}
+              onRescan={onRuntimeUpdated}
+              notify={notify}
+            />
+          ) : (
+            <div className="surface-card p-6 text-center text-[13px] text-[var(--text-secondary)]">
+              {c.noGame}
+            </div>
+          )}
+        </section>
       </div>
     </div>
   );

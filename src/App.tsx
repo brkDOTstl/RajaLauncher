@@ -85,7 +85,7 @@ type TabId =
   | "updates"
   | `plugin:${string}`;
 type SettingsSubTab = "display" | "audio" | "player" | "extra";
-type UpdatesSection = "game" | "launcher" | "runtime";
+type UpdatesSection = "game" | "launcher" | "runtime" | "mods";
 type ThemeMode = "light" | "dark";
 
 const PLUGIN_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -640,7 +640,7 @@ export default function App() {
     }
     if (next.startsWith("updates:")) {
       const sec = next.slice("updates:".length) as UpdatesSection;
-      if (sec === "game" || sec === "launcher" || sec === "runtime") {
+      if (sec === "game" || sec === "launcher" || sec === "runtime" || sec === "mods") {
         setUpdatesSection(sec);
       }
       React.startTransition(() => setTab("updates"));
