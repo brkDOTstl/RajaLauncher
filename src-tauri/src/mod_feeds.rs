@@ -69,7 +69,7 @@ struct CachedFeedBlob {
 pub fn official_feed_source() -> ModFeedSource {
     ModFeedSource {
         id: OFFICIAL_MOD_FEED_ID.to_string(),
-        name: "Beatoraja Official MODs".to_string(),
+        name: "Beatoraja Mods by BRKSTL".to_string(),
         url: OFFICIAL_MOD_FEED_URL.to_string(),
         enabled: true,
         trust: "official".to_string(),
