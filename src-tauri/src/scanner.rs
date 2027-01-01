@@ -281,6 +281,19 @@ fn inspect_core_jar_capabilities_from_archive(archive: &mut ZipArchive<File>) ->
         caps.clipboard_screenshot = class_has_utf8_exact(&cfg, &["setClipboardScreenshot"]);
     }
 
+    caps.host_mod_spi = archive
+        .by_name("bms/player/beatoraja/mod/BeatorajaMod.class")
+        .is_ok()
+        && archive
+            .by_name("bms/player/beatoraja/mod/ModRuntime.class")
+            .is_ok();
+    if let Some(ir_bytes) =
+        read_zip_entry_bytes(archive, "bms/player/beatoraja/ir/IRConnection.class")
+    {
+        caps.ir_connection = true;
+        caps.multi_rule_ir = class_has_utf8_exact(&ir_bytes, &["supportsMultiRulePlayData"]);
+    }
+
     caps
 }
 
@@ -562,6 +575,8 @@ pub fn discover_mod_agents(game_dir: &Path) -> Vec<ModAgentConfig> {
                     version,
                     description: format!("Premain: {}", premain),
                     auto_discovered: true,
+                    load_kind: "javaagent".to_string(),
+                    source_feed_id: None,
                 });
             }
         }
@@ -1345,6 +1360,78 @@ mod tests {
                 ..Default::default()
             }
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_capabilities_detects_host_mod_spi_and_multi_rule_ir() {
+        let tmp = std::env::temp_dir().join(format!("raja-caps-spi-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let main_loader = build_synthetic_utf8_class("bms/player/beatoraja/MainLoader", &[]);
+
+        // Stock core: IRConnection without supportsMultiRulePlayData, no Host Mod SPI
+        let stock_jar = tmp.join("beatoraja-stock.jar");
+        write_test_jar(
+            &stock_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader.clone()),
+                (
+                    "bms/player/beatoraja/ir/IRConnection.class",
+                    build_synthetic_utf8_class("bms/player/beatoraja/ir/IRConnection", &["getPlayData"]),
+                ),
+            ],
+        );
+        let stock_caps = inspect_core_jar_capabilities(&stock_jar);
+        assert!(!stock_caps.host_mod_spi);
+        assert!(stock_caps.ir_connection);
+        assert!(!stock_caps.multi_rule_ir);
+
+        // Partial SPI (only BeatorajaMod without ModRuntime) must NOT report host_mod_spi=true
+        let partial_jar = tmp.join("beatoraja-partial-spi.jar");
+        write_test_jar(
+            &partial_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader.clone()),
+                (
+                    "bms/player/beatoraja/mod/BeatorajaMod.class",
+                    build_synthetic_utf8_class("bms/player/beatoraja/mod/BeatorajaMod", &[]),
+                ),
+            ],
+        );
+        let partial_caps = inspect_core_jar_capabilities(&partial_jar);
+        assert!(!partial_caps.host_mod_spi);
+        assert!(!partial_caps.ir_connection);
+        assert!(!partial_caps.multi_rule_ir);
+
+        // Full beatoraja-e: BeatorajaMod + ModRuntime + IRConnection.supportsMultiRulePlayData
+        let enhanced_jar = tmp.join("beatoraja-e.jar");
+        write_test_jar(
+            &enhanced_jar,
+            &[
+                ("bms/player/beatoraja/MainLoader.class", main_loader),
+                (
+                    "bms/player/beatoraja/mod/BeatorajaMod.class",
+                    build_synthetic_utf8_class("bms/player/beatoraja/mod/BeatorajaMod", &[]),
+                ),
+                (
+                    "bms/player/beatoraja/mod/ModRuntime.class",
+                    build_synthetic_utf8_class("bms/player/beatoraja/mod/ModRuntime", &[]),
+                ),
+                (
+                    "bms/player/beatoraja/ir/IRConnection.class",
+                    build_synthetic_utf8_class(
+                        "bms/player/beatoraja/ir/IRConnection",
+                        &["supportsMultiRulePlayData"],
+                    ),
+                ),
+            ],
+        );
+        let enhanced_caps = inspect_core_jar_capabilities(&enhanced_jar);
+        assert!(enhanced_caps.host_mod_spi);
+        assert!(enhanced_caps.ir_connection);
+        assert!(enhanced_caps.multi_rule_ir);
 
         let _ = fs::remove_dir_all(&tmp);
     }

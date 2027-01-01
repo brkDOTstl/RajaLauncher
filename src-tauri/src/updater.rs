@@ -101,7 +101,7 @@ pub const ALLOWED_SEED_PREFIXES: &[&str] = &[
     "manual/",
 ];
 
-pub const ALLOWED_SEED_EXACT: &[&str] = &["LICENSE", "README.md"];
+pub const ALLOWED_SEED_EXACT: &[&str] = &["LICENSE", "README.md", "random/default.json"];
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -7965,6 +7965,7 @@ mod tests {
             instances: vec![ed_inst],
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         };
 
         // 1. Default update in shared dir preserves ED + custom Java
@@ -12046,6 +12047,7 @@ fn main() {
             instances: vec![legacy_inst.clone()],
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         };
         assert!(
             ensure_instance_channel_allows_apply(&legacy_data, &beta_dir, Some("legacy-1"), ENHANCED_CHANNEL)
@@ -12059,6 +12061,7 @@ fn main() {
             instances: vec![],
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         };
         assert!(
             ensure_instance_channel_allows_apply(&empty_reg_data, &beta_dir, None, ENHANCED_CHANNEL)
@@ -12077,6 +12080,7 @@ fn main() {
             instances: vec![legacy_inst.clone(), enh_inst.clone()],
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         };
         let data_enh_first = LauncherData {
             language: None,
@@ -12084,6 +12088,7 @@ fn main() {
             instances: vec![enh_inst.clone(), legacy_inst.clone()],
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         };
         for d in [&data_beta_first, &data_enh_first] {
             assert!(ensure_instance_channel_allows_apply(d, &beta_dir, Some("legacy-1"), ENHANCED_CHANNEL)
@@ -12112,6 +12117,7 @@ fn main() {
                 instances: pair,
                 global_custom_java_path: None,
                 update_mirror_base_url: None,
+                mod_feeds: Vec::new(),
             };
             assert!(ensure_instance_channel_allows_apply(&d, &normal_dir, Some("enh-1"), ENHANCED_CHANNEL)
                 .unwrap_err()
@@ -12128,6 +12134,7 @@ fn main() {
                 instances: pair,
                 global_custom_java_path: None,
                 update_mirror_base_url: None,
+                mod_feeds: Vec::new(),
             };
             assert!(ensure_instance_channel_allows_apply(&d, &beta_dir, Some("enh-1"), ENHANCED_CHANNEL)
                 .unwrap_err()
@@ -12143,6 +12150,7 @@ fn main() {
             instances: vec![explicit_beta, enh_inst.clone()],
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         };
         assert!(ensure_instance_channel_allows_apply(&all_enh_data, &beta_dir, Some("enh-1"), ENHANCED_CHANNEL).is_ok());
 
@@ -12203,6 +12211,25 @@ fn main() {
             false,
         );
         assert_eq!(kept_dev.update_channel, "enhanced_dev");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn allowed_seed_exact_permits_only_random_default_json_and_preserves_existing() {
+        assert!(is_allowed_seed_path("random/default.json"));
+        assert!(!is_allowed_seed_path("random/custom.json"));
+        assert!(!is_allowed_seed_path("random/sub/default.json"));
+        assert!(!is_allowed_seed_path("random/default.json.bak"));
+
+        let tmp = std::env::temp_dir().join(format!("raja-upd-rand-seed-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("random")).unwrap();
+        let existing_bytes = br#"{"user":"keep-me"}"#;
+        fs::write(tmp.join("random/default.json"), existing_bytes).unwrap();
+
+        // Managed removal must skip allowed seed file `random/default.json` and keep it intact.
+        assert!(!safe_remove_managed_file(&tmp, "random/default.json").unwrap());
+        assert_eq!(fs::read(tmp.join("random/default.json")).unwrap(), existing_bytes);
 
         let _ = fs::remove_dir_all(&tmp);
     }

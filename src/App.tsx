@@ -879,8 +879,11 @@ export default function App() {
             ))}
             {tab === "mods" && (
               <ModsView
+                key={activeInstance.id}
                 t={t}
+                language={effectiveLang}
                 instance={activeInstance}
+                gameRunning={gameState.running}
                 pluginUis={pluginUis}
                 onOpenPluginUi={(modId) => setTab(`plugin:${modId}`)}
                 onUpdateInstance={handleUpdateInstance}

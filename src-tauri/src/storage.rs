@@ -304,6 +304,8 @@ mod tests {
                     version: None,
                     description: String::new(),
                     auto_discovered: true,
+                    load_kind: "javaagent".to_string(),
+                    source_feed_id: None,
                 },
                 ModAgentConfig {
                     id: "auto:mod/keep/keep-agent.jar".to_string(),
@@ -319,6 +321,8 @@ mod tests {
                     version: None,
                     description: String::new(),
                     auto_discovered: true,
+                    load_kind: "javaagent".to_string(),
+                    source_feed_id: None,
                 },
             ],
             enabled_ir_paths: vec![],
@@ -391,6 +395,8 @@ mod tests {
                 version: Some("1.0.0".to_string()),
                 description: String::new(),
                 auto_discovered: true,
+                load_kind: "javaagent".to_string(),
+                source_feed_id: None,
             }],
             enabled_ir_paths: vec![],
             extra_ir_dirs: vec![],
@@ -470,6 +476,7 @@ mod tests {
             }],
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         };
 
         let changed = reconcile_embedded_instance(&mut data, &moved_dir);
@@ -547,6 +554,7 @@ mod tests {
             }],
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         };
 
         let changed = reconcile_embedded_instance(&mut data, &moved_dir);

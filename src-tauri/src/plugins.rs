@@ -1133,6 +1133,8 @@ mod tests {
             version: Some("1.2.3".to_string()),
             description: String::new(),
             auto_discovered: true,
+            load_kind: "javaagent".to_string(),
+            source_feed_id: None,
         }
     }
 

@@ -23,6 +23,9 @@ import {
   LauncherUpdateCheckResult,
   LocalTableInfo,
   ModAgentConfig,
+  type ModFeedSource,
+  type ModFeedsCheckResult,
+  type ModInstallResult,
   OfflineEnhancedInspectResult,
   PlayerConfigPayload,
   PlayerProfileSummary,
@@ -940,4 +943,46 @@ export const api = {
       allowUpdateExisting: params.allowUpdateExisting,
     });
   },
+  listModFeeds: (): Promise<ModFeedSource[]> => {
+    if (!isTauriEnv()) {
+      return Promise.resolve([
+        {
+          id: "official.beatoraja-mods",
+          name: "Beatoraja Official MODs",
+          url: "https://raw.githubusercontent.com/brkDOTstl/Beatoraja-Mods/main/mods-index.json",
+          enabled: true,
+          trust: "official",
+        },
+      ]);
+    }
+    return invoke<ModFeedSource[]>("list_mod_feeds_cmd");
+  },
+  addModFeed: (url: string, name?: string): Promise<ModFeedSource[]> =>
+    invoke<ModFeedSource[]>("add_mod_feed_cmd", { url, name: name || null }),
+  removeModFeed: (feedId: string): Promise<ModFeedSource[]> =>
+    invoke<ModFeedSource[]>("remove_mod_feed_cmd", { feedId }),
+  toggleModFeed: (feedId: string, enabled: boolean): Promise<ModFeedSource[]> =>
+    invoke<ModFeedSource[]>("toggle_mod_feed_cmd", { feedId, enabled }),
+  checkModUpdates: (instanceId: string): Promise<ModFeedsCheckResult> =>
+    invoke<ModFeedsCheckResult>("check_mod_updates_cmd", { instanceId }),
+  installModFromFeed: (
+    instanceId: string,
+    feedId: string,
+    modId: string
+  ): Promise<ModInstallResult> =>
+    invoke<ModInstallResult>("install_mod_from_feed_cmd", {
+      instanceId,
+      feedId,
+      modId,
+    }),
+  setSpiModEnabled: (
+    instanceId: string,
+    modId: string,
+    enabled: boolean
+  ): Promise<GameInstance> =>
+    invoke<GameInstance>("set_spi_mod_enabled_cmd", {
+      instanceId,
+      modId,
+      enabled,
+    }),
 };

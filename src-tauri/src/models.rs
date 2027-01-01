@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,6 +11,8 @@ pub struct LauncherData {
     pub global_custom_java_path: Option<String>,
     #[serde(default)]
     pub update_mirror_base_url: Option<String>,
+    #[serde(default)]
+    pub mod_feeds: Vec<ModFeedSource>,
 }
 
 impl Default for LauncherData {
@@ -20,6 +23,7 @@ impl Default for LauncherData {
             instances: Vec::new(),
             global_custom_java_path: None,
             update_mirror_base_url: None,
+            mod_feeds: Vec::new(),
         }
     }
 }
@@ -66,6 +70,10 @@ pub struct GameInstance {
     pub active_preset_id: Option<String>,
 }
 
+fn default_load_kind() -> String {
+    "javaagent".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModAgentConfig {
@@ -82,6 +90,10 @@ pub struct ModAgentConfig {
     pub version: Option<String>,
     pub description: String,
     pub auto_discovered: bool,
+    #[serde(default = "default_load_kind")]
+    pub load_kind: String,                 // "javaagent" | "host-mod-spi" | "ir-plugin"
+    #[serde(default)]
+    pub source_feed_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +142,124 @@ pub struct CoreJarCapabilities {
     pub discord_rpc: bool,
     #[serde(default)]
     pub clipboard_screenshot: bool,
+    #[serde(default)]
+    pub host_mod_spi: bool,
+    #[serde(default)]
+    pub ir_connection: bool,
+    #[serde(default)]
+    pub multi_rule_ir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModFeedSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default = "default_third_party")]
+    pub trust: String, // "official" | "third_party" (client-enforced)
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_third_party() -> String {
+    "third_party".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModFeedEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: HashMap<String, String>,
+    #[serde(default)]
+    pub subtitle: HashMap<String, String>,
+    pub version: String,
+    #[serde(default = "default_stable_channel")]
+    pub channel: String,
+    pub load_kind: String, // "javaagent" | "host-mod-spi" | "ir-plugin"
+    pub install_dir: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    #[serde(default)]
+    pub enhanced_capabilities: Vec<String>,
+    #[serde(default)]
+    pub supported_clients: Vec<String>,
+    #[serde(default)]
+    pub min_host_api_version: Option<u32>,
+    pub download_url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub release_notes_url: Option<String>,
+    #[serde(default)]
+    pub enabled_by_default: bool,
+}
+
+fn default_stable_channel() -> String {
+    "stable".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModFeedDocument {
+    pub schema_version: u32,
+    pub feed_id: String,
+    #[serde(default)]
+    pub name: HashMap<String, String>,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub mods: Vec<ModFeedEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModFeedEntryView {
+    pub feed_id: String,
+    pub feed_name: String,
+    pub feed_host: String,
+    pub trust: String,
+    pub stale: bool,
+    pub entry: ModFeedEntry,
+    pub compatible: bool,
+    pub missing_capabilities: Vec<String>,
+    pub validation_error: Option<String>,
+    pub installed_version: Option<String>,
+    pub installed_enabled: Option<bool>,
+    pub update_available: bool,
+    pub source_conflict: bool,
+    pub conflict_feed_id: Option<String>,
+    pub instance_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModFeedsCheckResult {
+    pub feeds: Vec<ModFeedSource>,
+    pub entries: Vec<ModFeedEntryView>,
+    pub errors: Vec<String>,
+    pub capabilities: CoreJarCapabilities,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModInstallResult {
+    pub ok: bool,
+    pub feed_id: String,
+    pub mod_id: String,
+    pub version: String,
+    pub load_kind: String,
+    pub installed_path: String,
+    pub enabled: bool,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -732,6 +862,7 @@ mod tests {
             instances: vec![inst_a, inst_b],
             global_custom_java_path: None,
             update_mirror_base_url: Some("https://mirror.example.com".to_string()),
+            mod_feeds: Vec::new(),
         };
 
         let raw = serde_json::to_string_pretty(&data).unwrap();

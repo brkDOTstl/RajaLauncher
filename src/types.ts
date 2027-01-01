@@ -166,6 +166,7 @@ export interface LauncherData {
   instances: GameInstance[];
   globalCustomJavaPath: string | null;
   updateMirrorBaseUrl?: string | null;
+  modFeeds?: ModFeedSource[];
 }
 
 export interface GameInstance {
@@ -205,6 +206,8 @@ export interface ModAgentConfig {
   version: string | null;
   description: string;
   autoDiscovered: boolean;
+  loadKind?: "javaagent" | "host-mod-spi" | "ir-plugin" | string;
+  sourceFeedId?: string | null;
 }
 
 export interface LaunchPreset {
@@ -240,6 +243,73 @@ export interface CoreJarCapabilities {
   obsWs: boolean;
   discordRpc: boolean;
   clipboardScreenshot: boolean;
+  hostModSpi?: boolean;
+  irConnection?: boolean;
+  multiRuleIr?: boolean;
+}
+
+export interface ModFeedSource {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  trust: "official" | "third_party" | string;
+}
+
+export interface ModFeedEntry {
+  id: string;
+  name: Record<string, string>;
+  subtitle: Record<string, string>;
+  version: string;
+  channel: string;
+  loadKind: "javaagent" | "host-mod-spi" | "ir-plugin" | string;
+  installDir: string;
+  fileName: string;
+  requiredCapabilities: string[];
+  enhancedCapabilities?: string[];
+  supportedClients: string[];
+  minHostApiVersion?: number | null;
+  downloadUrl: string;
+  sha256: string;
+  sizeBytes: number;
+  releaseNotesUrl?: string | null;
+  enabledByDefault?: boolean;
+}
+
+export interface ModFeedEntryView {
+  feedId: string;
+  feedName: string;
+  feedHost: string;
+  trust: "official" | "third_party" | string;
+  stale: boolean;
+  entry: ModFeedEntry;
+  compatible: boolean;
+  missingCapabilities: string[];
+  validationError: string | null;
+  installedVersion: string | null;
+  installedEnabled: boolean | null;
+  updateAvailable: boolean;
+  sourceConflict: boolean;
+  conflictFeedId: string | null;
+  instanceId: string;
+}
+
+export interface ModFeedsCheckResult {
+  feeds: ModFeedSource[];
+  entries: ModFeedEntryView[];
+  errors: string[];
+  capabilities: CoreJarCapabilities;
+}
+
+export interface ModInstallResult {
+  ok: boolean;
+  feedId: string;
+  modId: string;
+  version: string;
+  loadKind: string;
+  installedPath: string;
+  enabled: boolean;
+  sha256: string;
 }
 
 export const EMPTY_CORE_CAPABILITIES: CoreJarCapabilities = {
@@ -258,6 +328,9 @@ export const EMPTY_CORE_CAPABILITIES: CoreJarCapabilities = {
   obsWs: false,
   discordRpc: false,
   clipboardScreenshot: false,
+  hostModSpi: false,
+  irConnection: false,
+  multiRuleIr: false,
 };
 
 export const DEFAULT_FALLBACK_CORE_CAPABILITIES: CoreJarCapabilities = {

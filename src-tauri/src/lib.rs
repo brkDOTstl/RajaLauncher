@@ -7,6 +7,7 @@ mod everything;
 mod ir_tester;
 mod java_helpers;
 mod launcher;
+mod mod_feeds;
 mod models;
 mod plugins;
 mod runtime;
@@ -37,6 +38,20 @@ struct AppState {
     proc_state: SharedProcessState,
     updater_cancel: updater::SharedCancelToken,
     updater_busy: Arc<Mutex<bool>>,
+    mod_install_busy: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+struct ModInstallLockGuard {
+    busy: Arc<Mutex<std::collections::HashSet<String>>>,
+    instance_id: String,
+}
+
+impl Drop for ModInstallLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.busy.lock() {
+            set.remove(&self.instance_id);
+        }
+    }
 }
 
 struct UpdaterLockGuard {
@@ -226,6 +241,8 @@ fn inspect_mod_jar(jar_path: String, game_dir: String) -> Result<ModAgentConfig,
             .map(|c| format!("Premain: {}", c))
             .unwrap_or_else(|| "Custom JavaAgent JAR".to_string()),
         auto_discovered: false,
+        load_kind: "javaagent".to_string(),
+        source_feed_id: None,
     })
 }
 
@@ -923,6 +940,191 @@ fn plugin_set_mod_enabled(
 // === Enhanced & Launcher Self-Update Commands ===
 
 #[tauri::command]
+fn list_mod_feeds_cmd(state: State<AppState>) -> Vec<models::ModFeedSource> {
+    let data = state.data.lock().unwrap();
+    mod_feeds::effective_feeds(&data)
+}
+
+#[tauri::command]
+fn add_mod_feed_cmd(
+    url: String,
+    name: Option<String>,
+    state: State<AppState>,
+) -> Result<Vec<models::ModFeedSource>, String> {
+    let parsed = mod_feeds::validate_https_url(&url)?;
+    let norm = parsed.to_string();
+    if norm.eq_ignore_ascii_case(mod_feeds::OFFICIAL_MOD_FEED_URL) {
+        return Err("The official Beatoraja-Mods feed is already built in.".to_string());
+    }
+    let mut data = state.data.lock().unwrap();
+    if data.mod_feeds.iter().any(|f| f.url.eq_ignore_ascii_case(&norm)) {
+        return Err("This MOD feed URL is already added.".to_string());
+    }
+    let id = format!("custom.{}", &mod_feeds::sha256_hex(norm.as_bytes())[..12]);
+    let display = name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| mod_feeds::extract_host(&norm))
+        .unwrap_or_else(|| "Custom Feed".to_string());
+    data.mod_feeds.push(models::ModFeedSource {
+        id,
+        name: display,
+        url: norm,
+        enabled: true,
+        trust: "third_party".to_string(),
+    });
+    storage::save_launcher_data(&data)?;
+    Ok(mod_feeds::effective_feeds(&data))
+}
+
+#[tauri::command]
+fn remove_mod_feed_cmd(
+    feed_id: String,
+    state: State<AppState>,
+) -> Result<Vec<models::ModFeedSource>, String> {
+    if feed_id == mod_feeds::OFFICIAL_MOD_FEED_ID {
+        return Err("The built-in official feed cannot be removed.".to_string());
+    }
+    let mut data = state.data.lock().unwrap();
+    data.mod_feeds.retain(|f| f.id != feed_id);
+    storage::save_launcher_data(&data)?;
+    Ok(mod_feeds::effective_feeds(&data))
+}
+
+#[tauri::command]
+fn toggle_mod_feed_cmd(
+    feed_id: String,
+    enabled: bool,
+    state: State<AppState>,
+) -> Result<Vec<models::ModFeedSource>, String> {
+    if feed_id == mod_feeds::OFFICIAL_MOD_FEED_ID {
+        return Err("The built-in official feed stays enabled.".to_string());
+    }
+    let mut data = state.data.lock().unwrap();
+    let Some(feed) = data.mod_feeds.iter_mut().find(|f| f.id == feed_id) else {
+        return Err("Feed not found.".to_string());
+    };
+    feed.enabled = enabled;
+    storage::save_launcher_data(&data)?;
+    Ok(mod_feeds::effective_feeds(&data))
+}
+
+#[tauri::command]
+async fn check_mod_updates_cmd(
+    instance_id: String,
+    state: State<'_, AppState>,
+) -> Result<models::ModFeedsCheckResult, String> {
+    let (data_snap, inst_snap) = {
+        let data = state.data.lock().unwrap();
+        let inst = data
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or_else(|| "Instance not found.".to_string())?;
+        (data.clone(), inst)
+    };
+    Ok(mod_feeds::check_all_mod_feeds(&data_snap, &inst_snap).await)
+}
+
+#[tauri::command]
+async fn install_mod_from_feed_cmd(
+    instance_id: String,
+    feed_id: String,
+    mod_id: String,
+    state: State<'_, AppState>,
+) -> Result<models::ModInstallResult, String> {
+    if state.proc_state.lock().unwrap().pid.is_some() {
+        return Err("Cannot modify MOD files while game is running. Stop the game first.".to_string());
+    }
+    let _install_guard = {
+        let mut busy = state.mod_install_busy.lock().unwrap();
+        if !busy.insert(instance_id.clone()) {
+            return Err("Another MOD installation is already running for this instance.".to_string());
+        }
+        ModInstallLockGuard {
+            busy: Arc::clone(&state.mod_install_busy),
+            instance_id: instance_id.clone(),
+        }
+    };
+    let (source, mut inst_snap) = {
+        let data = state.data.lock().unwrap();
+        let source = mod_feeds::effective_feeds(&data)
+            .into_iter()
+            .find(|f| f.id == feed_id && f.enabled)
+            .ok_or_else(|| "MOD feed not found or disabled.".to_string())?;
+        let inst = data
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or_else(|| "Instance not found.".to_string())?;
+        (source, inst)
+    };
+    let (doc_res, _, _) = mod_feeds::fetch_feed_document(&source).await;
+    let doc = doc_res?;
+    let entry = doc
+        .mods
+        .into_iter()
+        .find(|m| m.id == mod_id)
+        .ok_or_else(|| format!("MOD '{}' not found in feed '{}'.", mod_id, source.id))?;
+    let prev_mod_ids: Vec<String> = inst_snap.mods.iter().map(|m| m.id.clone()).collect();
+    let res = mod_feeds::download_and_install_mod(&source, &entry, &mut inst_snap).await?;
+    {
+        let next_mod_ids: std::collections::HashSet<&str> =
+            inst_snap.mods.iter().map(|m| m.id.as_str()).collect();
+        let adopted_prev_id = prev_mod_ids
+            .iter()
+            .find(|old_id| !next_mod_ids.contains(old_id.as_str()))
+            .cloned();
+        let mut data = state.data.lock().unwrap();
+        if let Some(target) = data.instances.iter_mut().find(|i| i.id == instance_id) {
+            if let Some(updated_mod) = inst_snap.mods.iter().find(|m| m.id == res.mod_id).cloned() {
+                if let Some(existing) = target.mods.iter_mut().find(|m| m.id == res.mod_id) {
+                    *existing = updated_mod;
+                } else if let Some(ref old_id) = adopted_prev_id {
+                    if let Some(adopted) = target.mods.iter_mut().find(|m| &m.id == old_id) {
+                        *adopted = updated_mod;
+                    } else {
+                        target.mods.push(updated_mod);
+                    }
+                } else if let Some(by_path) = target.mods.iter_mut().find(|m| {
+                    m.jar_path
+                        .replace('\\', "/")
+                        .eq_ignore_ascii_case(&updated_mod.jar_path.replace('\\', "/"))
+                }) {
+                    *by_path = updated_mod;
+                } else {
+                    target.mods.push(updated_mod);
+                }
+            }
+            storage::save_launcher_data(&data)?;
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn set_spi_mod_enabled_cmd(
+    instance_id: String,
+    mod_id: String,
+    enabled: bool,
+    state: State<AppState>,
+) -> Result<GameInstance, String> {
+    if state.proc_state.lock().unwrap().pid.is_some() {
+        return Err("Cannot toggle Host Mod SPI JAR while game is running. Stop the game first.".to_string());
+    }
+    let mut data = state.data.lock().unwrap();
+    let Some(target) = data.instances.iter_mut().find(|i| i.id == instance_id) else {
+        return Err("Instance not found.".to_string());
+    };
+    mod_feeds::set_spi_mod_enabled(target, &mod_id, enabled)?;
+    let updated = target.clone();
+    storage::save_launcher_data(&data)?;
+    Ok(updated)
+}
+
+#[tauri::command]
 fn get_launcher_version_cmd() -> String {
     updater::get_launcher_version()
 }
@@ -1287,6 +1489,7 @@ pub fn run() {
         proc_state: Arc::new(Mutex::new(RunningProcessState::default())),
         updater_cancel: Arc::new(AtomicBool::new(false)),
         updater_busy: Arc::new(Mutex::new(false)),
+        mod_install_busy: Arc::new(Mutex::new(std::collections::HashSet::new())),
     };
 
     let app = tauri::Builder::default()
@@ -1366,6 +1569,13 @@ pub fn run() {
             plugin_list_local_tables,
             plugin_http_request,
             plugin_set_mod_enabled,
+            list_mod_feeds_cmd,
+            add_mod_feed_cmd,
+            remove_mod_feed_cmd,
+            toggle_mod_feed_cmd,
+            check_mod_updates_cmd,
+            install_mod_from_feed_cmd,
+            set_spi_mod_enabled_cmd,
             get_launcher_version_cmd,
             get_enhanced_install_state_cmd,
             check_enhanced_update_cmd,

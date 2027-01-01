@@ -857,9 +857,10 @@ where
     let core_caps = crate::scanner::inspect_core_jar_capabilities(&core_jar_full);
 
     // 1. Enabled Mods / JavaAgents (decoupled from core JAR!)
+    //    `host-mod-spi` JARs load via Host Mod SPI (`mods/*.jar`), NEVER `-javaagent:`.
     let mut extra_cp: Vec<String> = Vec::new();
     for m in &instance.mods {
-        if !m.enabled {
+        if !m.enabled || m.load_kind == "host-mod-spi" || m.load_kind == "ir-plugin" {
             continue;
         }
         let jar_full = resolve_path(game_dir, &m.jar_path);
@@ -1672,6 +1673,8 @@ mod tests {
             version: None,
             description: String::new(),
             auto_discovered: true,
+            load_kind: "javaagent".to_string(),
+            source_feed_id: None,
         };
 
         let inst = sample_instance(
@@ -2267,6 +2270,8 @@ mod tests {
             version: None,
             description: String::new(),
             auto_discovered: true,
+            load_kind: "javaagent".to_string(),
+            source_feed_id: None,
         };
         let mut inst = sample_instance(&tmp, "-XX:+UseG1GC", vec![mod_cfg]);
         inst.selected_core_jar = Some("lib/beatoraja-0.9.0.jar".to_string());
@@ -2467,6 +2472,8 @@ public class DesktopLauncher {
                 version: None,
                 description: String::new(),
                 auto_discovered: true,
+                load_kind: "javaagent".to_string(),
+                source_feed_id: None,
             }],
         );
         inst.selected_core_jar = Some("lib/beatoraja-0.9.0.jar".to_string());
@@ -2651,6 +2658,8 @@ public class DesktopLauncher {
             version: None,
             description: String::new(),
             auto_discovered: true,
+            load_kind: "javaagent".to_string(),
+            source_feed_id: None,
         };
 
         let mut inst = sample_instance(
@@ -2987,6 +2996,8 @@ public class DesktopLauncher {
             version: None,
             description: String::new(),
             auto_discovered: true,
+            load_kind: "javaagent".to_string(),
+            source_feed_id: None,
         };
 
         let mut inst = sample_instance(
@@ -3330,6 +3341,8 @@ public class DesktopLauncher {
             version: None,
             description: String::new(),
             auto_discovered: true,
+            load_kind: "javaagent".to_string(),
+            source_feed_id: None,
         };
         let mut inst_mod = sample_instance(&tmp, "", vec![mod_cfg]);
         inst_mod.gc_preset = "auto-zgc".to_string();
@@ -3622,6 +3635,8 @@ public class DesktopLauncher {
             version: None,
             description: String::new(),
             auto_discovered: true,
+            load_kind: "javaagent".to_string(),
+            source_feed_id: None,
         };
 
         // 1. Empty enabled_ir_paths + stale tokens in both mod and instance jvm_extra_args
@@ -3679,6 +3694,62 @@ public class DesktopLauncher {
                 .collect::<Vec<_>>(),
             vec!["-Dbeatoraja.ir.classpath.explicit=true".to_string()]
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_java_args_skips_javaagent_for_host_mod_spi_and_ir_plugin() {
+        let tmp = std::env::temp_dir().join(format!("raja-skip-non-agent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("mods")).unwrap();
+        fs::create_dir_all(tmp.join("mod")).unwrap();
+        fs::create_dir_all(tmp.join("ir")).unwrap();
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), b"").unwrap();
+        fs::write(tmp.join("mods/arena.jar"), b"").unwrap();
+        fs::write(tmp.join("mod/songreq.jar"), b"").unwrap();
+        fs::write(tmp.join("ir/rice-ir.jar"), b"").unwrap();
+
+        let mk_mod = |id: &str, path: &str, load_kind: &str| ModAgentConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            jar_path: path.to_string(),
+            enabled: true,
+            agent_args: String::new(),
+            extra_classpath: vec![],
+            extra_jvm_args: vec![],
+            pre_launch_cmd: String::new(),
+            kill_companion_on_exit: false,
+            premain_class: None,
+            version: Some("1.0.0".to_string()),
+            description: String::new(),
+            auto_discovered: false,
+            load_kind: load_kind.to_string(),
+            source_feed_id: Some("official.beatoraja-mods".to_string()),
+        };
+
+        let mut inst = sample_instance(
+            &tmp,
+            "",
+            vec![
+                mk_mod("beatoraja.arena", "mods/arena.jar", "host-mod-spi"),
+                mk_mod("rice.ir", "ir/rice-ir.jar", "ir-plugin"),
+                mk_mod("raja.songreq", "mod/songreq.jar", "javaagent"),
+            ],
+        );
+        inst.selected_core_jar = Some("lib/beatoraja-0.9.0.jar".to_string());
+
+        let args = build_java_args(&inst, &tmp, "lib/beatoraja-0.9.0.jar", "play", None);
+        let agents: Vec<&str> = args
+            .iter()
+            .filter(|a| a.starts_with("-javaagent:"))
+            .map(|s| s.as_str())
+            .collect();
+
+        assert_eq!(agents.len(), 1, "only javaagent mod should emit -javaagent:, got {:?}", agents);
+        assert!(agents[0].contains("songreq.jar"), "expected songreq.jar in {:?}", agents);
+        assert!(!agents[0].contains("arena.jar"));
+        assert!(!agents[0].contains("rice-ir.jar"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
