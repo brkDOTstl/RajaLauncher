@@ -839,7 +839,8 @@ fn is_valid_deps_managed_path(rel: &str) -> bool {
     let is_third_party_lib_jar = lower.starts_with("lib/")
         && lower.ends_with(".jar")
         && !lower["lib/".len()..].contains('/')
-        && !lower.starts_with("lib/beatoraja");
+        && !lower.starts_with("lib/beatoraja")
+        && !lower.starts_with("lib/lr2oraja");
     let is_native = lower.starts_with("natives/") && lower.len() > "natives/".len();
     is_third_party_lib_jar
         || is_native
@@ -847,6 +848,42 @@ fn is_valid_deps_managed_path(rel: &str) -> bool {
         || lower == "bin/beatoraja.bat"
         || lower == "bin/beatoraja-e"
         || lower == "bin/beatoraja-e.bat"
+}
+
+/// Paths previously used by Enhanced e1 that collide with stock beatoraja/lr2oraja
+/// distributions. Once retired from Enhanced manifests, these paths may ONLY be deleted
+/// if their on-disk SHA-256 still exactly matches the previously installed Enhanced manifest;
+/// they must NEVER be overwritten or deleted when modified/replaced (even if the user enables
+/// `allow_modified_overwrite`).
+fn is_retired_stock_colliding_path(rel: &str) -> bool {
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    if lower == "beatoraja-portable.bat"
+        || lower == "bin/beatoraja"
+        || lower == "bin/beatoraja.bat"
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("lib/") {
+        if !rest.contains('/') && rest.ends_with(".jar") {
+            if (rest.starts_with("beatoraja") && !rest.starts_with("beatoraja-e"))
+                || rest.starts_with("lr2oraja")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn jar_contains_beatoraja_entrypoint(path: &Path) -> bool {
+    File::open(path)
+        .ok()
+        .and_then(|f| ZipArchive::new(f).ok())
+        .map(|mut arc| {
+            arc.by_name("bms/player/beatoraja/MainLoader.class").is_ok()
+                || arc.by_name("bms/player/beatoraja/DesktopLauncher.class").is_ok()
+        })
+        .unwrap_or(false)
 }
 
 fn resolve_installed_core_jar_path(state: &InstalledEnhancedState) -> Option<String> {
@@ -1089,6 +1126,31 @@ pub fn validate_enhanced_manifest(m: &EnhancedManifest) -> Result<(), String> {
     validate_component_manifest("core", &m.components.core, &mut seen_paths)?;
     validate_component_manifest("deps", &m.components.deps, &mut seen_paths)?;
     validate_component_manifest("runtime", &m.components.runtime, &mut seen_paths)?;
+
+    let min_ver = parse_semver(&m.min_launcher_version)?;
+    let requires_coexistence_names = (min_ver.major, min_ver.minor, min_ver.patch) >= (0, 3, 7)
+        || m.components
+            .core
+            .core_jar_path
+            .as_deref()
+            .map(|p| p.replace('\\', "/").to_ascii_lowercase().starts_with("lib/beatoraja-e"))
+            .unwrap_or(false);
+    if requires_coexistence_names {
+        for entry in m
+            .components
+            .core
+            .managed_files
+            .iter()
+            .chain(m.components.deps.managed_files.iter())
+        {
+            if is_retired_stock_colliding_path(&entry.path) {
+                return Err(format!(
+                    "Manifest coexistence violation: '{}' collides with stock beatoraja/lr2oraja paths and cannot be managed by beatoraja-e",
+                    entry.path
+                ));
+            }
+        }
+    }
 
     Ok(())
 }
@@ -3420,6 +3482,10 @@ pub fn plan_enhanced_install_or_update(
                 }
             } else if disk_sha == old_e.sha256 {
                 files_to_delete.push(clean);
+            } else if is_retired_stock_colliding_path(&clean) {
+                // Never delete or mark as overwritable conflict a retired stock-colliding
+                // path whose bytes no longer match the old Enhanced manifest.
+                continue;
             } else {
                 conflicts.push(InstallConflict {
                     path: clean,
@@ -4415,10 +4481,46 @@ where
         staged_seeds_to_check.extend(comp.seed_files.iter());
     }
 
-    let mut delete_targets = plan.files_to_delete.clone();
+    let old_sha_by_path: HashMap<String, String> = previous_state
+        .as_ref()
+        .map(|st| {
+            st.components
+                .core
+                .managed_files
+                .iter()
+                .chain(st.components.deps.managed_files.iter())
+                .chain(st.components.runtime.managed_files.iter())
+                .map(|e| (e.path.replace('\\', "/").to_ascii_lowercase(), e.sha256.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let can_delete_retired_path = |rel: &str| -> Result<bool, String> {
+        if !is_retired_stock_colliding_path(rel) {
+            return Ok(true);
+        }
+        let Some(expected_old_sha) = old_sha_by_path.get(&rel.replace('\\', "/").to_ascii_lowercase())
+        else {
+            return Ok(false);
+        };
+        let dest = game_dir.join(rel.replace('/', "\\"));
+        if !dest.is_file() {
+            return Ok(false);
+        }
+        let (disk_sha, _) = sha256_file_hex(&dest)?;
+        Ok(disk_sha == *expected_old_sha)
+    };
+
+    let mut delete_targets = Vec::new();
+    for p in &plan.files_to_delete {
+        if can_delete_retired_path(p)? {
+            delete_targets.push(p.clone());
+        }
+    }
     if opts.allow_modified_overwrite {
         for c in &plan.conflicts {
             if c.reason == "locally_modified_before_delete"
+                && !is_retired_stock_colliding_path(&c.path)
                 && !delete_targets.iter().any(|p| p.eq_ignore_ascii_case(&c.path))
             {
                 delete_targets.push(c.path.clone());
@@ -4561,6 +4663,21 @@ where
             cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
             return Err(e);
         }
+        if comp_name == "deps" {
+            for entry in &comp.managed_files {
+                let lower = entry.path.replace('\\', "/").to_ascii_lowercase();
+                if lower.starts_with("lib/") && lower.ends_with(".jar") {
+                    let staged_jar = extract_dir.join(entry.path.replace('/', "\\"));
+                    if jar_contains_beatoraja_entrypoint(&staged_jar) {
+                        cleanup_staging_and_tx(game_dir, &staging_dir, &backup_dir);
+                        return Err(format!(
+                            "Manifest security violation: deps JAR '{}' contains a beatoraja core entrypoint (MainLoader/DesktopLauncher)",
+                            entry.path
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     if cancel_flag.load(AtomicOrdering::SeqCst) {
@@ -4669,11 +4786,16 @@ where
     );
 
     let rb_stage_next = game_dir.join(format!("{}.next.{}", ROLLBACK_DIR, Uuid::new_v4()));
-    let commit_result: Result<(usize, usize, usize, InstalledEnhancedState), String> = (|| {
+    let commit_result: Result<(usize, usize, usize, InstalledEnhancedState, HashSet<String>), String> = (|| {
         let mut files_deleted = 0usize;
+        let mut actually_deleted_paths: HashSet<String> = HashSet::new();
         for del_rel in &delete_targets {
+            if !can_delete_retired_path(del_rel)? {
+                continue;
+            }
             if safe_remove_managed_file(game_dir, del_rel)? {
                 files_deleted += 1;
+                actually_deleted_paths.insert(del_rel.replace('\\', "/").to_ascii_lowercase());
             }
         }
 
@@ -4758,10 +4880,17 @@ where
         let installed_state = build_installed_state(manifest);
         write_json_atomic(&game_dir.join(STATE_FILE), &installed_state)?;
 
-        Ok((files_written, files_deleted, seed_created, installed_state))
+        Ok((
+            files_written,
+            files_deleted,
+            seed_created,
+            installed_state,
+            actually_deleted_paths,
+        ))
     })();
 
-    let (files_written, files_deleted, seed_created, installed_state) = match commit_result {
+    let (files_written, files_deleted, seed_created, installed_state, actually_deleted_paths) =
+        match commit_result {
         Ok(res) => res,
         Err(commit_err) => {
             if rb_stage_next.exists() {
@@ -4790,10 +4919,7 @@ where
         .and_then(resolve_installed_core_jar_path)
         .filter(|old| {
             !old.eq_ignore_ascii_case(&core_jar)
-                && plan
-                    .files_to_delete
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(old))
+                && actually_deleted_paths.contains(&old.replace('\\', "/").to_ascii_lowercase())
         });
     let instance = upsert_enhanced_instance_with_migration(
         launcher_data,
@@ -12361,6 +12487,17 @@ fn main() {
         assert!(is_valid_deps_managed_path("bin/beatoraja-e.bat"));
         assert!(is_valid_deps_managed_path("bin/beatoraja"));
         assert!(is_valid_deps_managed_path("bin/beatoraja.bat"));
+        assert!(!is_valid_deps_managed_path("lib/beatoraja-0.9.0.jar"));
+        assert!(!is_valid_deps_managed_path("lib/beatoraja-e-0.9.0.jar"));
+        assert!(!is_valid_deps_managed_path("lib/lr2oraja-0.8.8.jar"));
+        assert!(is_retired_stock_colliding_path("lib/beatoraja-0.9.0.jar"));
+        assert!(is_retired_stock_colliding_path("lib/lr2oraja-0.8.8.jar"));
+        assert!(is_retired_stock_colliding_path("beatoraja-portable.bat"));
+        assert!(is_retired_stock_colliding_path("bin/beatoraja"));
+        assert!(is_retired_stock_colliding_path("bin/beatoraja.bat"));
+        assert!(!is_retired_stock_colliding_path("lib/beatoraja-e-0.9.0.jar"));
+        assert!(!is_retired_stock_colliding_path("beatoraja-e-portable.bat"));
+        assert!(!is_retired_stock_colliding_path("bin/beatoraja-e.bat"));
 
         let tmp = std::env::temp_dir().join(format!("raja-upd-e1-e2-{}", Uuid::new_v4()));
         fs::create_dir_all(tmp.join("lib")).unwrap();
@@ -12476,15 +12613,329 @@ fn main() {
         assert_eq!(data.instances[0].selected_core_jar.as_deref(), Some("lib/beatoraja-e-0.9.0.jar"));
         assert_eq!(data.instances[1].selected_core_jar.as_deref(), Some("beatoraja.jar"));
 
-        // Case B: user manually replaced lib/beatoraja-0.9.0.jar with stock 0.9.0 -> conflict, NEVER deleted.
+        // Case B: user manually replaced retired e1 paths with stock 0.9.0 files ->
+        // neither deleted nor offered as overwritable `locally_modified_before_delete` conflicts.
         fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), b"STOCK_090_MANUAL_REPLACE").unwrap();
+        fs::write(tmp.join("bin/beatoraja.bat"), b"STOCK_BAT_MANUAL_REPLACE").unwrap();
+        fs::write(tmp.join("beatoraja-portable.bat"), b"STOCK_PORTABLE_MANUAL_REPLACE").unwrap();
         let plan_stock = plan_enhanced_install_or_update(&tmp, &e2_manifest).unwrap();
-        assert!(!plan_stock.files_to_delete.iter().any(|p| p == "lib/beatoraja-0.9.0.jar"));
-        assert!(plan_stock
-            .conflicts
-            .iter()
-            .any(|c| c.path == "lib/beatoraja-0.9.0.jar" && c.reason == "locally_modified_before_delete"));
+        for stock_rel in [
+            "lib/beatoraja-0.9.0.jar",
+            "bin/beatoraja.bat",
+            "beatoraja-portable.bat",
+        ] {
+            assert!(
+                !plan_stock.files_to_delete.iter().any(|p| p == stock_rel),
+                "stock-colliding path {} must not enter files_to_delete",
+                stock_rel
+            );
+            assert!(
+                !plan_stock.conflicts.iter().any(|c| c.path == stock_rel),
+                "stock-colliding path {} must not enter overwritable conflicts",
+                stock_rel
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn e1_to_e2_overwrite_preserves_replaced_stock_files_and_blocks_deps_core_jar() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let make_e1_state = |core: &[u8], port: &[u8], bat: &[u8], rt: &[u8]| {
+            InstalledEnhancedState {
+                schema_version: 1,
+                build_id: 1,
+                game_version: "0.9.0".to_string(),
+                tag: "enhanced-v0.9.0_e1".to_string(),
+                commit_sha: "a".repeat(40),
+                installed_at: "2027-01-01T00:00:00Z".to_string(),
+                components: InstalledEnhancedComponents {
+                    core: InstalledComponentState {
+                        version: "0.9.0_e1".to_string(),
+                        sha256: "b".repeat(64),
+                        managed_files: vec![
+                            make_entry("lib/beatoraja-0.9.0.jar", core),
+                            make_entry("beatoraja-portable.bat", port),
+                        ],
+                    },
+                    deps: InstalledComponentState {
+                        version: "1".to_string(),
+                        sha256: "c".repeat(64),
+                        managed_files: vec![make_entry("bin/beatoraja.bat", bat)],
+                    },
+                    runtime: InstalledComponentState {
+                        version: "17.0.21.1".to_string(),
+                        sha256: "d".repeat(64),
+                        managed_files: vec![make_entry("runtime/release", rt)],
+                    },
+                },
+            }
+        };
+
+        let e1_core = b"ENHANCED_E1_CORE";
+        let e1_port = b"ENHANCED_E1_PORTABLE";
+        let e1_bat = b"ENHANCED_E1_BAT";
+        let e1_rt = b"JAVA_VERSION=\"17.0.21.1\"";
+        let stock_root = b"STOCK_ROOT_JAR";
+        let stock_090 = b"STOCK_090_REPLACED_BY_USER";
+        let stock_port = b"STOCK_PORTABLE_REPLACED_BY_USER";
+        let stock_bat = b"STOCK_BAT_REPLACED_BY_USER";
+        let e2_core = b"ENHANCED_E2_CORE";
+        let e2_port = b"ENHANCED_E2_PORTABLE";
+        let e2_bat = b"ENHANCED_E2_BAT";
+        let e2_rt = b"JAVA_VERSION=\"25.0.5.1\"";
+
+        // Sub-case 1: User replaced all 3 retired e1 files with stock 0.9.0, ALSO modified
+        // runtime/release, and checked `allow_modified_overwrite = true`.
+        let tmp1 = std::env::temp_dir().join(format!("raja-upd-e2-keep-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp1.join("lib")).unwrap();
+        fs::create_dir_all(tmp1.join("bin")).unwrap();
+        fs::create_dir_all(tmp1.join("runtime")).unwrap();
+        fs::write(tmp1.join("beatoraja.jar"), stock_root).unwrap();
+        fs::write(tmp1.join("lib/beatoraja-0.9.0.jar"), stock_090).unwrap();
+        fs::write(tmp1.join("beatoraja-portable.bat"), stock_port).unwrap();
+        fs::write(tmp1.join("bin/beatoraja.bat"), stock_bat).unwrap();
+        fs::write(tmp1.join("runtime/release"), b"USER_MODIFIED_RUNTIME_RELEASE").unwrap();
+        write_json_atomic(
+            &tmp1.join(STATE_FILE),
+            &make_e1_state(e1_core, e1_port, e1_bat, e1_rt),
+        )
+        .unwrap();
+
+        let (mut m2, mut urls2, routes2) = build_synthetic_release_routes(
+            "http://127.0.0.1:0",
+            "enhanced-v0.9.0_e2",
+            2,
+            "0.9.0",
+            &[
+                ("lib/beatoraja-e-0.9.0.jar", e2_core),
+                ("beatoraja-e-portable.bat", e2_port),
+            ],
+            &[],
+            &[("bin/beatoraja-e.bat", e2_bat)],
+            &[("runtime/release", e2_rt)],
+            vec![],
+            "0.9.0_e2",
+            "1",
+            "25.0.5.1",
+        );
+        m2.min_launcher_version = "0.3.7".to_string();
+        let (base2, _hits2, srv2) = spawn_mock_http_server(routes2, 0);
+        urls2.core = urls2.core.replace("http://127.0.0.1:0", &base2);
+        urls2.deps = urls2.deps.replace("http://127.0.0.1:0", &base2);
+        urls2.runtime = urls2.runtime.replace("http://127.0.0.1:0", &base2);
+        let ep2 = EndpointConfig {
+            api_base_url: base2.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let cancel = AtomicBool::new(false);
+
+        let mut data1 = LauncherData::default();
+        let mut inst_e1 = storage::build_enhanced_instance_from_dir(
+            &tmp1,
+            Some("Enhanced".to_string()),
+            Some("lib/beatoraja-0.9.0.jar"),
+        );
+        inst_e1.id = "inst-e1".to_string();
+        let mut inst_stock = storage::build_enhanced_instance_from_dir(
+            &tmp1,
+            Some("Stock".to_string()),
+            Some("beatoraja.jar"),
+        );
+        inst_stock.id = "inst-stock".to_string();
+        data1.instances.push(inst_e1);
+        data1.instances.push(inst_stock);
+
+        let res1 = apply_enhanced_install_or_update_with_endpoints(
+            &tmp1,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions {
+                allow_modified_overwrite: true,
+                target_instance_id: Some("inst-e1".to_string()),
+                bind_enhanced_core: false,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data1,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1.applied_build_id, 2);
+        assert_eq!(res1.files_deleted, 0);
+        assert_eq!(fs::read(tmp1.join("lib/beatoraja-e-0.9.0.jar")).unwrap(), e2_core);
+        assert_eq!(fs::read(tmp1.join("beatoraja-e-portable.bat")).unwrap(), e2_port);
+        assert_eq!(fs::read(tmp1.join("bin/beatoraja-e.bat")).unwrap(), e2_bat);
+        // ALL stock files survive byte-identical even with allow_modified_overwrite=true!
+        assert_eq!(fs::read(tmp1.join("beatoraja.jar")).unwrap(), stock_root);
+        assert_eq!(fs::read(tmp1.join("lib/beatoraja-0.9.0.jar")).unwrap(), stock_090);
+        assert_eq!(fs::read(tmp1.join("beatoraja-portable.bat")).unwrap(), stock_port);
+        assert_eq!(fs::read(tmp1.join("bin/beatoraja.bat")).unwrap(), stock_bat);
+        // Neither instance is silently redirected because lib/beatoraja-0.9.0.jar was NOT deleted.
+        assert_eq!(
+            data1.instances[0].selected_core_jar.as_deref(),
+            Some("lib/beatoraja-0.9.0.jar")
+        );
+        assert_eq!(
+            data1.instances[1].selected_core_jar.as_deref(),
+            Some("beatoraja.jar")
+        );
+
+        // Sub-case 2: Untouched e1 files migrate cleanly and follow selected_core_jar to e2.
+        let tmp2 = std::env::temp_dir().join(format!("raja-upd-e2-clean-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp2.join("lib")).unwrap();
+        fs::create_dir_all(tmp2.join("bin")).unwrap();
+        fs::create_dir_all(tmp2.join("runtime")).unwrap();
+        fs::write(tmp2.join("beatoraja.jar"), stock_root).unwrap();
+        fs::write(tmp2.join("lib/beatoraja-0.9.0.jar"), e1_core).unwrap();
+        fs::write(tmp2.join("beatoraja-portable.bat"), e1_port).unwrap();
+        fs::write(tmp2.join("bin/beatoraja.bat"), e1_bat).unwrap();
+        fs::write(tmp2.join("runtime/release"), e1_rt).unwrap();
+        write_json_atomic(
+            &tmp2.join(STATE_FILE),
+            &make_e1_state(e1_core, e1_port, e1_bat, e1_rt),
+        )
+        .unwrap();
+        let mut data2 = LauncherData::default();
+        let mut inst2_e1 = storage::build_enhanced_instance_from_dir(
+            &tmp2,
+            Some("Enhanced".to_string()),
+            Some("lib/beatoraja-0.9.0.jar"),
+        );
+        inst2_e1.id = "inst-e1".to_string();
+        let mut inst2_stock = storage::build_enhanced_instance_from_dir(
+            &tmp2,
+            Some("Stock".to_string()),
+            Some("beatoraja.jar"),
+        );
+        inst2_stock.id = "inst-stock".to_string();
+        data2.instances.push(inst2_e1);
+        data2.instances.push(inst2_stock);
+
+        let res2 = apply_enhanced_install_or_update_with_endpoints(
+            &tmp2,
+            &m2,
+            &urls2,
+            ApplyEnhancedOptions {
+                allow_modified_overwrite: false,
+                target_instance_id: Some("inst-e1".to_string()),
+                bind_enhanced_core: false,
+                ..Default::default()
+            },
+            &cancel,
+            false,
+            &mut data2,
+            &ep2,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        stop_mock_server(&base2, srv2);
+
+        assert_eq!(res2.files_deleted, 3);
+        assert!(!tmp2.join("lib/beatoraja-0.9.0.jar").exists());
+        assert!(!tmp2.join("beatoraja-portable.bat").exists());
+        assert!(!tmp2.join("bin/beatoraja.bat").exists());
+        assert_eq!(fs::read(tmp2.join("beatoraja.jar")).unwrap(), stock_root);
+        assert_eq!(
+            data2.instances[0].selected_core_jar.as_deref(),
+            Some("lib/beatoraja-e-0.9.0.jar")
+        );
+        assert_eq!(
+            data2.instances[1].selected_core_jar.as_deref(),
+            Some("beatoraja.jar")
+        );
+
+        // Sub-case 3: Reject stock/lr2oraja paths in e2 manifests and reject disguised core JARs in deps.
+        let mut bad_lr2 = m2.clone();
+        bad_lr2
+            .components
+            .deps
+            .managed_files
+            .push(make_entry("lib/lr2oraja-0.8.8.jar", b"LR2"));
+        bad_lr2.components.deps = finalize_test_component(bad_lr2.components.deps);
+        assert!(validate_enhanced_manifest(&bad_lr2).is_err());
+
+        let mut bad_bat = m2.clone();
+        bad_bat
+            .components
+            .deps
+            .managed_files
+            .push(make_entry("bin/beatoraja.bat", b"BAT"));
+        bad_bat.components.deps = finalize_test_component(bad_bat.components.deps);
+        assert!(validate_enhanced_manifest(&bad_bat).is_err());
+
+        let mut bad_core = m2.clone();
+        bad_core
+            .components
+            .core
+            .managed_files
+            .push(make_entry("beatoraja-portable.bat", b"BAT"));
+        bad_core.components.core = finalize_test_component(bad_core.components.core);
+        assert!(validate_enhanced_manifest(&bad_core).is_err());
+
+        let disguised_core_jar =
+            build_zip_bytes(&[("bms/player/beatoraja/MainLoader.class", b"CLASS")]);
+        let (mut bad_deps_m, mut bad_deps_urls, bad_deps_routes) = build_synthetic_release_routes(
+            "http://127.0.0.1:0",
+            "enhanced-v0.9.0_e2",
+            2,
+            "0.9.0",
+            &[
+                ("lib/beatoraja-e-0.9.0.jar", e2_core),
+                ("beatoraja-e-portable.bat", e2_port),
+            ],
+            &[],
+            &[
+                ("bin/beatoraja-e.bat", e2_bat),
+                ("lib/innocent-dep.jar", &disguised_core_jar),
+            ],
+            &[("runtime/release", e2_rt)],
+            vec![],
+            "0.9.0_e2",
+            "1",
+            "25.0.5.1",
+        );
+        bad_deps_m.min_launcher_version = "0.3.7".to_string();
+        let (bad_base, _bad_hits, bad_srv) = spawn_mock_http_server(bad_deps_routes, 0);
+        bad_deps_urls.core = bad_deps_urls.core.replace("http://127.0.0.1:0", &bad_base);
+        bad_deps_urls.deps = bad_deps_urls.deps.replace("http://127.0.0.1:0", &bad_base);
+        bad_deps_urls.runtime = bad_deps_urls.runtime.replace("http://127.0.0.1:0", &bad_base);
+        let bad_ep = EndpointConfig {
+            api_base_url: bad_base.clone(),
+            allow_insecure_http_for_tests: true,
+        };
+        let tmp3 = std::env::temp_dir().join(format!("raja-upd-deps-core-{}", Uuid::new_v4()));
+        let mut data3 = LauncherData::default();
+        let deps_err = apply_enhanced_install_or_update_with_endpoints(
+            &tmp3,
+            &bad_deps_m,
+            &bad_deps_urls,
+            ApplyEnhancedOptions::default(),
+            &cancel,
+            false,
+            &mut data3,
+            &bad_ep,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        stop_mock_server(&bad_base, bad_srv);
+        assert!(
+            deps_err.contains("core entrypoint"),
+            "unexpected deps rejection error: {}",
+            deps_err
+        );
+        assert!(!tmp3.join("lib/innocent-dep.jar").exists());
+        assert!(!tmp3.join(STATE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&tmp1);
+        let _ = fs::remove_dir_all(&tmp2);
+        let _ = fs::remove_dir_all(&tmp3);
+        });
     }
 }
