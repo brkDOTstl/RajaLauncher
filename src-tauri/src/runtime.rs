@@ -340,7 +340,7 @@ pub fn discover_runtimes(
     discover_runtimes_with_exe_dir(&exe_dir(), game_dir, custom_java_path)
 }
 
-/// Parses a Java version string (e.g. `"1.8.0_402"`, `"17.0.21.1"`, `"21.0.1"`) into its major feature version.
+/// Parses a Java version string (e.g. `"1.8.0_402"`, `"17.0.21.1"`, `"21.0.1"`, `"25.0.5.1"`) into its major feature version.
 pub fn parse_java_major_version(version: &str) -> Option<u16> {
     let trimmed = version.trim();
     if trimmed.is_empty() {
@@ -734,6 +734,7 @@ mod tests {
         assert_eq!(parse_java_major_version("1.8.0_402"), Some(8));
         assert_eq!(parse_java_major_version("17.0.21.1"), Some(17));
         assert_eq!(parse_java_major_version("21.0.1"), Some(21));
+        assert_eq!(parse_java_major_version("25.0.5.1"), Some(25));
         assert_eq!(parse_java_major_version("Custom"), None);
         assert_eq!(parse_java_major_version("Unknown"), None);
         assert_eq!(parse_java_major_version(""), None);

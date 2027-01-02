@@ -16,7 +16,7 @@ pub struct ClassFileHeader {
     pub super_class: Option<String>,
 }
 
-/// Converts a JVM class file major version (e.g. 52, 61, 65) to its Java feature version (8, 17, 21).
+/// Converts a JVM class file major version (e.g. 52, 61, 65, 69) to its Java feature version (8, 17, 21, 25).
 pub fn class_major_to_java_version(major: u16) -> u16 {
     if major >= 45 {
         major - 44
@@ -457,6 +457,7 @@ mod tests {
         assert_eq!(class_major_to_java_version(52), 8);
         assert_eq!(class_major_to_java_version(61), 17);
         assert_eq!(class_major_to_java_version(65), 21);
+        assert_eq!(class_major_to_java_version(69), 25);
         assert_eq!(class_major_to_java_version(44), 8);
 
         assert_eq!(read_class_header(b"stub"), None);

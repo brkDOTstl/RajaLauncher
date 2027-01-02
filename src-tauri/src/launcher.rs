@@ -911,6 +911,8 @@ where
         args.push(format!("-Xmx{}M", instance.jvm_max_mem_mb));
     }
     push_default_prop_if_absent(&mut args, "-Dfile.encoding=UTF-8");
+    push_default_prop_if_absent(&mut args, "-Dstdout.encoding=UTF-8");
+    push_default_prop_if_absent(&mut args, "-Dstderr.encoding=UTF-8");
     push_default_prop_if_absent(&mut args, "-Dsun.java2d.opengl=false");
     push_default_prop_if_absent(&mut args, "-Dawt.useSystemAAFontSettings=on");
     push_default_prop_if_absent(&mut args, "-Dswing.aatext=true");
@@ -921,6 +923,13 @@ where
 
     let extra_tokens = split_args(&instance.jvm_extra_args);
     append_jvm_tokens(&mut args, &extra_tokens);
+    if crate::runtime::parse_java_major_version(runtime_version).is_some_and(|m| m >= 24)
+        && !args
+            .iter()
+            .any(|a| a == "--enable-native-access" || a.starts_with("--enable-native-access="))
+    {
+        args.push("--enable-native-access=ALL-UNNAMED".to_string());
+    }
     if has_desktop_launcher {
         args.retain(|a| {
             a != "-Dbeatoraja.ir.classpath"
@@ -2280,6 +2289,9 @@ mod tests {
         let play_args = build_java_args(&inst, &tmp, "lib/beatoraja-0.9.0.jar", "play", None);
         assert!(play_args.iter().any(|a| a.starts_with("-javaagent:")));
         assert!(play_args.contains(&"-Dfile.encoding=UTF-8".to_string()));
+        assert!(play_args.contains(&"-Dstdout.encoding=UTF-8".to_string()));
+        assert!(play_args.contains(&"-Dstderr.encoding=UTF-8".to_string()));
+        assert!(!play_args.contains(&"--enable-native-access=ALL-UNNAMED".to_string()));
         assert!(play_args.contains(&"-Dbeatoraja.gameProcess=true".to_string()));
         let ir_prop = play_args
             .iter()
@@ -3750,6 +3762,98 @@ public class DesktopLauncher {
         assert!(agents[0].contains("songreq.jar"), "expected songreq.jar in {:?}", agents);
         assert!(!agents[0].contains("arena.jar"));
         assert!(!agents[0].contains("rice-ir.jar"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn jdk25_runtime_adds_native_access_and_utf8_flags_without_duplicating_overrides() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("raja-jdk25-flags-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        let jar = tmp.join("lib").join("beatoraja-0.9.0.jar");
+        let file = fs::File::create(&jar).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(
+            "bms/player/beatoraja/DesktopLauncher.class",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"stub").unwrap();
+        zip.finish().unwrap();
+
+        let inst = sample_instance(&tmp, "", vec![]);
+
+        let args17 = build_java_args_for_runtime(
+            &inst,
+            &tmp,
+            "lib/beatoraja-0.9.0.jar",
+            "play",
+            None,
+            Path::new("java.exe"),
+            "17.0.21.1",
+            |_| true,
+        )
+        .unwrap();
+        assert!(args17.contains(&"-Dstdout.encoding=UTF-8".to_string()));
+        assert!(args17.contains(&"-Dstderr.encoding=UTF-8".to_string()));
+        assert!(!args17.iter().any(|a| a.starts_with("--enable-native-access")));
+
+        let args25 = build_java_args_for_runtime(
+            &inst,
+            &tmp,
+            "lib/beatoraja-0.9.0.jar",
+            "play",
+            None,
+            Path::new("java.exe"),
+            "25.0.5.1",
+            |_| true,
+        )
+        .unwrap();
+        assert!(args25.contains(&"--enable-native-access=ALL-UNNAMED".to_string()));
+        assert!(args25.contains(&"-Dstdout.encoding=UTF-8".to_string()));
+        assert!(args25.contains(&"-Dstderr.encoding=UTF-8".to_string()));
+
+        let custom_eq = sample_instance(&tmp, "--enable-native-access=java.base", vec![]);
+        let args25_eq = build_java_args_for_runtime(
+            &custom_eq,
+            &tmp,
+            "lib/beatoraja-0.9.0.jar",
+            "play",
+            None,
+            Path::new("java.exe"),
+            "25.0.5.1",
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(
+            args25_eq
+                .iter()
+                .filter(|a| a.starts_with("--enable-native-access"))
+                .count(),
+            1
+        );
+        assert!(args25_eq.contains(&"--enable-native-access=java.base".to_string()));
+
+        let custom_pair = sample_instance(&tmp, "--enable-native-access ALL-UNNAMED", vec![]);
+        let args25_pair = build_java_args_for_runtime(
+            &custom_pair,
+            &tmp,
+            "lib/beatoraja-0.9.0.jar",
+            "play",
+            None,
+            Path::new("java.exe"),
+            "25.0.5.1",
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(
+            args25_pair
+                .iter()
+                .filter(|a| *a == "--enable-native-access" || a.starts_with("--enable-native-access="))
+                .count(),
+            1
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
