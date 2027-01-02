@@ -38,11 +38,11 @@ pub const ENHANCED_MANIFEST_ASSET: &str = "enhanced-manifest.json";
 pub const LAUNCHER_MANIFEST_ASSET: &str = "launcher-manifest.json";
 pub const LAUNCHER_EXE_ASSET: &str = "RajaLauncher.exe";
 pub const SELF_UPDATE_CLEANUP_ARG_PREFIX: &str = "--self-update-cleanup=";
-pub const ENHANCED_CORE_JAR_REL: &str = "lib/beatoraja-0.9.0.jar";
+pub const ENHANCED_CORE_JAR_REL: &str = "lib/beatoraja-e-0.9.0.jar";
 
 pub const STATE_FILE: &str = ".raja-enhanced-state.json";
 pub const RUNTIME_STATE_FILE: &str = ".raja-runtime-state.json";
-pub const OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR: u16 = 17;
+pub const OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR: u16 = 25;
 pub const TX_FILE: &str = ".raja-enhanced-tx.json";
 pub const ROLLBACK_FILE: &str = ".raja-enhanced-rollback.json";
 pub const ROLLBACK_DIR: &str = ".raja-enhanced-rollback";
@@ -129,6 +129,8 @@ pub struct EnhancedComponentManifest {
     pub file_list_sha256: Option<String>,
     #[serde(default)]
     pub core_jar_path: Option<String>,
+    #[serde(default)]
+    pub java_major: Option<u16>,
     pub managed_files: Vec<ManifestFileEntry>,
     #[serde(default)]
     pub seed_files: Vec<ManifestFileEntry>,
@@ -825,6 +827,7 @@ pub fn compute_component_file_list_sha256(comp: &EnhancedComponentManifest) -> S
 fn is_valid_core_managed_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     lower == "beatoraja-portable.bat"
+        || lower == "beatoraja-e-portable.bat"
         || lower == "portable.flag"
         || (lower.starts_with("lib/beatoraja")
             && lower.ends_with(".jar")
@@ -838,7 +841,44 @@ fn is_valid_deps_managed_path(rel: &str) -> bool {
         && !lower["lib/".len()..].contains('/')
         && !lower.starts_with("lib/beatoraja");
     let is_native = lower.starts_with("natives/") && lower.len() > "natives/".len();
-    is_third_party_lib_jar || is_native || lower == "bin/beatoraja" || lower == "bin/beatoraja.bat"
+    is_third_party_lib_jar
+        || is_native
+        || lower == "bin/beatoraja"
+        || lower == "bin/beatoraja.bat"
+        || lower == "bin/beatoraja-e"
+        || lower == "bin/beatoraja-e.bat"
+}
+
+fn resolve_installed_core_jar_path(state: &InstalledEnhancedState) -> Option<String> {
+    let matches: Vec<&ManifestFileEntry> = state
+        .components
+        .core
+        .managed_files
+        .iter()
+        .filter(|e| {
+            let lower = e.path.to_ascii_lowercase();
+            lower.starts_with("lib/beatoraja")
+                && lower.ends_with(".jar")
+                && !lower["lib/".len()..].contains('/')
+        })
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0].path.clone())
+    } else {
+        matches
+            .into_iter()
+            .find(|e| e.path.to_ascii_lowercase().starts_with("lib/beatoraja-e"))
+            .map(|e| e.path.clone())
+    }
+}
+
+fn manifest_expected_java_major(manifest: &EnhancedManifest) -> u16 {
+    manifest
+        .components
+        .runtime
+        .java_major
+        .filter(|&m| m >= 8)
+        .unwrap_or(OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR)
 }
 
 fn is_valid_runtime_managed_path(rel: &str) -> bool {
@@ -4745,13 +4785,24 @@ where
     let _ = fs::remove_file(&tx_path);
     cleanup_empty_updater_dirs(game_dir);
 
-    let instance = upsert_enhanced_instance(
+    let retired_core_jar = previous_state
+        .as_ref()
+        .and_then(resolve_installed_core_jar_path)
+        .filter(|old| {
+            !old.eq_ignore_ascii_case(&core_jar)
+                && plan
+                    .files_to_delete
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(old))
+        });
+    let instance = upsert_enhanced_instance_with_migration(
         launcher_data,
         game_dir,
         opts.custom_instance_name,
         &core_jar,
         opts.target_instance_id.as_deref(),
         opts.bind_enhanced_core,
+        retired_core_jar.as_deref(),
     );
 
     emit_progress(
@@ -4787,6 +4838,26 @@ pub fn upsert_enhanced_instance(
     target_instance_id: Option<&str>,
     bind_enhanced_core: bool,
 ) -> GameInstance {
+    upsert_enhanced_instance_with_migration(
+        launcher_data,
+        game_dir,
+        custom_name,
+        core_jar,
+        target_instance_id,
+        bind_enhanced_core,
+        None,
+    )
+}
+
+fn upsert_enhanced_instance_with_migration(
+    launcher_data: &mut LauncherData,
+    game_dir: &Path,
+    custom_name: Option<String>,
+    core_jar: &str,
+    target_instance_id: Option<&str>,
+    bind_enhanced_core: bool,
+    retired_enhanced_core_jar: Option<&str>,
+) -> GameInstance {
     let gd_str = game_dir.to_string_lossy().to_string();
     let has_any_for_dir = launcher_data
         .instances
@@ -4794,6 +4865,29 @@ pub fn upsert_enhanced_instance(
         .any(|i| i.game_dir.eq_ignore_ascii_case(&gd_str));
 
     if has_any_for_dir {
+        if let Some(old_core) = retired_enhanced_core_jar {
+            let norm_old = old_core.trim().replace('\\', "/").to_ascii_lowercase();
+            for inst in launcher_data
+                .instances
+                .iter_mut()
+                .filter(|i| i.game_dir.eq_ignore_ascii_case(&gd_str))
+            {
+                let matches_retired = inst
+                    .selected_core_jar
+                    .as_deref()
+                    .map(|sel| {
+                        sel.trim()
+                            .replace('\\', "/")
+                            .trim_start_matches("./")
+                            .to_ascii_lowercase()
+                            == norm_old
+                    })
+                    .unwrap_or(false);
+                if matches_retired {
+                    inst.selected_core_jar = Some(core_jar.to_string());
+                }
+            }
+        }
         if let Some(tid) = target_instance_id {
             if let Some(targeted) = launcher_data
                 .instances
@@ -4939,10 +5033,11 @@ fn inspect_target_core_runtime_requirements(
     let max_required_major = play_java_major
         .unwrap_or(0)
         .max(config_java_major.unwrap_or(0));
-    if max_required_major > OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR {
+    let expected_java_major = manifest_expected_java_major(manifest);
+    if max_required_major > expected_java_major {
         warnings.push(format!(
             "Selected core requires Java {}+, while the official bundled runtime is Java {}",
-            max_required_major, OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR
+            max_required_major, expected_java_major
         ));
     }
     if requires_javafx_web && !manifest_runtime_has_javafx_web(manifest) {
@@ -5125,6 +5220,7 @@ pub async fn check_bundled_runtime_status_with_options(
     let core_reqs =
         inspect_target_core_runtime_requirements(game_dir, selected_core_jar, &enhanced.manifest);
 
+    let expected_java_major = manifest_expected_java_major(&enhanced.manifest);
     Ok(BundledRuntimeStatusResult {
         bundled_exists: bundled.exists,
         bundled_home_dir: bundled.home_dir,
@@ -5138,7 +5234,7 @@ pub async fn check_bundled_runtime_status_with_options(
         runtime_size_bytes: runtime_comp.size,
         runtime_asset_url: enhanced.asset_urls.runtime.clone(),
         manifest: enhanced.manifest,
-        expected_java_major: OFFICIAL_ENHANCED_RUNTIME_JAVA_MAJOR,
+        expected_java_major,
         target_core_play_java_major: core_reqs.play_java_major,
         target_core_config_java_major: core_reqs.config_java_major,
         target_core_requires_javafx_web: core_reqs.requires_javafx_web,
@@ -6237,7 +6333,7 @@ mod tests {
         ensure_dirs: Vec<String>,
         _core_ver: &str,
         _deps_ver: &str,
-        _runtime_ver: &str,
+        runtime_ver: &str,
     ) -> (EnhancedManifest, EnhancedAssetUrls, HashMap<String, (u16, String, Vec<u8>)>) {
         let core_zip = build_zip_bytes(core_files);
         let mut deps_zip_entries = Vec::new();
@@ -6259,6 +6355,7 @@ mod tests {
             sha256: sha256_bytes_hex(&core_zip),
             file_list_sha256: None,
             core_jar_path,
+            java_major: None,
             managed_files: core_files.iter().map(|(p, b)| make_entry(p, b)).collect(),
             seed_files: vec![],
             preserve_paths: vec![],
@@ -6271,6 +6368,7 @@ mod tests {
             sha256: sha256_bytes_hex(&deps_zip),
             file_list_sha256: None,
             core_jar_path: None,
+            java_major: None,
             managed_files: deps_files.iter().map(|(p, b)| make_entry(p, b)).collect(),
             seed_files: deps_seeds.iter().map(|(p, b)| make_entry(p, b)).collect(),
             preserve_paths: vec![],
@@ -6283,6 +6381,7 @@ mod tests {
             sha256: sha256_bytes_hex(&runtime_zip),
             file_list_sha256: None,
             core_jar_path: None,
+            java_major: crate::runtime::parse_java_major_version(runtime_ver),
             managed_files: runtime_files.iter().map(|(p, b)| make_entry(p, b)).collect(),
             seed_files: vec![],
             preserve_paths: CLIENT_PRESERVE_PATHS.iter().map(|s| s.to_string()).collect(),
@@ -7118,6 +7217,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: Some("lib/beatoraja-0.9.0.jar".to_string()),
+                    java_major: None,
                     managed_files: vec![make_entry("lib/beatoraja-0.9.0.jar", b"1")],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -7130,6 +7230,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![make_entry("lib/BEATORAJA-0.9.0.JAR", b"1")],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -7142,6 +7243,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -7169,6 +7271,7 @@ mod tests {
             sha256: sha256_bytes_hex(&zip_slip_bytes),
             file_list_sha256: None,
             core_jar_path: None,
+            java_major: None,
             managed_files: vec![],
             seed_files: vec![],
             preserve_paths: vec![],
@@ -7192,6 +7295,7 @@ mod tests {
             sha256: "0".repeat(64),
             file_list_sha256: None,
             core_jar_path: None,
+            java_major: None,
             managed_files: vec![make_entry("lib/link.jar", b"target")],
             seed_files: vec![],
             preserve_paths: vec![],
@@ -7210,6 +7314,7 @@ mod tests {
             sha256: sha256_bytes_hex(&extra_zip),
             file_list_sha256: None,
             core_jar_path: None,
+            java_major: None,
             managed_files: vec![make_entry("lib/a.jar", b"A")],
             seed_files: vec![],
             preserve_paths: vec![],
@@ -7227,6 +7332,7 @@ mod tests {
             sha256: sha256_bytes_hex(&missing_zip),
             file_list_sha256: None,
             core_jar_path: None,
+            java_major: None,
             managed_files: vec![make_entry("lib/a.jar", b"A"), make_entry("lib/b.jar", b"B")],
             seed_files: vec![],
             preserve_paths: vec![],
@@ -7598,6 +7704,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![make_entry("config_sys.json", b"{}")],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -7610,6 +7717,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -7622,6 +7730,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -7829,6 +7938,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: Some("lib/beatoraja-0.9.1.jar".to_string()),
+                    java_major: None,
                     managed_files: vec![
                         make_entry("lib/beatoraja-0.9.1.jar", b"CORE"),
                         make_entry("beatoraja-portable.bat", b"BAT"),
@@ -7845,6 +7955,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![
                         make_entry("lib/gdx-1.14.2.jar", b"GDX"),
                         make_entry("natives/portaudio_x64.dll", b"DLL"),
@@ -7862,6 +7973,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![make_entry("runtime/bin/java.exe", b"JAVA")],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -8078,6 +8190,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: Some("lib/beatoraja-0.9.0.jar".to_string()),
+                    java_major: None,
                     managed_files: vec![make_entry("lib/beatoraja-0.9.0.jar", b"CORE")],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -8090,6 +8203,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -8102,6 +8216,7 @@ mod tests {
                     sha256: "0".repeat(64),
                     file_list_sha256: None,
                     core_jar_path: None,
+            java_major: None,
                     managed_files: vec![],
                     seed_files: vec![],
                     preserve_paths: vec![],
@@ -12230,6 +12345,145 @@ fn main() {
         // Managed removal must skip allowed seed file `random/default.json` and keep it intact.
         assert!(!safe_remove_managed_file(&tmp, "random/default.json").unwrap());
         assert_eq!(fs::read(tmp.join("random/default.json")).unwrap(), existing_bytes);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn e1_to_e2_coexistence_paths_migration_and_dynamic_java_major() {
+        assert_eq!(ENHANCED_CORE_JAR_REL, "lib/beatoraja-e-0.9.0.jar");
+        assert!(is_valid_core_managed_path("lib/beatoraja-e-0.9.0.jar"));
+        assert!(is_valid_core_managed_path("lib/beatoraja-0.9.0.jar"));
+        assert!(is_valid_core_managed_path("beatoraja-e-portable.bat"));
+        assert!(is_valid_core_managed_path("beatoraja-portable.bat"));
+        assert!(!is_valid_core_managed_path("beatoraja.jar"));
+        assert!(is_valid_deps_managed_path("bin/beatoraja-e"));
+        assert!(is_valid_deps_managed_path("bin/beatoraja-e.bat"));
+        assert!(is_valid_deps_managed_path("bin/beatoraja"));
+        assert!(is_valid_deps_managed_path("bin/beatoraja.bat"));
+
+        let tmp = std::env::temp_dir().join(format!("raja-upd-e1-e2-{}", Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::create_dir_all(tmp.join("bin")).unwrap();
+        fs::create_dir_all(tmp.join("runtime")).unwrap();
+
+        let e1_core_bytes = b"ENHANCED_E1_CORE";
+        let e1_bat_bytes = b"E1_BAT";
+        let e1_port_bytes = b"E1_PORTABLE";
+        let stock_root_bytes = b"STOCK_ROOT_JAR";
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), e1_core_bytes).unwrap();
+        fs::write(tmp.join("bin/beatoraja.bat"), e1_bat_bytes).unwrap();
+        fs::write(tmp.join("beatoraja-portable.bat"), e1_port_bytes).unwrap();
+        fs::write(tmp.join("beatoraja.jar"), stock_root_bytes).unwrap();
+        fs::write(tmp.join("runtime/release"), b"JAVA_VERSION=\"17.0.21.1\"").unwrap();
+
+        let e1_state = InstalledEnhancedState {
+            schema_version: 1,
+            build_id: 1,
+            game_version: "0.9.0".to_string(),
+            tag: "enhanced-v0.9.0_e1".to_string(),
+            commit_sha: "a".repeat(40),
+            installed_at: "2027-01-01T00:00:00Z".to_string(),
+            components: InstalledEnhancedComponents {
+                core: InstalledComponentState {
+                    version: "0.9.0_e1".to_string(),
+                    sha256: "b".repeat(64),
+                    managed_files: vec![
+                        make_entry("lib/beatoraja-0.9.0.jar", e1_core_bytes),
+                        make_entry("beatoraja-portable.bat", e1_port_bytes),
+                    ],
+                },
+                deps: InstalledComponentState {
+                    version: "1".to_string(),
+                    sha256: "c".repeat(64),
+                    managed_files: vec![make_entry("bin/beatoraja.bat", e1_bat_bytes)],
+                },
+                runtime: InstalledComponentState {
+                    version: "17.0.21.1".to_string(),
+                    sha256: "d".repeat(64),
+                    managed_files: vec![make_entry("runtime/release", b"JAVA_VERSION=\"17.0.21.1\"")],
+                },
+            },
+        };
+        write_json_atomic(&tmp.join(STATE_FILE), &e1_state).unwrap();
+        assert_eq!(
+            resolve_installed_core_jar_path(&e1_state).as_deref(),
+            Some("lib/beatoraja-0.9.0.jar")
+        );
+
+        let e2_core_bytes: &[u8] = b"ENHANCED_E2_CORE";
+        let e2_bat_bytes: &[u8] = b"E2_BAT";
+        let e2_port_bytes: &[u8] = b"E2_PORTABLE";
+        let e2_rt_bytes: &[u8] = b"JAVA_VERSION=\"25.0.5.1\"";
+        let (mut e2_manifest, _, _) = build_synthetic_release_routes(
+            "http://127.0.0.1:0",
+            "enhanced-v0.9.0_e2",
+            2,
+            "0.9.0",
+            &[
+                ("lib/beatoraja-e-0.9.0.jar", e2_core_bytes),
+                ("beatoraja-e-portable.bat", e2_port_bytes),
+            ],
+            &[],
+            &[("bin/beatoraja-e.bat", e2_bat_bytes)],
+            &[("runtime/release", e2_rt_bytes)],
+            vec![],
+            "0.9.0_e2",
+            "1",
+            "25.0.5.1",
+        );
+        e2_manifest.components.runtime.java_major = Some(25);
+        assert_eq!(manifest_expected_java_major(&e2_manifest), 25);
+        let mut e1_rt_manifest = e2_manifest.clone();
+        e1_rt_manifest.components.runtime.java_major = Some(17);
+        assert_eq!(manifest_expected_java_major(&e1_rt_manifest), 17);
+        let mut default_manifest = e2_manifest.clone();
+        default_manifest.components.runtime.java_major = None;
+        assert_eq!(manifest_expected_java_major(&default_manifest), 25);
+
+        // Case A: untouched e1 files are cleanly scheduled for retirement, root beatoraja.jar untouched.
+        let plan_clean = plan_enhanced_install_or_update(&tmp, &e2_manifest).unwrap();
+        assert!(plan_clean.conflicts.is_empty(), "unexpected conflicts: {:?}", plan_clean.conflicts);
+        assert!(plan_clean.files_to_delete.iter().any(|p| p == "lib/beatoraja-0.9.0.jar"));
+        assert!(plan_clean.files_to_delete.iter().any(|p| p == "bin/beatoraja.bat"));
+        assert!(plan_clean.files_to_delete.iter().any(|p| p == "beatoraja-portable.bat"));
+
+        // Instance following: e1 instance follows to e2, stock root instance stays untouched.
+        let mut data = LauncherData::default();
+        let mut inst_e1 = storage::build_enhanced_instance_from_dir(
+            &tmp,
+            Some("Enhanced".to_string()),
+            Some("lib/beatoraja-0.9.0.jar"),
+        );
+        inst_e1.id = "inst-e1".to_string();
+        let mut inst_stock = storage::build_enhanced_instance_from_dir(
+            &tmp,
+            Some("Stock".to_string()),
+            Some("beatoraja.jar"),
+        );
+        inst_stock.id = "inst-stock".to_string();
+        data.instances.push(inst_e1);
+        data.instances.push(inst_stock);
+        let _ = upsert_enhanced_instance_with_migration(
+            &mut data,
+            &tmp,
+            None,
+            "lib/beatoraja-e-0.9.0.jar",
+            Some("inst-e1"),
+            false,
+            Some("lib/beatoraja-0.9.0.jar"),
+        );
+        assert_eq!(data.instances[0].selected_core_jar.as_deref(), Some("lib/beatoraja-e-0.9.0.jar"));
+        assert_eq!(data.instances[1].selected_core_jar.as_deref(), Some("beatoraja.jar"));
+
+        // Case B: user manually replaced lib/beatoraja-0.9.0.jar with stock 0.9.0 -> conflict, NEVER deleted.
+        fs::write(tmp.join("lib/beatoraja-0.9.0.jar"), b"STOCK_090_MANUAL_REPLACE").unwrap();
+        let plan_stock = plan_enhanced_install_or_update(&tmp, &e2_manifest).unwrap();
+        assert!(!plan_stock.files_to_delete.iter().any(|p| p == "lib/beatoraja-0.9.0.jar"));
+        assert!(plan_stock
+            .conflicts
+            .iter()
+            .any(|c| c.path == "lib/beatoraja-0.9.0.jar" && c.reason == "locally_modified_before_delete"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

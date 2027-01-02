@@ -134,7 +134,7 @@ pub fn build_enhanced_instance_from_dir(
     let jar = core_jar_rel
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("lib/beatoraja-0.9.0.jar");
+        .unwrap_or(crate::updater::ENHANCED_CORE_JAR_REL);
     let mut inst = build_instance_with_overrides(
         game_dir,
         custom_name,
@@ -610,7 +610,7 @@ mod tests {
         z1.start_file("bms/player/beatoraja/MainLoader.class", opts).unwrap();
         z1.finish().unwrap();
 
-        let enh_jar = tmp.join("lib").join("beatoraja-0.9.0.jar");
+        let enh_jar = tmp.join("lib").join("beatoraja-e-0.9.0.jar");
         let f2 = fs::File::create(&enh_jar).unwrap();
         let mut z2 = zip::ZipWriter::new(f2);
         z2.start_file("bms/player/beatoraja/DesktopLauncher.class", opts).unwrap();
@@ -622,7 +622,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
 
         assert_eq!(inst.name, "My Enhanced");
-        assert_eq!(inst.selected_core_jar.as_deref(), Some("lib/beatoraja-0.9.0.jar"));
+        assert_eq!(inst.selected_core_jar.as_deref(), Some("lib/beatoraja-e-0.9.0.jar"));
         assert_eq!(inst.runtime_mode, "bundled");
         assert_eq!(inst.jvm_max_mem_mb, 4096);
         assert_eq!(inst.gc_preset, "auto-zgc");

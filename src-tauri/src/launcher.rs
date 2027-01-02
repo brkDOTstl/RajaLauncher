@@ -743,6 +743,24 @@ pub(crate) fn build_core_and_helper_classpath(
     cp_entries.join(classpath_separator())
 }
 
+fn is_other_core_jar_in_lib(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.starts_with("beatoraja") || lower.starts_with("lr2oraja") {
+        return true;
+    }
+    fs::File::open(path)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok())
+        .map(|mut arc| {
+            arc.by_name("bms/player/beatoraja/MainLoader.class").is_ok()
+                || arc.by_name("bms/player/beatoraja/DesktopLauncher.class").is_ok()
+        })
+        .unwrap_or(false)
+}
+
 fn collect_lib_dir_jars(game_dir: &Path, core_jar_full: &Path) -> Vec<String> {
     let lib_dir = normalize_path(&game_dir.join("lib"));
     let in_lib_dir = core_jar_full
@@ -779,7 +797,7 @@ fn collect_lib_dir_jars(game_dir: &Path, core_jar_full: &Path) -> Vec<String> {
                             .file_name()
                             .map(|n| Some(n.to_string_lossy().to_lowercase()) == core_name)
                             .unwrap_or(false);
-                        if !same_as_core {
+                        if !same_as_core && !is_other_core_jar_in_lib(&p) {
                             jars.push(p.to_string_lossy().to_string());
                         }
                     }
@@ -2816,6 +2834,32 @@ public class DesktopLauncher {
         assert_eq!(PathBuf::from(parts[0]), helpers_jar);
         assert_eq!(PathBuf::from(parts[1]), core_jar);
         assert_eq!(PathBuf::from(parts[2]), gdx_jar);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_core_jar_entries_excludes_coexisting_other_core_jars_in_lib() {
+        let tmp = std::env::temp_dir().join(format!("raja-coexist-lib-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        let enh_jar = tmp.join("lib").join("beatoraja-e-0.9.0.jar");
+        let stock_jar = tmp.join("lib").join("beatoraja-0.9.0.jar");
+        let renamed_core = tmp.join("lib").join("custom-fork.jar");
+        let gdx_jar = tmp.join("lib").join("gdx-1.14.2.jar");
+        write_synthetic_jar(&enh_jar, &[("bms/player/beatoraja/MainLoader.class", b"enh")]);
+        write_synthetic_jar(&stock_jar, &[("bms/player/beatoraja/MainLoader.class", b"stock")]);
+        write_synthetic_jar(&renamed_core, &[("bms/player/beatoraja/DesktopLauncher.class", b"fork")]);
+        write_synthetic_jar(&gdx_jar, &[("com/badlogic/gdx/utils/ObjectMap.class", b"gdx")]);
+
+        let enh_cp = collect_core_jar_entries(&tmp, Path::new("lib/beatoraja-e-0.9.0.jar"));
+        assert_eq!(enh_cp.len(), 2, "expected only enhanced core + gdx, got: {:?}", enh_cp);
+        assert_eq!(PathBuf::from(&enh_cp[0]), enh_jar);
+        assert_eq!(PathBuf::from(&enh_cp[1]), gdx_jar);
+
+        let stock_cp = collect_core_jar_entries(&tmp, Path::new("lib/beatoraja-0.9.0.jar"));
+        assert_eq!(stock_cp.len(), 2, "expected only stock core + gdx, got: {:?}", stock_cp);
+        assert_eq!(PathBuf::from(&stock_cp[0]), stock_jar);
+        assert_eq!(PathBuf::from(&stock_cp[1]), gdx_jar);
 
         let _ = fs::remove_dir_all(&tmp);
     }

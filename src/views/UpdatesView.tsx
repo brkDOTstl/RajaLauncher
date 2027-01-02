@@ -125,7 +125,7 @@ function resolveTargetCoreJarPath(manifest?: EnhancedManifest | null): string {
     if (matched) return matched.path;
     return norm;
   }
-  return "lib/beatoraja-0.9.0.jar";
+  return "lib/beatoraja-e-0.9.0.jar";
 }
 
 function getPlanModeMeta(
